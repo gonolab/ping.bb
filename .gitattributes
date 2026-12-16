@@ -1,0 +1,5 @@
+# Store text with LF line endings and check it out that way on every platform.
+* text=auto eol=lf
+
+# Name the enclosing Rust item in diff hunk headers.
+*.rs diff=rust
