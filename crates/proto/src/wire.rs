@@ -1,0 +1,107 @@
+//! The protocol between a probe and the API.
+//!
+//! A probe opens a WebSocket to [`PROBE_WS_PATH`] and sends
+//! [`ProbeMessage::Hello`]. From then on both sides exchange JSON text frames:
+//! the API asks for measurements, the probe reports on them. Liveness is
+//! checked with WebSocket ping frames rather than with messages of our own.
+
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+
+use crate::measurement::{MeasurementRequest, TestState};
+
+/// Bumped on changes an older peer cannot ignore. The API refuses probes that
+/// speak another version.
+pub const PROTOCOL_VERSION: u32 = 1;
+
+pub const PROBE_WS_PATH: &str = "/v1/probes/ws";
+
+/// How often the API pings a probe.
+pub const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
+/// Either side gives up on a connection that stayed silent this long.
+pub const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(75);
+
+/// Sent by a probe.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum ProbeMessage {
+    /// Must be the first message on a connection.
+    Hello { protocol: u32, version: String },
+    /// The final state of a test the API asked for.
+    #[serde(rename_all = "camelCase")]
+    Report {
+        measurement_id: String,
+        state: TestState,
+    },
+}
+
+/// Sent by the API.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum ApiMessage {
+    #[serde(rename_all = "camelCase")]
+    Measure {
+        measurement_id: String,
+        request: MeasurementRequest,
+    },
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::ping::PingOptions;
+
+    #[test]
+    fn hello_names_the_protocol_version() {
+        let hello = ProbeMessage::Hello {
+            protocol: PROTOCOL_VERSION,
+            version: "0.1.0".into(),
+        };
+
+        assert_eq!(
+            serde_json::to_value(&hello).unwrap(),
+            json!({ "type": "hello", "protocol": 1, "version": "0.1.0" })
+        );
+    }
+
+    #[test]
+    fn measure_round_trips_through_json() {
+        let measure = ApiMessage::Measure {
+            measurement_id: "m1".into(),
+            request: MeasurementRequest::Ping(PingOptions::new("ping.bb")),
+        };
+
+        let value = serde_json::to_value(&measure).unwrap();
+
+        assert_eq!(value["type"], "measure");
+        assert_eq!(value["measurementId"], "m1");
+        assert_eq!(value["request"]["type"], "ping");
+        assert_eq!(value["request"]["target"], "ping.bb");
+        assert_eq!(
+            serde_json::from_value::<ApiMessage>(value).unwrap(),
+            measure
+        );
+    }
+
+    #[test]
+    fn report_nests_the_test_state() {
+        let report = ProbeMessage::Report {
+            measurement_id: "m1".into(),
+            state: TestState::Failed {
+                error: "boom".into(),
+            },
+        };
+
+        assert_eq!(
+            serde_json::to_value(&report).unwrap(),
+            json!({
+                "type": "report",
+                "measurementId": "m1",
+                "state": { "status": "failed", "error": "boom" },
+            })
+        );
+    }
+}

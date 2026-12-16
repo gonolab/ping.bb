@@ -1,11 +1,12 @@
 //! The ping.bb probe.
 //!
-//! For now it runs measurements from the command line. Later the same
-//! measurement functions will be driven by the API over a WebSocket.
+//! `run` connects to the API and runs the measurements it hands out. `ping`
+//! runs a single measurement from the command line, without an API.
 
 #[cfg(not(unix))]
 compile_error!("pingbb-probe currently supports Unix-like systems only");
 
+mod agent;
 mod icmp;
 mod ping;
 mod socket;
@@ -15,7 +16,9 @@ use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
 use pingbb_proto::ping::{self as proto, IpVersion, PacketOutcome, PingOptions, PingResult};
+use pingbb_proto::wire::PROBE_WS_PATH;
 
+use crate::agent::AgentConfig;
 use crate::target::TargetPolicy;
 
 #[derive(Parser)]
@@ -27,8 +30,21 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Connect to the API and run the measurements it hands out
+    Run(RunArgs),
     /// Send ICMP echo requests to a target and report each reply
     Ping(PingArgs),
+}
+
+#[derive(Args)]
+struct RunArgs {
+    /// Base URL of the API
+    #[arg(long, value_name = "URL", default_value = "ws://127.0.0.1:8080")]
+    api: String,
+
+    /// Allow private and reserved targets (local development only)
+    #[arg(long)]
+    allow_private: bool,
 }
 
 #[derive(Args)]
@@ -76,8 +92,30 @@ struct PingArgs {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
     match Cli::parse().command {
+        Command::Run(args) => run_agent(args).await,
         Command::Ping(args) => run_ping(args).await,
     }
+}
+
+fn target_policy(allow_private: bool) -> TargetPolicy {
+    if allow_private {
+        TargetPolicy::AllowPrivate
+    } else {
+        TargetPolicy::PublicOnly
+    }
+}
+
+async fn run_agent(args: RunArgs) -> ExitCode {
+    // TLS is not built in yet, so only plain WebSocket URLs can work.
+    if !args.api.starts_with("ws://") {
+        eprintln!("pingbb-probe: the API URL must start with ws:// (wss:// is not supported yet)");
+        return ExitCode::from(2);
+    }
+    let config = AgentConfig {
+        url: format!("{}{PROBE_WS_PATH}", args.api.trim_end_matches('/')),
+        policy: target_policy(args.allow_private),
+    };
+    match agent::run(config).await {}
 }
 
 /// Exits with 0 if any reply arrived, 1 if none did, and 2 if the measurement
@@ -96,11 +134,7 @@ async fn run_ping(args: PingArgs) -> ExitCode {
             _ => None,
         },
     };
-    let policy = if args.allow_private {
-        TargetPolicy::AllowPrivate
-    } else {
-        TargetPolicy::PublicOnly
-    };
+    let policy = target_policy(args.allow_private);
 
     let result = match ping::measure(&options, policy).await {
         Ok(result) => result,

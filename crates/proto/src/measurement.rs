@@ -1,0 +1,157 @@
+//! Measurements as the API, its clients and the probes exchange them.
+
+use serde::{Deserialize, Serialize};
+
+use crate::ping::{OptionsError, PingOptions, PingResult};
+
+pub const DEFAULT_PROBE_LIMIT: u16 = 1;
+pub const MAX_PROBE_LIMIT: u16 = 50;
+
+/// What to measure. The `type` field selects the kind of measurement and the
+/// remaining fields are that kind's options.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum MeasurementRequest {
+    Ping(PingOptions),
+}
+
+impl MeasurementRequest {
+    pub fn validate(&self) -> Result<(), OptionsError> {
+        match self {
+            Self::Ping(options) => options.validate(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum MeasurementResult {
+    Ping(PingResult),
+}
+
+/// Where one probe stands with a measurement. A probe runs each measurement
+/// once, and that single run is called a test.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "camelCase")]
+pub enum TestState {
+    InProgress,
+    Finished { result: MeasurementResult },
+    Failed { error: String },
+}
+
+/// Body of `POST /v1/measurements`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateMeasurement {
+    #[serde(flatten)]
+    pub request: MeasurementRequest,
+    /// How many probes should run the measurement.
+    #[serde(default = "default_probe_limit")]
+    pub limit: u16,
+}
+
+fn default_probe_limit() -> u16 {
+    DEFAULT_PROBE_LIMIT
+}
+
+/// Response of `POST /v1/measurements`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MeasurementCreated {
+    pub id: String,
+    /// How many probes were asked to run it; can be lower than the limit.
+    pub probes_count: u16,
+}
+
+/// Response of `GET /v1/measurements/{id}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Measurement {
+    pub id: String,
+    pub status: MeasurementStatus,
+    pub request: MeasurementRequest,
+    /// One entry per probe that was asked to run the measurement.
+    pub results: Vec<ProbeReport>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum MeasurementStatus {
+    /// At least one probe has not answered yet.
+    InProgress,
+    Finished,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProbeReport {
+    pub probe: ProbeInfo,
+    #[serde(flatten)]
+    pub state: TestState,
+}
+
+/// The public description of a probe. It deliberately leaves out the probe's
+/// IP address: probes are hosted by volunteers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProbeInfo {
+    pub id: String,
+    pub version: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn a_request_body_carries_its_options_next_to_the_type() {
+        let body = json!({ "type": "ping", "target": "ping.bb", "packets": 5, "limit": 3 });
+
+        let create: CreateMeasurement = serde_json::from_value(body).unwrap();
+
+        let MeasurementRequest::Ping(options) = &create.request;
+        assert_eq!(options.target, "ping.bb");
+        assert_eq!(options.packets, 5);
+        assert_eq!(create.limit, 3);
+    }
+
+    #[test]
+    fn the_probe_limit_defaults_to_one() {
+        let body = json!({ "type": "ping", "target": "ping.bb" });
+
+        let create: CreateMeasurement = serde_json::from_value(body).unwrap();
+
+        assert_eq!(create.limit, DEFAULT_PROBE_LIMIT);
+    }
+
+    #[test]
+    fn an_unknown_measurement_type_is_rejected() {
+        let body = json!({ "type": "teleport", "target": "ping.bb" });
+
+        assert!(serde_json::from_value::<CreateMeasurement>(body).is_err());
+    }
+
+    #[test]
+    fn a_probe_report_is_flat() {
+        let report = ProbeReport {
+            probe: ProbeInfo {
+                id: "p1".into(),
+                version: "0.1.0".into(),
+            },
+            state: TestState::Failed {
+                error: "probe disconnected".into(),
+            },
+        };
+        let value = json!({
+            "probe": { "id": "p1", "version": "0.1.0" },
+            "status": "failed",
+            "error": "probe disconnected",
+        });
+
+        assert_eq!(serde_json::to_value(&report).unwrap(), value);
+        assert_eq!(
+            serde_json::from_value::<ProbeReport>(value).unwrap(),
+            report
+        );
+    }
+}

@@ -1,0 +1,25 @@
+//! The ping.bb API.
+//!
+//! Clients create measurements over HTTP. Probes keep a WebSocket open, are
+//! handed those measurements and report the results back.
+
+mod error;
+mod probe_ws;
+mod routes;
+mod state;
+
+use axum::Router;
+use axum::routing::{get, post};
+use pingbb_proto::wire::PROBE_WS_PATH;
+
+pub use crate::state::{AppState, Config};
+
+pub fn router(state: AppState) -> Router {
+    Router::new()
+        .route("/v1/measurements", post(routes::create_measurement))
+        .route("/v1/measurements/{id}", get(routes::get_measurement))
+        .route("/v1/probes", get(routes::list_probes))
+        .route(PROBE_WS_PATH, get(probe_ws::connect))
+        .fallback(routes::not_found)
+        .with_state(state)
+}
