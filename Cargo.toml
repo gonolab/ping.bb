@@ -1,0 +1,26 @@
+[workspace]
+resolver = "3"
+members = ["crates/proto", "crates/probe"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace.dependencies]
+pingbb-proto = { path = "crates/proto" }
+
+clap = { version = "4", features = ["derive"] }
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+socket2 = { version = "0.5", features = ["all"] }
+thiserror = "2"
+tokio = { version = "1.54", features = ["macros", "net", "rt", "time"] }
+
+# The probe ships as one small static binary, so favour size.
+[profile.release]
+codegen-units = 1
+lto = true
+panic = "abort"
+strip = true
