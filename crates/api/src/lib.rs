@@ -7,6 +7,7 @@
 
 pub mod auth;
 mod error;
+pub mod limits;
 pub mod locations;
 mod probe_ws;
 mod routes;
@@ -15,12 +16,20 @@ mod state;
 mod web;
 
 use axum::Router;
+use axum::extract::DefaultBodyLimit;
 use axum::routing::{get, post};
 use pingbb_proto::wire::PROBE_WS_PATH;
 
 pub use crate::auth::Auth;
 pub use crate::state::{AppState, Config};
 
+/// A measurement request is a few hundred bytes of JSON.
+const MAX_BODY_BYTES: usize = 16 * 1024;
+
+/// The API's routes.
+///
+/// Serve it with `into_make_service_with_connect_info::<SocketAddr>()`:
+/// callers without a token are told apart by the address they connect from.
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/", get(web::index))
@@ -30,7 +39,9 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/measurements", post(routes::create_measurement))
         .route("/v1/measurements/{id}", get(routes::get_measurement))
         .route("/v1/probes", get(routes::list_probes))
+        .route("/v1/limits", get(routes::limits))
         .route(PROBE_WS_PATH, get(probe_ws::connect))
         .fallback(routes::not_found)
+        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .with_state(state)
 }

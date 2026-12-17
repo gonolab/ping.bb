@@ -1,0 +1,412 @@
+//! How much anyone may ask of the probes.
+//!
+//! Two limits apply to every measurement, both counted in tests: one test
+//! is one probe running one measurement, so a measurement on five probes
+//! costs five.
+//!
+//! - **Per caller.** A client token has an allowance, and so has every
+//!   address that calls without a token. This bounds what one caller can
+//!   ask of the probes altogether.
+//! - **Per target.** All callers together can only aim so many tests at one
+//!   target. This is what keeps the probes from being turned into a flood
+//!   against somebody: without it, many callers, or one caller with many
+//!   addresses, could each stay within their own allowance and still do it.
+//!
+//! A measurement that breaks either limit is refused as a whole and costs
+//! nothing.
+
+use std::fmt;
+use std::net::IpAddr;
+use std::time::{Duration, Instant};
+
+use pingbb_proto::rate::{Buckets, Rate, Shortfall, address_key};
+
+/// Addresses and targets that are kept track of at the same time. Past
+/// this, measurements from new addresses or against new targets are refused
+/// until older entries have refilled, so that memory stays bounded however
+/// many addresses a flood comes from.
+const MAX_TRACKED: usize = 100_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    /// For each client token.
+    pub client: Rate,
+    /// For each address that calls without a token.
+    pub anonymous: Rate,
+    /// For each target, over all callers together.
+    pub target: Rate,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            client: Rate::per_hour(1000),
+            anonymous: Rate::per_hour(100),
+            target: Rate::per_minute(100),
+        }
+    }
+}
+
+/// Who a request is counted against.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Caller {
+    /// A client token, by the name it is listed under.
+    Client(String),
+    /// No token. Counted by address; see [`address_key`] for what an address
+    /// is here.
+    Anonymous(IpAddr),
+}
+
+impl Caller {
+    pub fn anonymous(address: IpAddr) -> Self {
+        Self::Anonymous(address_key(address))
+    }
+
+    pub fn is_anonymous(&self) -> bool {
+        matches!(self, Self::Anonymous(_))
+    }
+}
+
+/// How the caller appears in the log.
+impl fmt::Display for Caller {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Client(name) => write!(f, "client:{name}"),
+            Self::Anonymous(address) => write!(f, "anonymous:{address}"),
+        }
+    }
+}
+
+/// Where a caller stands with its allowance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Quota {
+    pub rate: Rate,
+    pub remaining: u32,
+    /// Until the whole allowance is back.
+    pub reset: Duration,
+}
+
+/// Why a measurement was not let through.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refusal {
+    /// The caller's own allowance does not cover it.
+    Caller { quota: Quota, shortfall: Shortfall },
+    /// The target has been measured too much, by anyone.
+    Target {
+        target: String,
+        rate: Rate,
+        shortfall: Shortfall,
+        quota: Quota,
+    },
+    /// Too many callers or targets are being kept track of.
+    Overloaded,
+}
+
+pub(crate) struct Limiter {
+    clients: Buckets<String>,
+    anonymous: Buckets<IpAddr>,
+    targets: Buckets<String>,
+}
+
+impl Limiter {
+    pub fn new(limits: Limits) -> Self {
+        Self {
+            clients: Buckets::new(limits.client),
+            anonymous: Buckets::new(limits.anonymous),
+            targets: Buckets::new(limits.target),
+        }
+    }
+
+    pub fn quota(&self, caller: &Caller, now: Instant) -> Quota {
+        match caller {
+            Caller::Client(name) => quota(&self.clients, name, now),
+            Caller::Anonymous(address) => quota(&self.anonymous, address, now),
+        }
+    }
+
+    /// Charges `cost` tests against `target` to the caller and to the
+    /// target, or neither. Returns what the caller has left.
+    pub fn admit(
+        &mut self,
+        caller: &Caller,
+        target: &str,
+        cost: u32,
+        now: Instant,
+    ) -> Result<Quota, Refusal> {
+        let checked = match caller {
+            Caller::Client(name) => self.clients.check(name, cost, now),
+            Caller::Anonymous(address) => self.anonymous.check(address, cost, now),
+        };
+        if let Err(shortfall) = checked {
+            let quota = self.quota(caller, now);
+            return Err(Refusal::Caller { quota, shortfall });
+        }
+
+        let target = target.to_owned();
+        if let Err(shortfall) = self.targets.check(&target, cost, now) {
+            return Err(Refusal::Target {
+                target,
+                rate: self.targets.rate(),
+                shortfall,
+                quota: self.quota(caller, now),
+            });
+        }
+
+        let new_address = match caller {
+            Caller::Anonymous(address) => !self.anonymous.contains(address),
+            Caller::Client(_) => false,
+        };
+        let new_target = !self.targets.contains(&target);
+        if (new_address && self.anonymous.len() >= MAX_TRACKED)
+            || (new_target && self.targets.len() >= MAX_TRACKED)
+        {
+            // Most entries are short-lived, so this usually makes room.
+            self.sweep(now);
+            if (new_address && self.anonymous.len() >= MAX_TRACKED)
+                || (new_target && self.targets.len() >= MAX_TRACKED)
+            {
+                return Err(Refusal::Overloaded);
+            }
+        }
+
+        match caller {
+            Caller::Client(name) => self.clients.charge(name.clone(), cost, now),
+            Caller::Anonymous(address) => self.anonymous.charge(*address, cost, now),
+        }
+        self.targets.charge(target, cost, now);
+        Ok(self.quota(caller, now))
+    }
+
+    /// Forgets callers and targets that have their whole allowance back.
+    pub fn sweep(&mut self, now: Instant) {
+        self.clients.sweep(now);
+        self.anonymous.sweep(now);
+        self.targets.sweep(now);
+    }
+
+    #[cfg(test)]
+    fn tracked(&self) -> usize {
+        self.clients.len() + self.anonymous.len() + self.targets.len()
+    }
+}
+
+fn quota<K: std::hash::Hash + Eq>(buckets: &Buckets<K>, key: &K, now: Instant) -> Quota {
+    Quota {
+        rate: buckets.rate(),
+        remaining: buckets.remaining(key, now),
+        reset: buckets.full_in(key, now),
+    }
+}
+
+/// "hour", "minute" or a number of seconds, for "100 tests per hour".
+pub(crate) fn period(duration: Duration) -> String {
+    match duration.as_secs() {
+        3600 => "hour".to_owned(),
+        60 => "minute".to_owned(),
+        seconds => format!("{seconds} seconds"),
+    }
+}
+
+/// A wait as people say it: seconds up to two minutes, minutes beyond.
+pub(crate) fn wait(duration: Duration) -> String {
+    match duration.as_secs() {
+        0 | 1 => "1 second".to_owned(),
+        seconds @ 2..120 => format!("{seconds} seconds"),
+        seconds => format!("{} minutes", seconds.div_ceil(60)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn limits() -> Limits {
+        Limits {
+            client: Rate::per_hour(20),
+            anonymous: Rate::per_hour(10),
+            target: Rate::per_minute(12),
+        }
+    }
+
+    fn client(name: &str) -> Caller {
+        Caller::Client(name.to_owned())
+    }
+
+    fn address(text: &str) -> Caller {
+        Caller::anonymous(text.parse().unwrap())
+    }
+
+    #[test]
+    fn a_caller_is_charged_what_the_measurement_costs() {
+        let now = Instant::now();
+        let mut limiter = Limiter::new(limits());
+
+        let quota = limiter
+            .admit(&client("website"), "ping.bb", 5, now)
+            .unwrap();
+
+        assert_eq!(quota.remaining, 15);
+        assert_eq!(quota.rate, Rate::per_hour(20));
+        // Five of twenty per hour take a quarter of an hour to come back.
+        assert_eq!(quota.reset, Duration::from_secs(15 * 60));
+        assert_eq!(limiter.quota(&client("website"), now), quota);
+        assert_eq!(limiter.quota(&client("other"), now).remaining, 20);
+    }
+
+    #[test]
+    fn a_caller_without_a_token_gets_the_smaller_allowance_of_its_address() {
+        let now = Instant::now();
+        let mut limiter = Limiter::new(limits());
+
+        limiter
+            .admit(&address("192.0.2.1"), "a.example", 10, now)
+            .unwrap();
+
+        let refusal = limiter
+            .admit(&address("192.0.2.1"), "b.example", 1, now)
+            .unwrap_err();
+        let Refusal::Caller { quota, shortfall } = refusal else {
+            panic!("expected the caller's limit, got {refusal:?}");
+        };
+        assert_eq!(quota.remaining, 0);
+        assert_eq!(shortfall.retry_after, Some(Duration::from_secs(6 * 60)));
+        // Another address is another caller.
+        assert!(
+            limiter
+                .admit(&address("192.0.2.2"), "b.example", 1, now)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn addresses_of_one_ipv6_network_share_an_allowance() {
+        let now = Instant::now();
+        let mut limiter = Limiter::new(limits());
+
+        limiter
+            .admit(&address("2001:db8::1"), "a.example", 10, now)
+            .unwrap();
+
+        assert!(
+            limiter
+                .admit(&address("2001:db8::2"), "b.example", 1, now)
+                .is_err()
+        );
+        assert!(
+            limiter
+                .admit(&address("2001:db8:0:1::2"), "b.example", 1, now)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn a_target_is_limited_over_all_callers_together() {
+        let now = Instant::now();
+        let mut limiter = Limiter::new(limits());
+
+        limiter
+            .admit(&client("one"), "victim.example", 6, now)
+            .unwrap();
+        limiter
+            .admit(&address("192.0.2.1"), "victim.example", 6, now)
+            .unwrap();
+
+        let refusal = limiter
+            .admit(&client("two"), "victim.example", 1, now)
+            .unwrap_err();
+        let Refusal::Target {
+            target,
+            rate,
+            shortfall,
+            quota,
+        } = refusal
+        else {
+            panic!("expected the target's limit, got {refusal:?}");
+        };
+        assert_eq!(target, "victim.example");
+        assert_eq!(rate, Rate::per_minute(12));
+        assert_eq!(shortfall.retry_after, Some(Duration::from_secs(5)));
+        // The refusal cost the caller nothing.
+        assert_eq!(quota.remaining, 20);
+        assert_eq!(limiter.quota(&client("two"), now).remaining, 20);
+        // Other targets are not affected.
+        assert!(
+            limiter
+                .admit(&client("two"), "other.example", 1, now)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn a_refusal_by_the_callers_limit_does_not_count_against_the_target() {
+        let now = Instant::now();
+        let mut limiter = Limiter::new(limits());
+        limiter
+            .admit(&address("192.0.2.1"), "a.example", 10, now)
+            .unwrap();
+
+        for _ in 0..50 {
+            assert!(
+                limiter
+                    .admit(&address("192.0.2.1"), "victim.example", 1, now)
+                    .is_err()
+            );
+        }
+
+        assert!(
+            limiter
+                .admit(&client("one"), "victim.example", 12, now)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn the_allowance_comes_back_with_time() {
+        let start = Instant::now();
+        let mut limiter = Limiter::new(limits());
+        limiter
+            .admit(&address("192.0.2.1"), "a.example", 10, start)
+            .unwrap();
+
+        let later = start + Duration::from_secs(30 * 60);
+        assert_eq!(limiter.quota(&address("192.0.2.1"), later).remaining, 5);
+        assert!(
+            limiter
+                .admit(&address("192.0.2.1"), "a.example", 5, later)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn a_sweep_forgets_whoever_has_everything_back() {
+        let start = Instant::now();
+        let mut limiter = Limiter::new(limits());
+        limiter
+            .admit(&address("192.0.2.1"), "a.example", 1, start)
+            .unwrap();
+        limiter
+            .admit(&client("one"), "b.example", 20, start)
+            .unwrap_err();
+        limiter
+            .admit(&client("one"), "b.example", 10, start)
+            .unwrap();
+        assert_eq!(limiter.tracked(), 4);
+
+        // The targets and the address are full again; the client is not.
+        limiter.sweep(start + Duration::from_secs(10 * 60));
+        assert_eq!(limiter.tracked(), 1);
+
+        limiter.sweep(start + Duration::from_secs(60 * 60));
+        assert_eq!(limiter.tracked(), 0);
+    }
+
+    #[test]
+    fn periods_and_waits_read_naturally() {
+        assert_eq!(period(Duration::from_secs(3600)), "hour");
+        assert_eq!(period(Duration::from_secs(60)), "minute");
+        assert_eq!(period(Duration::from_secs(10)), "10 seconds");
+        assert_eq!(wait(Duration::from_secs(0)), "1 second");
+        assert_eq!(wait(Duration::from_secs(45)), "45 seconds");
+        assert_eq!(wait(Duration::from_secs(121)), "3 minutes");
+    }
+}

@@ -15,14 +15,17 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::str::FromStr;
 
-use axum::extract::FromRequestParts;
+use axum::extract::{ConnectInfo, FromRequestParts};
+use axum::http::HeaderName;
 use axum::http::header::AUTHORIZATION;
 use axum::http::request::Parts;
 use sha2::{Digest, Sha256};
 
 use crate::error::ApiError;
+use crate::limits::Caller;
 use crate::state::AppState;
 
 /// Tokens are random, so a plain digest is enough: there is no low-entropy
@@ -282,16 +285,65 @@ fn check(parts: &Parts, state: &AppState, role: Role) -> Result<Option<String>, 
         })
 }
 
-/// Extractor that lets a request through only with a client token. List it
-/// first in a handler so nothing else is looked at before the token.
-pub struct ClientAccess;
+/// Extractor that lets a client's request through and says who it is
+/// counted against. List it first in a handler so nothing else is looked at
+/// before the token.
+///
+/// A request needs a client token unless the API lets clients in without
+/// one. A request that presents a token is always judged by that token: a
+/// wrong one is refused, not treated as no token at all, so nobody ends up
+/// on the anonymous limit without noticing.
+pub struct ClientAccess {
+    pub caller: Caller,
+}
 
 impl FromRequestParts<AppState> for ClientAccess {
     type Rejection = ApiError;
 
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
-        check(parts, state, Role::Client).map(|_name| Self)
+        let config = state.config();
+        let without_token = config.anonymous && !parts.headers.contains_key(AUTHORIZATION);
+        let name = if without_token {
+            None
+        } else {
+            check(parts, state, Role::Client)?
+        };
+        let caller = match name {
+            Some(name) => Caller::Client(name),
+            None => Caller::anonymous(client_address(parts, config.client_ip_header.as_ref())),
+        };
+        Ok(Self { caller })
     }
+}
+
+/// The address a request comes from.
+///
+/// That is the peer of the connection, unless the API is told which header
+/// its reverse proxy reports the client in. Of that header only the last
+/// address counts: it is the one the proxy itself added, while anything
+/// before it was sent by the client and could say whatever suits it.
+fn client_address(parts: &Parts, header: Option<&HeaderName>) -> IpAddr {
+    let forwarded = header
+        .and_then(|name| parts.headers.get_all(name).iter().next_back())
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.rsplit(',').next())
+        .and_then(|last| parse_address(last.trim()));
+    let peer = parts
+        .extensions
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ConnectInfo(peer)| peer.ip());
+    // Without either, every such request shares one allowance. That only
+    // happens when the server was not set up to pass the peer on.
+    forwarded
+        .or(peer)
+        .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
+}
+
+/// Some proxies add the port to the address they report.
+fn parse_address(text: &str) -> Option<IpAddr> {
+    text.parse()
+        .ok()
+        .or_else(|| text.parse().ok().map(|address: SocketAddr| address.ip()))
 }
 
 /// Extractor that lets a request through only with a probe token.
@@ -469,5 +521,70 @@ mod tests {
         let file = format!("probe a {}\nclient a {}\n", "0".repeat(64), "1".repeat(64));
 
         assert_eq!(TokenSet::parse(&file).unwrap().count(Role::Probe), 1);
+    }
+
+    /// The parts of a request from `peer` carrying the given
+    /// `X-Forwarded-For` headers.
+    fn request_from(peer: &str, forwarded: &[&str]) -> Parts {
+        let mut request = axum::http::Request::builder().uri("/");
+        for value in forwarded {
+            request = request.header("x-forwarded-for", *value);
+        }
+        let (mut parts, ()) = request.body(()).unwrap().into_parts();
+        let peer: SocketAddr = format!("{peer}:40000").parse().unwrap();
+        parts.extensions.insert(ConnectInfo(peer));
+        parts
+    }
+
+    fn address(text: &str) -> IpAddr {
+        text.parse().unwrap()
+    }
+
+    #[test]
+    fn a_client_is_the_peer_of_its_connection_by_default() {
+        let header = None;
+
+        let parts = request_from("203.0.113.5", &[]);
+        assert_eq!(client_address(&parts, header), address("203.0.113.5"));
+
+        // A header nobody told the API to trust says nothing.
+        let parts = request_from("203.0.113.5", &["192.0.2.1"]);
+        assert_eq!(client_address(&parts, header), address("203.0.113.5"));
+    }
+
+    #[test]
+    fn behind_a_proxy_a_client_is_the_last_address_the_header_names() {
+        let name = HeaderName::from_static("x-forwarded-for");
+        let header = Some(&name);
+
+        let parts = request_from("127.0.0.1", &["192.0.2.1"]);
+        assert_eq!(client_address(&parts, header), address("192.0.2.1"));
+
+        // Everything before the last address came from the client.
+        let parts = request_from("127.0.0.1", &["198.51.100.9, 10.0.0.1 ,192.0.2.1"]);
+        assert_eq!(client_address(&parts, header), address("192.0.2.1"));
+        let parts = request_from("127.0.0.1", &["198.51.100.9", "2001:db8::7"]);
+        assert_eq!(client_address(&parts, header), address("2001:db8::7"));
+
+        // Some proxies report the port too.
+        let parts = request_from("127.0.0.1", &["192.0.2.1:51234"]);
+        assert_eq!(client_address(&parts, header), address("192.0.2.1"));
+        let parts = request_from("127.0.0.1", &["[2001:db8::7]:51234"]);
+        assert_eq!(client_address(&parts, header), address("2001:db8::7"));
+    }
+
+    #[test]
+    fn a_missing_or_unreadable_header_falls_back_to_the_peer() {
+        let name = HeaderName::from_static("x-forwarded-for");
+        let header = Some(&name);
+
+        let parts = request_from("203.0.113.5", &[]);
+        assert_eq!(client_address(&parts, header), address("203.0.113.5"));
+        let parts = request_from("203.0.113.5", &["192.0.2.1, unknown"]);
+        assert_eq!(client_address(&parts, header), address("203.0.113.5"));
+
+        // Without even a peer, everyone is the same nobody.
+        let (parts, ()) = axum::http::Request::new(()).into_parts();
+        assert_eq!(client_address(&parts, header), address("0.0.0.0"));
     }
 }

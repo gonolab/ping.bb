@@ -6,19 +6,25 @@ use axum::extract::{Path, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use pingbb_proto::measurement::{CreateMeasurement, Measurement, ProbeInfo};
+use serde::Serialize;
+use tracing::info;
 
 use crate::auth::ClientAccess;
-use crate::error::ApiError;
-use crate::state::AppState;
+use crate::error::{ApiError, quota_headers};
+use crate::limits::Refusal;
+use crate::state::{AppState, CreateError};
 
 /// `POST /v1/measurements`: answers at once with the measurement's ID; the
 /// result is read from `GET /v1/measurements/{id}` as probes report.
 pub async fn create_measurement(
-    _access: ClientAccess,
+    ClientAccess { caller }: ClientAccess,
     State(state): State<AppState>,
     body: Result<Json<CreateMeasurement>, JsonRejection>,
 ) -> Result<Response, ApiError> {
-    let Json(create) = body.map_err(|rejection| ApiError::InvalidRequest(rejection.body_text()))?;
+    let Json(create) = body.map_err(|rejection| match rejection.status() {
+        StatusCode::PAYLOAD_TOO_LARGE => ApiError::TooLarge,
+        _ => ApiError::InvalidRequest(rejection.body_text()),
+    })?;
     create
         .request
         .validate()
@@ -27,16 +33,86 @@ pub async fn create_measurement(
         .validate_selection()
         .map_err(|error| ApiError::InvalidRequest(error.to_string()))?;
 
-    let created = state
-        .create_measurement(create.request, create.limit, &create.locations)
-        .ok_or(ApiError::NoProbes)?;
+    let (kind, target) = (create.request.kind(), create.request.aim());
+    let (created, quota) = state
+        .create_measurement(&caller, create.request, create.limit, &create.locations)
+        .map_err(|error| match error {
+            CreateError::NoProbes => ApiError::NoProbes,
+            CreateError::Refused(refusal) => {
+                let limit = match &refusal {
+                    Refusal::Caller { .. } => "caller",
+                    Refusal::Target { .. } => "target",
+                    Refusal::Overloaded => "tracked callers and targets",
+                };
+                info!(%caller, kind, %target, limit, "measurement refused");
+                ApiError::RateLimited(refusal)
+            }
+        })?;
+    // The record of who measured what, for when somebody complains about
+    // traffic from the probes.
+    info!(
+        measurement = %created.id,
+        %caller,
+        kind,
+        %target,
+        probes = created.probes_count,
+        "measurement created"
+    );
+
     let location = format!("/v1/measurements/{}", created.id);
     Ok((
         StatusCode::ACCEPTED,
         [(header::LOCATION, location)],
+        quota_headers(&quota),
         Json(created),
     )
         .into_response())
+}
+
+/// Response of `GET /v1/limits`.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LimitsView {
+    /// Whether the request came with a client token. Without one, the
+    /// allowance is that of the caller's address.
+    authenticated: bool,
+    /// The caller's allowance, in tests.
+    limit: u32,
+    remaining: u32,
+    /// The time over which a used-up allowance comes back.
+    window_seconds: u64,
+    /// Until all of the allowance is back.
+    reset_seconds: u64,
+    /// What all callers together may aim at one target.
+    target: TargetLimitView,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TargetLimitView {
+    limit: u32,
+    window_seconds: u64,
+}
+
+/// `GET /v1/limits`: what the caller may still ask for.
+pub async fn limits(
+    ClientAccess { caller }: ClientAccess,
+    State(state): State<AppState>,
+) -> Response {
+    let quota = state.quota(&caller);
+    let target = state.config().limits.target;
+    let view = LimitsView {
+        authenticated: !caller.is_anonymous(),
+        limit: quota.rate.tests,
+        remaining: quota.remaining,
+        window_seconds: quota.rate.per.as_secs(),
+        reset_seconds: quota.reset.as_secs(),
+        target: TargetLimitView {
+            limit: target.tests,
+            window_seconds: target.per.as_secs(),
+        },
+    };
+    (quota_headers(&quota), Json(view)).into_response()
 }
 
 /// `GET /v1/measurements/{id}`

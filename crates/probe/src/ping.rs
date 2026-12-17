@@ -12,14 +12,17 @@ use crate::icmp::{self, Family, Kind};
 use crate::measure::{MeasureError, RECEIVE_BUFFER_LEN, millis, next_identifier};
 use crate::socket::IcmpSocket;
 use crate::target::{self, TargetPolicy};
+use crate::throttle::Throttle;
 
 /// Runs a complete ping measurement: validate, resolve, ping, summarise.
 pub async fn measure(
     options: &PingOptions,
     policy: TargetPolicy,
+    throttle: &Throttle,
 ) -> Result<PingResult, MeasureError> {
     options.validate().map_err(OptionsError::from)?;
     let address = target::resolve(&options.target, options.ip_version, policy).await?;
+    throttle.admit(address)?;
     let packets = ping(address, options, policy).await?;
 
     Ok(PingResult {

@@ -15,6 +15,7 @@ use tokio::time::Instant;
 
 use crate::measure::{MeasureError, millis};
 use crate::target::{self, TargetPolicy};
+use crate::throttle::Throttle;
 
 const DNS_PORT: u16 = 53;
 /// The UDP answer size we advertise. Answers up to this size cross the
@@ -47,6 +48,7 @@ pub enum DnsError {
 pub async fn measure(
     options: &DnsOptions,
     policy: TargetPolicy,
+    throttle: &Throttle,
 ) -> Result<DnsResult, MeasureError> {
     options.validate().map_err(OptionsError::from)?;
     let name = query_name(options, policy)?;
@@ -55,8 +57,10 @@ pub async fn measure(
         // A resolver the client names is a target like any other.
         Some(resolver) => {
             let address = target::resolve(resolver, options.ip_version, policy).await?;
+            throttle.admit(address)?;
             (address, Resolver::Named)
         }
+        // The probe's own resolver is its host's to load: it is not counted.
         None => (system_resolver()?, Resolver::System),
     };
     let server = SocketAddr::new(resolver, DNS_PORT);

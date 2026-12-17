@@ -96,6 +96,41 @@ async function api(method, path, body) {
 
 const needsToken = (error) => error.status === 401 || error.status === 403;
 
+// --- The allowance ---------------------------------------------------------
+
+/// What `GET /v1/limits` said last, or null if it could not be asked.
+let limits = null;
+
+function span(seconds) {
+  if (seconds === 3600) return 'hour';
+  if (seconds === 60) return 'minute';
+  return `${seconds} seconds`;
+}
+
+/// Asks the API how many tests are left and shows it next to the form.
+async function loadLimits() {
+  try {
+    limits = await api('GET', '/v1/limits');
+  } catch {
+    limits = null;
+  }
+  const quota = $('quota');
+  quota.hidden = !limits;
+  if (!limits) return;
+
+  quota.textContent = `${limits.remaining} of ${limits.limit} tests left`;
+  quota.classList.toggle('low', limits.remaining === 0);
+  const whose = limits.authenticated ? 'Your token' : 'Your address';
+  const back = limits.resetSeconds
+    ? ` All of them are back in ${Math.ceil(limits.resetSeconds / 60)} min.`
+    : '';
+  quota.title =
+    `${whose} can run ${limits.limit} tests per ${span(limits.windowSeconds)}. ` +
+    `One test is one probe running one measurement.${back}`;
+  // Where nobody needs a token, one can still be entered for its allowance.
+  $('token-button').hidden = false;
+}
+
 // --- Formatting ------------------------------------------------------------
 
 const regionNames = (() => {
@@ -357,6 +392,7 @@ async function submit(event) {
     } else showFormError(error.message);
   } finally {
     $('run').disabled = false;
+    loadLimits();
   }
 }
 
@@ -701,6 +737,11 @@ const RENDERERS = { ping: drawPing, traceroute: drawTraceroute, mtr: drawMtr, dn
 function askForToken(error) {
   $('token-button').hidden = false;
   const dialog = $('token-dialog');
+  // Opened by the visitor on an API that needs no token, not by a refusal.
+  const optional = !error && limits && !limits.authenticated;
+  $('token-intro').textContent = optional
+    ? 'Without a token, measurements count against the allowance of your address. A client token has its own.'
+    : 'This API asks for a client token.';
   $('token-error').textContent =
     error?.status === 403 ? 'That token is not a client token.' : storedToken() ? 'The API did not accept that token.' : '';
   $('token-error').hidden = !$('token-error').textContent;
@@ -717,7 +758,10 @@ async function saveToken(event) {
   if (!token) return;
   storeToken(token);
   $('token-dialog').close();
-  if (await loadProbes()) reopen();
+  if (await loadProbes()) {
+    loadLimits();
+    reopen();
+  }
 }
 
 /// Draws the measurement in the address bar again, after the token changed.
@@ -759,14 +803,17 @@ function start() {
   $('token-forget').addEventListener('click', () => {
     storeToken(null);
     $('token-dialog').close();
-    loadProbes();
+    loadProbes().then(loadLimits);
   });
   if (storedToken()) $('token-button').hidden = false;
 
   window.addEventListener('hashchange', openFromHash);
-  loadProbes().then(openFromHash);
+  loadProbes().then((loaded) => {
+    if (loaded) loadLimits();
+    openFromHash();
+  });
   setInterval(() => {
-    if (!document.hidden && !$('token-dialog').open) loadProbes();
+    if (!document.hidden && !$('token-dialog').open) loadProbes().then((loaded) => loaded && loadLimits());
   }, PROBES_REFRESH_MS);
 }
 

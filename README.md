@@ -41,10 +41,14 @@ curl -s http://127.0.0.1:8080/v1/measurements/<id>
 | `POST /v1/measurements` | client | Creates a measurement and answers `202` with its `id`. The body is `{"type":"…","target":"…"}` plus any option of that type (see below), `limit`, the number of probes to ask (default 1, at most 50), and `locations`, where those probes should be (see "Probe locations"). |
 | `GET /v1/measurements/{id}` | client | The measurement and one result per probe. `status` is `inProgress` until every probe has answered. |
 | `GET /v1/probes` | client | The probes connected right now, with their location. |
+| `GET /v1/limits` | client | What the caller may still ask for (see "Rate limits"). |
 | `GET /v1/probes/ws` | probe | The WebSocket probes connect to. See `crates/proto/src/wire.rs` for the protocol. |
 | `GET /` | none | The web page (see "Web page"), with `/app.css`, `/app.js` and `/favicon.svg`. |
 
 Errors are JSON: `{"error":{"type":"…","message":"…"}}`.
+
+With `--anonymous`, the endpoints marked "client" also answer without a
+token (see "Rate limits").
 
 ### Measurement types
 
@@ -54,7 +58,7 @@ Errors are JSON: `{"error":{"type":"…","message":"…"}}`.
 | `traceroute` | `maxHops` (30, the maximum), `queries` per hop (3, at most 5), `timeoutMs` per hop (1000, at most 1500), `ipVersion` | One entry per hop with who answered each packet (address and, where a reverse lookup finds one, hostname) and how fast, and `reached`: whether the target itself answered. |
 | `mtr` | `packets` per hop (3, at most 16), `maxHops` (30, the maximum), `timeoutMs` per round (1000, at most 1500), `ipVersion` | One entry per hop with who answered, loss and round-trip statistics, and the round-trip time of every packet, and `reached`. |
 | `dns` | `queryType` (`A`; also `AAAA`, `CAA`, `CNAME`, `HTTPS`, `MX`, `NS`, `PTR`, `SOA`, `SRV`, `SVCB`, `TXT`), `resolver` (hostname or IP; the probe's system resolver if left out), `protocol` (`udp` or `tcp`), `timeoutMs` (3000, at most 5000), `ipVersion` | The response code, header flags, the answer and authority records, and how long the resolver took. |
-| `http` | `protocol` (`https` or `http`), `port` (the protocol's own), `method` (`HEAD`; also `GET`, `OPTIONS`), `path` (`/`, may carry a query), `host` (the name to ask the server for, if not the target), `timeoutMs` (10000, at most 15000), `ipVersion` | The status, headers, the start of the body, the TLS version, cipher suite and certificate, and how long resolving, connecting, the TLS handshake, the first byte and the download took. |
+| `http` | `protocol` (`https` or `http`), `port` (the protocol's own), `method` (`HEAD`; also `GET`, `OPTIONS`), `path` (`/`, may carry a query), `host` (the name to ask the server for, if not the target; ports of services that are not HTTP, such as 22 and 25, are refused), `timeoutMs` (10000, at most 15000), `ipVersion` | The status, headers, the start of the body, the TLS version, cipher suite and certificate, and how long resolving, connecting, the TLS handshake, the first byte and the download took. |
 
 Traceroute and MTR use ICMP echo requests. MTR sends one packet to every
 hop per round and one round per second. Loss at a hop in the middle of a path
@@ -127,6 +131,63 @@ Clients send their token the same way:
 curl -s -X POST https://api.example.com/v1/measurements -H "Authorization: Bearer $PINGBB_TOKEN" -H 'content-type: application/json' -d '{"type":"ping","target":"one.one.one.one"}'
 ```
 
+### Rate limits
+
+Limits are counted in tests. One test is one probe running one measurement,
+so a measurement that five probes run costs five. A measurement is charged
+for the probes it found, not for those it asked for, and one that is refused
+costs nothing.
+
+| Limit | Default | Flag |
+|---|---|---|
+| Each client token | 1000 tests per hour | `--client-limit` |
+| Each address without a token | 100 tests per hour | `--anonymous-limit` |
+| Each target, over all callers together | 100 tests per minute | `--target-limit` |
+
+- An allowance refills evenly: with 100 per hour, one test comes back every
+  36 seconds. There is no window that has to end first.
+- Without `--anonymous`, a caller needs a client token. With it, callers
+  without a token are let in and counted by address; this is what opens the
+  web page to everyone. An IPv6 address counts as its /64. A request that
+  presents a token is always judged by that token, so a wrong one is
+  answered `401` and is not treated as no token at all. With `--no-auth`
+  nobody has a token, and everyone is counted by address.
+- The limit per target is what keeps the probes from being used to flood
+  somebody: many callers who each stay within their own allowance still
+  cannot aim more than that at one target. The target is the host a
+  measurement sends traffic to; for a DNS measurement that names a
+  `resolver`, it is the resolver.
+- Each probe also refuses to measure one address more than 30 times a
+  minute, whatever the API asks. Only the probe sees the address behind a
+  name, so this is where many names for one address are caught.
+
+A response to `POST /v1/measurements` says where the caller stands:
+`RateLimit-Limit`, `RateLimit-Remaining` and `RateLimit-Reset`, the seconds
+until the whole allowance is back. A measurement over a limit is answered
+`429` with the error type `rate_limited` or `target_rate_limited` and a
+`Retry-After` header. `GET /v1/limits` reports the same without creating
+anything:
+
+```json
+{"authenticated":false,"limit":100,"remaining":97,"windowSeconds":3600,"resetSeconds":108,"target":{"limit":100,"windowSeconds":60}}
+```
+
+Behind a reverse proxy every connection comes from the proxy, so the API has
+to be told where the proxy reports the client's address:
+
+```bash
+cargo run -p pingbb-api -- --tokens tokens.txt --anonymous --client-ip-header X-Forwarded-For
+```
+
+Only the last address in that header is used: it is the one the proxy
+added, and anything before it was sent by the client. Set the flag only when
+the API cannot be reached except through the proxy, since anyone who could
+would be free to claim any address.
+
+Every measurement is logged with who created it, its type, its target and
+the number of probes, so that a complaint about traffic from a probe can be
+traced. For callers without a token, "who" is their address.
+
 ### Probe locations
 
 The API learns where a probe is from a locations file, a JSON object with one
@@ -183,9 +244,11 @@ remembers it.
 - The page is four static files compiled into the API binary. There is no
   build step and nothing is loaded from another site.
 - It uses the same endpoints as any other client, so it needs a client token
-  unless the API runs with `--no-auth`. The page asks for the token and keeps
-  it in the browser's local storage; "Token" in the header replaces or
-  forgets it. The page itself is public; only the API calls are not.
+  unless the API runs with `--anonymous` or `--no-auth`. The page asks for
+  the token when the API wants one and keeps it in the browser's local
+  storage; "Token" in the header sets, replaces or forgets it. The page
+  itself is public; only the API calls are not.
+- It shows how many tests the visitor has left (see "Rate limits").
 - The location choices come from the probes connected at that moment.
 - What probes report, such as router names, DNS records and HTTP headers and
   bodies, comes from the network and is shown as text only. A
@@ -204,14 +267,24 @@ api.example.com {
 }
 ```
 
+Caddy puts the client's address in `X-Forwarded-For`; start the API with
+`--client-ip-header X-Forwarded-For` so that callers without a token are
+told apart (see "Rate limits").
+
 ### Current limits
 
-- **No rate limiting.** A client token can create measurements without
-  bound, so hand them out only to callers you trust. This is also why the
-  web page cannot be used without a token yet.
+- **Rate limits have gaps.** Reading is not limited, only creating
+  measurements; a reverse proxy can limit requests as such. Every test costs
+  the same, whether it is one ping or an MTR of 16 rounds. The API counts a
+  target by the name it is given, so many names for one address are only
+  caught by the probes' own cap. And there is no list of targets that must
+  not be measured, for those who ask to be left alone.
+- **Limits are lost on restart**, like everything else the API remembers,
+  and every client token has the same allowance.
 - **No TLS in the API itself.** It relies on a reverse proxy for that.
-- **In-memory state.** Measurements are kept for an hour and lost on restart,
-  and only a single API instance is supported.
+- **In-memory state.** Measurements are kept for an hour, or less once
+  50,000 tests are stored, and are lost on restart. Only a single API
+  instance is supported.
 - **Traceroute and MTR are ICMP only.**
 - **DNS has no DNSSEC record types** (`DNSKEY`, `DS`, `RRSIG`), no custom
   port and no trace from the root servers.
@@ -237,6 +310,9 @@ pingbb-probe run --api wss://api.example.com --token-file /etc/pingbb/token
   where anyone on the path could read it. `--allow-plaintext` lifts this for
   a network you trust.
 - When the connection drops, the probe reconnects with exponential backoff.
+- The probe runs at most 8 tests at once and measures one address at most 30
+  times a minute, whatever the API asks. The traffic leaves from the network
+  of whoever hosts the probe, so these caps do not depend on the API.
 
 `ping`, `traceroute`, `mtr`, `dns` and `http` run one measurement from the
 command line and need no API:

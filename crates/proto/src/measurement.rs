@@ -1,5 +1,7 @@
 //! Measurements as the API, its clients and the probes exchange them.
 
+use std::net::IpAddr;
+
 use serde::{Deserialize, Serialize};
 
 use crate::dns::{self, DnsOptions, DnsResult};
@@ -47,6 +49,38 @@ impl MeasurementRequest {
             Self::Dns(options) => Ok(options.validate()?),
             Self::Http(options) => Ok(options.validate()?),
             Self::Mtr(options) => Ok(options.validate()?),
+        }
+    }
+
+    /// The measurement type as it is named in requests.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Ping(_) => "ping",
+            Self::Traceroute(_) => "traceroute",
+            Self::Dns(_) => "dns",
+            Self::Http(_) => "http",
+            Self::Mtr(_) => "mtr",
+        }
+    }
+
+    /// Who the measurement sends traffic to, in the one spelling every
+    /// request for the same host shares. The API counts measurements per
+    /// target by this.
+    ///
+    /// For a DNS measurement that is the resolver it names; the queried name
+    /// if it names none, since the probes' own resolvers are theirs to load.
+    pub fn aim(&self) -> String {
+        let host = match self {
+            Self::Ping(options) => &options.target,
+            Self::Traceroute(options) => &options.target,
+            Self::Dns(options) => options.resolver.as_ref().unwrap_or(&options.target),
+            Self::Http(options) => &options.target,
+            Self::Mtr(options) => &options.target,
+        };
+        match host.parse::<IpAddr>() {
+            // Written out again so that every spelling of an address is one.
+            Ok(address) => address.to_canonical().to_string(),
+            Err(_) => host.trim_end_matches('.').to_ascii_lowercase(),
         }
     }
 }
@@ -152,6 +186,48 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn every_spelling_of_a_target_is_counted_as_one() {
+        let aim = |body: serde_json::Value| {
+            let request: MeasurementRequest = serde_json::from_value(body).unwrap();
+            request.aim()
+        };
+
+        assert_eq!(
+            aim(json!({ "type": "ping", "target": "Ping.BB." })),
+            "ping.bb"
+        );
+        assert_eq!(
+            aim(json!({ "type": "http", "target": "ping.bb" })),
+            "ping.bb"
+        );
+        assert_eq!(
+            aim(json!({ "type": "mtr", "target": "2001:DB8:0:0::1" })),
+            "2001:db8::1"
+        );
+        assert_eq!(
+            aim(json!({ "type": "traceroute", "target": "::ffff:192.0.2.1" })),
+            "192.0.2.1"
+        );
+    }
+
+    #[test]
+    fn a_dns_measurement_is_counted_against_the_resolver_it_names() {
+        let aim = |body: serde_json::Value| {
+            let request: MeasurementRequest = serde_json::from_value(body).unwrap();
+            request.aim()
+        };
+
+        assert_eq!(
+            aim(json!({ "type": "dns", "target": "ping.bb", "resolver": "1.1.1.1" })),
+            "1.1.1.1"
+        );
+        assert_eq!(
+            aim(json!({ "type": "dns", "target": "ping.bb" })),
+            "ping.bb"
+        );
+    }
 
     #[test]
     fn a_request_body_carries_its_options_next_to_the_type() {

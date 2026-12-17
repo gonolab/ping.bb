@@ -16,6 +16,7 @@ use crate::icmp::{self, Family};
 use crate::measure::{MeasureError, RECEIVE_BUFFER_LEN, next_identifier};
 use crate::socket::IcmpSocket;
 use crate::target::{self, TargetPolicy};
+use crate::throttle::Throttle;
 use crate::traceroute::{End, PAYLOAD, QUERY_GAP, Round};
 
 /// Time from the start of one round to the start of the next, as in `mtr`.
@@ -32,9 +33,11 @@ const SILENT_TAIL: usize = 3;
 pub async fn measure(
     options: &MtrOptions,
     policy: TargetPolicy,
+    throttle: &Throttle,
 ) -> Result<MtrResult, MeasureError> {
     options.validate().map_err(OptionsError::from)?;
     let address = target::resolve(&options.target, options.ip_version, policy).await?;
+    throttle.admit(address)?;
     let (hops, reached) = probe_path(address, options, policy).await?;
     let names = dns::reverse_names(&answering_addresses(&hops)).await;
 

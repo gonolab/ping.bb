@@ -102,6 +102,19 @@ impl Default for HttpOptions {
     }
 }
 
+/// Ports an HTTP measurement may not be sent to: those of well-known
+/// services that are not HTTP, such as SSH, SMTP and IRC. A request to one
+/// of them measures nothing; it only pokes at that service, or finds out
+/// whether it is there. This is the list of ports browsers refuse to connect
+/// to for the same reason (the "bad ports" of the Fetch standard).
+pub const BLOCKED_PORTS: &[u16] = &[
+    1, 7, 9, 11, 13, 15, 17, 19, 20, 21, 22, 23, 25, 37, 42, 43, 53, 69, 77, 79, 87, 95, 101, 102,
+    103, 104, 109, 110, 111, 113, 115, 117, 119, 123, 135, 137, 139, 143, 161, 179, 389, 427, 465,
+    512, 513, 514, 515, 526, 530, 531, 532, 540, 548, 554, 556, 563, 587, 601, 636, 989, 990, 993,
+    995, 1719, 1720, 1723, 2049, 3659, 4045, 4190, 5060, 5061, 6000, 6566, 6665, 6666, 6667, 6668,
+    6669, 6679, 6697, 10080,
+];
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum OptionsError {
     #[error(
@@ -116,6 +129,8 @@ pub enum OptionsError {
     Host,
     #[error("port must be between 1 and 65535")]
     Port,
+    #[error("port {0} belongs to a service that is not HTTP and cannot be measured")]
+    BlockedPort(u16),
     #[error(
         "path must start with '/' and be at most {} printable ASCII characters, without \
          spaces or '#'",
@@ -157,6 +172,11 @@ impl HttpOptions {
         }
         if self.port == Some(0) {
             return Err(OptionsError::Port);
+        }
+        if let Some(port) = self.port
+            && BLOCKED_PORTS.contains(&port)
+        {
+            return Err(OptionsError::BlockedPort(port));
         }
         // The path goes into the request line as it is, so it must not be
         // able to end that line or smuggle in anything else.
@@ -340,6 +360,25 @@ mod tests {
         assert_eq!(invalid(|o| o.port = Some(0)), OptionsError::Port);
         assert_eq!(invalid(|o| o.timeout_ms = 100), OptionsError::Timeout);
         assert_eq!(invalid(|o| o.timeout_ms = 60_000), OptionsError::Timeout);
+    }
+
+    #[test]
+    fn ports_of_services_that_are_not_http_are_refused() {
+        let on_port = |port| HttpOptions {
+            port: Some(port),
+            ..HttpOptions::new("ping.bb")
+        };
+
+        for port in [22, 25, 53, 6667] {
+            assert_eq!(
+                on_port(port).validate(),
+                Err(OptionsError::BlockedPort(port)),
+                "{port}"
+            );
+        }
+        for port in [80, 443, 3000, 8080, 8443] {
+            assert_eq!(on_port(port).validate(), Ok(()), "{port}");
+        }
     }
 
     #[test]

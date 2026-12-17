@@ -1,0 +1,294 @@
+//! Rate limits, as the API and the probe both enforce them.
+//!
+//! A limit is a token bucket: `tests` credits that refill evenly over `per`.
+//! Someone who has used nothing can spend the whole amount at once, and gets
+//! it back at a steady rate afterwards. There is no window to wait out and
+//! no boundary at which the full amount comes back in one step.
+
+use std::collections::HashMap;
+use std::hash::Hash;
+use std::net::IpAddr;
+use std::time::{Duration, Instant};
+
+/// How many tests are allowed over how long.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rate {
+    pub tests: u32,
+    pub per: Duration,
+}
+
+impl Rate {
+    pub const fn per_minute(tests: u32) -> Self {
+        Self {
+            tests,
+            per: Duration::from_secs(60),
+        }
+    }
+
+    pub const fn per_hour(tests: u32) -> Self {
+        Self {
+            tests,
+            per: Duration::from_secs(60 * 60),
+        }
+    }
+
+    /// Credits that come back per second.
+    fn refill(self) -> f64 {
+        f64::from(self.tests) / self.per.as_secs_f64()
+    }
+}
+
+/// Why a request for credits was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Shortfall {
+    /// What was asked for.
+    pub cost: u32,
+    /// What was there to take.
+    pub remaining: u32,
+    /// When the same request would pass. `None` if it never will, because it
+    /// asks for more than the limit allows altogether.
+    pub retry_after: Option<Duration>,
+}
+
+/// One bucket per key, all with the same [`Rate`].
+///
+/// Only keys that have used something are stored; a key whose credits have
+/// all come back is the same as one never seen and [`Buckets::sweep`] drops
+/// it.
+#[derive(Debug)]
+pub struct Buckets<K> {
+    rate: Rate,
+    used: HashMap<K, Used>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Used {
+    /// Credits in use at `at`. They come back at the rate's pace.
+    amount: f64,
+    at: Instant,
+}
+
+impl<K: Hash + Eq> Buckets<K> {
+    pub fn new(rate: Rate) -> Self {
+        Self {
+            rate,
+            used: HashMap::new(),
+        }
+    }
+
+    pub fn rate(&self) -> Rate {
+        self.rate
+    }
+
+    /// How many keys are being kept track of.
+    pub fn len(&self) -> usize {
+        self.used.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.used.is_empty()
+    }
+
+    pub fn contains(&self, key: &K) -> bool {
+        self.used.contains_key(key)
+    }
+
+    fn in_use(&self, key: &K, now: Instant) -> f64 {
+        self.used.get(key).map_or(0.0, |used| {
+            let returned =
+                now.saturating_duration_since(used.at).as_secs_f64() * self.rate.refill();
+            (used.amount - returned).max(0.0)
+        })
+    }
+
+    /// Whole credits `key` can spend right now.
+    pub fn remaining(&self, key: &K, now: Instant) -> u32 {
+        let free = f64::from(self.rate.tests) - self.in_use(key, now);
+        // A credit that is back but for a rounding error counts as back.
+        (free + 1e-6).floor().max(0.0) as u32
+    }
+
+    /// How long until `key` has all of its credits again.
+    pub fn full_in(&self, key: &K, now: Instant) -> Duration {
+        seconds(self.in_use(key, now) / self.rate.refill())
+    }
+
+    /// Whether `key` could spend `cost` credits now, without spending them.
+    pub fn check(&self, key: &K, cost: u32, now: Instant) -> Result<(), Shortfall> {
+        let remaining = self.remaining(key, now);
+        if cost <= remaining {
+            return Ok(());
+        }
+        let retry_after = (cost <= self.rate.tests).then(|| {
+            let missing = f64::from(cost) - (f64::from(self.rate.tests) - self.in_use(key, now));
+            seconds(missing / self.rate.refill())
+        });
+        Err(Shortfall {
+            cost,
+            remaining,
+            retry_after,
+        })
+    }
+
+    /// Spends `cost` credits of `key`, whether or not it has them. Call
+    /// [`Buckets::check`] first; the two are separate so that several limits
+    /// can be checked before any of them is charged.
+    pub fn charge(&mut self, key: K, cost: u32, now: Instant) {
+        let amount = self.in_use(&key, now) + f64::from(cost);
+        self.used.insert(key, Used { amount, at: now });
+    }
+
+    /// [`Buckets::check`] and, if that passes, [`Buckets::charge`].
+    pub fn take(&mut self, key: K, cost: u32, now: Instant) -> Result<(), Shortfall> {
+        self.check(&key, cost, now)?;
+        self.charge(key, cost, now);
+        Ok(())
+    }
+
+    /// Forgets the keys whose credits have all come back.
+    pub fn sweep(&mut self, now: Instant) {
+        let refill = self.rate.refill();
+        self.used.retain(|_, used| {
+            let returned = now.saturating_duration_since(used.at).as_secs_f64() * refill;
+            used.amount - returned > 0.0
+        });
+    }
+}
+
+/// Rounded up to whole seconds, which is what `Retry-After` can carry: a
+/// caller that waits this long is never a moment too early.
+fn seconds(seconds: f64) -> Duration {
+    Duration::from_secs(seconds.max(0.0).ceil() as u64)
+}
+
+/// The address a limit is counted against.
+///
+/// An IPv6 address stands for its whole /64, because that is what a single
+/// subscriber or host is usually given: counting each address on its own
+/// would hand such a network 2^64 separate allowances. An IPv4 address that
+/// arrives mapped into IPv6 counts as the IPv4 address it is.
+pub fn address_key(address: IpAddr) -> IpAddr {
+    match address.to_canonical() {
+        IpAddr::V4(address) => IpAddr::V4(address),
+        IpAddr::V6(address) => {
+            let network = u128::from(address) & !u128::from(u64::MAX);
+            IpAddr::V6(network.into())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const KEY: &str = "someone";
+
+    fn after(start: Instant, seconds: u64) -> Instant {
+        start + Duration::from_secs(seconds)
+    }
+
+    #[test]
+    fn the_whole_amount_can_be_spent_at_once_but_no_more() {
+        let now = Instant::now();
+        let mut buckets = Buckets::new(Rate::per_minute(10));
+
+        assert_eq!(buckets.remaining(&KEY, now), 10);
+        assert_eq!(buckets.take(KEY, 10, now), Ok(()));
+        assert_eq!(buckets.remaining(&KEY, now), 0);
+        assert_eq!(
+            buckets.take(KEY, 1, now),
+            Err(Shortfall {
+                cost: 1,
+                remaining: 0,
+                retry_after: Some(Duration::from_secs(6)),
+            })
+        );
+        // A refusal costs nothing.
+        assert_eq!(buckets.full_in(&KEY, now), Duration::from_secs(60));
+    }
+
+    #[test]
+    fn credits_come_back_evenly() {
+        let start = Instant::now();
+        let mut buckets = Buckets::new(Rate::per_minute(10));
+        buckets.charge(KEY, 10, start);
+
+        assert_eq!(buckets.remaining(&KEY, after(start, 5)), 0);
+        assert_eq!(buckets.remaining(&KEY, after(start, 6)), 1);
+        assert_eq!(buckets.remaining(&KEY, after(start, 30)), 5);
+        assert_eq!(buckets.remaining(&KEY, after(start, 60)), 10);
+        // And never more than the limit, however long the wait.
+        assert_eq!(buckets.remaining(&KEY, after(start, 6000)), 10);
+        assert_eq!(
+            buckets.full_in(&KEY, after(start, 45)),
+            Duration::from_secs(15)
+        );
+    }
+
+    #[test]
+    fn the_wait_is_for_what_is_missing() {
+        let start = Instant::now();
+        let mut buckets = Buckets::new(Rate::per_minute(10));
+        buckets.charge(KEY, 8, start);
+
+        let shortfall = buckets.check(&KEY, 5, start).unwrap_err();
+        assert_eq!(shortfall.remaining, 2);
+        // Three more credits at one per six seconds.
+        assert_eq!(shortfall.retry_after, Some(Duration::from_secs(18)));
+        assert!(buckets.check(&KEY, 5, after(start, 17)).is_err());
+        assert_eq!(buckets.check(&KEY, 5, after(start, 18)), Ok(()));
+    }
+
+    #[test]
+    fn asking_for_more_than_the_limit_never_passes() {
+        let buckets: Buckets<&str> = Buckets::new(Rate::per_minute(10));
+
+        let shortfall = buckets.check(&KEY, 11, Instant::now()).unwrap_err();
+        assert_eq!(shortfall.retry_after, None);
+        assert_eq!(shortfall.remaining, 10);
+    }
+
+    #[test]
+    fn keys_do_not_share_credits() {
+        let now = Instant::now();
+        let mut buckets = Buckets::new(Rate::per_minute(10));
+        buckets.charge("one", 10, now);
+
+        assert_eq!(buckets.remaining(&"one", now), 0);
+        assert_eq!(buckets.remaining(&"other", now), 10);
+    }
+
+    #[test]
+    fn a_sweep_forgets_only_keys_that_are_full_again() {
+        let start = Instant::now();
+        let mut buckets = Buckets::new(Rate::per_minute(10));
+        buckets.charge("light", 1, start);
+        buckets.charge("heavy", 10, start);
+
+        buckets.sweep(after(start, 10));
+        assert!(!buckets.contains(&"light"));
+        assert!(buckets.contains(&"heavy"));
+        assert_eq!(buckets.remaining(&"heavy", after(start, 10)), 1);
+
+        buckets.sweep(after(start, 60));
+        assert!(buckets.is_empty());
+    }
+
+    #[test]
+    fn an_ipv6_address_counts_as_its_slash_64() {
+        let key = |text: &str| address_key(text.parse().unwrap());
+
+        assert_eq!(key("2001:db8:1:2:3:4:5:6"), key("2001:db8:1:2::1"));
+        assert_ne!(key("2001:db8:1:2::1"), key("2001:db8:1:3::1"));
+        assert_eq!(key("2001:db8:1:2:3:4:5:6").to_string(), "2001:db8:1:2::");
+    }
+
+    #[test]
+    fn an_ipv4_address_counts_as_itself_even_when_mapped() {
+        let key = |text: &str| address_key(text.parse().unwrap());
+
+        assert_eq!(key("192.0.2.7").to_string(), "192.0.2.7");
+        assert_ne!(key("192.0.2.7"), key("192.0.2.8"));
+        assert_eq!(key("::ffff:192.0.2.7"), key("192.0.2.7"));
+    }
+}

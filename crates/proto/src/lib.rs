@@ -9,6 +9,7 @@ pub mod location;
 pub mod measurement;
 pub mod mtr;
 pub mod ping;
+pub mod rate;
 pub mod target;
 pub mod traceroute;
 pub mod wire;

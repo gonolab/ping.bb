@@ -21,11 +21,17 @@ use tokio_tungstenite::tungstenite::http::{HeaderValue, StatusCode, Uri};
 use tokio_tungstenite::tungstenite::{self, Message};
 
 use crate::target::TargetPolicy;
+use crate::throttle::Throttle;
 use crate::{dns, http, mtr, ping, traceroute};
 
 /// Tests beyond this many at once are refused rather than queued, so one
 /// probe's uplink is never saturated by measurements.
 const MAX_CONCURRENT_TESTS: usize = 8;
+
+/// Tests per minute against one address, whatever the API asks for. A ping
+/// at this rate is a handful of packets per second: enough to measure with,
+/// useless to attack with. See [`Throttle`].
+const TESTS_PER_ADDRESS_PER_MINUTE: u32 = 30;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const MIN_BACKOFF: Duration = Duration::from_secs(1);
@@ -40,6 +46,9 @@ pub struct AgentConfig {
     authorization: Option<HeaderValue>,
     tls: Arc<ClientConfig>,
     policy: TargetPolicy,
+    /// Kept across reconnects, so that dropping the connection does not
+    /// reset the counts.
+    throttle: Arc<Throttle>,
 }
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
@@ -110,6 +119,7 @@ impl AgentConfig {
             authorization,
             tls,
             policy,
+            throttle: Arc::new(Throttle::per_minute(TESTS_PER_ADDRESS_PER_MINUTE)),
         })
     }
 }
@@ -218,7 +228,8 @@ async fn session(config: &AgentConfig) -> Result<Infallible, SessionEnd> {
                 match message {
                     Message::Text(text) => match serde_json::from_str(text.as_str()) {
                         Ok(ApiMessage::Measure { measurement_id, request }) => {
-                            spawn_test(measurement_id, request, config.policy, &slots, &reports);
+                            let throttle = Arc::clone(&config.throttle);
+                            spawn_test(measurement_id, request, config.policy, throttle, &slots, &reports);
                         }
                         // A newer API may ask for a measurement this probe
                         // does not know. Saying so beats letting it time out.
@@ -256,6 +267,7 @@ fn spawn_test(
     measurement_id: String,
     request: MeasurementRequest,
     policy: TargetPolicy,
+    throttle: Arc<Throttle>,
     slots: &Arc<Semaphore>,
     reports: &mpsc::Sender<ProbeMessage>,
 ) {
@@ -264,7 +276,7 @@ fn spawn_test(
     tokio::spawn(async move {
         let state = match slot {
             // The slot is held until the test is over.
-            Ok(_slot) => run_test(&request, policy).await,
+            Ok(_slot) => run_test(&request, policy, &throttle).await,
             Err(_) => TestState::Failed {
                 error: "the probe is busy".to_owned(),
             },
@@ -294,21 +306,25 @@ fn unknown_measurement(text: &str) -> Option<ProbeMessage> {
     })
 }
 
-async fn run_test(request: &MeasurementRequest, policy: TargetPolicy) -> TestState {
+async fn run_test(
+    request: &MeasurementRequest,
+    policy: TargetPolicy,
+    throttle: &Throttle,
+) -> TestState {
     let outcome = match request {
-        MeasurementRequest::Ping(options) => ping::measure(options, policy)
+        MeasurementRequest::Ping(options) => ping::measure(options, policy, throttle)
             .await
             .map(MeasurementResult::Ping),
-        MeasurementRequest::Traceroute(options) => traceroute::measure(options, policy)
+        MeasurementRequest::Traceroute(options) => traceroute::measure(options, policy, throttle)
             .await
             .map(MeasurementResult::Traceroute),
-        MeasurementRequest::Dns(options) => dns::measure(options, policy)
+        MeasurementRequest::Dns(options) => dns::measure(options, policy, throttle)
             .await
             .map(MeasurementResult::Dns),
-        MeasurementRequest::Http(options) => http::measure(options, policy)
+        MeasurementRequest::Http(options) => http::measure(options, policy, throttle)
             .await
             .map(|result| MeasurementResult::Http(Box::new(result))),
-        MeasurementRequest::Mtr(options) => mtr::measure(options, policy)
+        MeasurementRequest::Mtr(options) => mtr::measure(options, policy, throttle)
             .await
             .map(MeasurementResult::Mtr),
     };
@@ -540,6 +556,46 @@ mod tests {
             matches!(end, SessionEnd::Closed(_) | SessionEnd::WebSocket(_)),
             "{end}"
         );
+    }
+
+    #[tokio::test]
+    async fn an_address_measured_too_often_is_refused_whatever_it_is_called() {
+        let throttle = Throttle::per_minute(1);
+        let ping = |target: &str| {
+            let request =
+                json!({ "type": "ping", "target": target, "packets": 1, "timeoutMs": 500 });
+            serde_json::from_value::<MeasurementRequest>(request).unwrap()
+        };
+
+        // Whether this ping works depends on the machine's ICMP permissions;
+        // it counts either way.
+        run_test(&ping("127.0.0.1"), TargetPolicy::AllowPrivate, &throttle).await;
+
+        // The same address under another name.
+        let again = run_test(&ping("localhost"), TargetPolicy::AllowPrivate, &throttle).await;
+        let TestState::Failed { error } = again else {
+            panic!("expected a refusal, got {again:?}");
+        };
+        assert!(
+            error.starts_with("this probe measures one address at most 1 times per minute"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_target_does_not_use_up_the_allowance_of_its_address() {
+        let throttle = Throttle::per_minute(1);
+        let request =
+            json!({ "type": "ping", "target": "127.0.0.1", "packets": 1, "timeoutMs": 500 });
+        let request: MeasurementRequest = serde_json::from_value(request).unwrap();
+
+        for _ in 0..3 {
+            let refused = run_test(&request, TargetPolicy::PublicOnly, &throttle).await;
+            let TestState::Failed { error } = refused else {
+                panic!("expected a refusal, got {refused:?}");
+            };
+            assert_eq!(error, "127.0.0.1 is a private or reserved address");
+        }
     }
 
     #[test]

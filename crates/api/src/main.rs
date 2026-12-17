@@ -3,10 +3,13 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use axum::http::HeaderName;
 use clap::{Args, Parser, Subcommand};
 use pingbb_api::auth::{NewToken, Role, TokenSet, validate_name};
+use pingbb_api::limits::Limits;
 use pingbb_api::locations::ProbeLocations;
 use pingbb_api::{AppState, Auth, Config, router};
+use pingbb_proto::rate::Rate;
 use tokio::net::TcpListener;
 use tracing::{info, warn};
 
@@ -47,6 +50,32 @@ struct ServeArgs {
     /// only ask for probes by location if their location is listed here
     #[arg(long, value_name = "FILE")]
     locations: Option<PathBuf>,
+
+    /// Let clients create measurements without a token, each address at the
+    /// --anonymous-limit. This is what opens the web page to everyone
+    #[arg(long, conflicts_with = "no_auth")]
+    anonymous: bool,
+
+    /// Tests per hour each client token may run. One test is one probe
+    /// running one measurement
+    #[arg(long, value_name = "TESTS", default_value_t = 1000, value_parser = clap::value_parser!(u32).range(1..))]
+    client_limit: u32,
+
+    /// Tests per hour each address may run without a token. An IPv6 address
+    /// counts as its /64
+    #[arg(long, value_name = "TESTS", default_value_t = 100, value_parser = clap::value_parser!(u32).range(1..))]
+    anonymous_limit: u32,
+
+    /// Tests per minute that all callers together may aim at one target
+    #[arg(long, value_name = "TESTS", default_value_t = 100, value_parser = clap::value_parser!(u32).range(1..))]
+    target_limit: u32,
+
+    /// Header in which the reverse proxy in front of the API reports the
+    /// client's address, e.g. 'X-Forwarded-For'; its last address is used.
+    /// Set it only if the API can be reached through that proxy alone:
+    /// anyone else could put any address there
+    #[arg(long, value_name = "NAME")]
+    client_ip_header: Option<HeaderName>,
 }
 
 #[derive(Subcommand)]
@@ -103,7 +132,21 @@ async fn main() -> ExitCode {
         None => ProbeLocations::default(),
     };
 
-    match serve(cli.serve.listen, auth, locations).await {
+    let serve_args = &cli.serve;
+    let config = Config {
+        limits: Limits {
+            client: Rate::per_hour(serve_args.client_limit),
+            anonymous: Rate::per_hour(serve_args.anonymous_limit),
+            target: Rate::per_minute(serve_args.target_limit),
+        },
+        // Without authentication nobody has a token to present.
+        anonymous: serve_args.anonymous || serve_args.no_auth,
+        client_ip_header: serve_args.client_ip_header.clone(),
+        ..Config::default()
+    };
+    describe_limits(&config, serve_args);
+
+    match serve(cli.serve.listen, config, auth, locations).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("pingbb-api: {error}");
@@ -171,13 +214,47 @@ fn load_locations(path: &Path, auth: &Auth) -> Result<ProbeLocations, String> {
     Ok(locations)
 }
 
-async fn serve(listen: SocketAddr, auth: Auth, locations: ProbeLocations) -> io::Result<()> {
-    let state = AppState::with_locations(Config::default(), auth, locations);
+/// Logs who may use the API how much, and what looks like a mistake in it.
+fn describe_limits(config: &Config, args: &ServeArgs) {
+    let listen = args.listen;
+    let limits = &config.limits;
+    info!(
+        per_client_per_hour = limits.client.tests,
+        per_address_per_hour = limits.anonymous.tests,
+        per_target_per_minute = limits.target.tests,
+        anonymous = config.anonymous,
+        "rate limits"
+    );
+    match &config.client_ip_header {
+        Some(header) if !listen.ip().is_loopback() => warn!(
+            %header,
+            "the client's address is taken from a header, but the API does not listen on \
+             loopback only: whoever reaches it directly can claim any address"
+        ),
+        Some(_) => {}
+        // On loopback and open to everyone: most likely behind a proxy.
+        None if args.anonymous && listen.ip().is_loopback() => warn!(
+            "clients without a token are told apart by address, and behind a reverse proxy \
+             every client has the proxy's: pass --client-ip-header to tell them apart"
+        ),
+        None => {}
+    }
+}
+
+async fn serve(
+    listen: SocketAddr,
+    config: Config,
+    auth: Auth,
+    locations: ProbeLocations,
+) -> io::Result<()> {
+    let state = AppState::with_locations(config, auth, locations);
     state.spawn_sweeper();
 
     let listener = TcpListener::bind(listen).await?;
     info!(address = %listener.local_addr()?, "listening");
-    axum::serve(listener, router(state))
+    // The peer address is how callers without a token are told apart.
+    let service = router(state).into_make_service_with_connect_info::<SocketAddr>();
+    axum::serve(listener, service)
         .with_graceful_shutdown(shutdown_signal())
         .await
 }

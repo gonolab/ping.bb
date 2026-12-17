@@ -100,6 +100,8 @@
         <select id="add-location" aria-label="Add a location" hidden>
           <option value="">Add a location…</option>
         </select>
+        <span class="spacer"></span>
+        <span id="quota" class="quota" hidden></span>
       </div>
 
       <p id="form-error" class="error" role="alert" hidden></p>
@@ -126,7 +128,7 @@
   <dialog id="token-dialog">
     <form id="token-form">
       <h2>Client token</h2>
-      <p>This API asks for a client token. It is kept in this browser only and sent with every request to the API.</p>
+      <p><span id="token-intro">This API asks for a client token.</span> It is kept in this browser only and sent with every request to the API.</p>
       <label class="field">
         <span>Token</span>
         <input id="token" type="password" autocomplete="off" spellcheck="false" required>

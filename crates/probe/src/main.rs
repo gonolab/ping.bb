@@ -16,6 +16,7 @@ mod mtr;
 mod ping;
 mod socket;
 mod target;
+mod throttle;
 mod tls;
 mod traceroute;
 
@@ -32,6 +33,7 @@ use pingbb_proto::traceroute::{self as trace, HopProbe, TracerouteOptions, Trace
 
 use crate::agent::AgentConfig;
 use crate::target::TargetPolicy;
+use crate::throttle::Throttle;
 
 #[derive(Parser)]
 #[command(name = "pingbb-probe", version, about)]
@@ -380,7 +382,7 @@ async fn run_ping(args: PingArgs) -> ExitCode {
     };
     let policy = target_policy(args.allow_private);
 
-    let result = match ping::measure(&options, policy).await {
+    let result = match ping::measure(&options, policy, &Throttle::unlimited()).await {
         Ok(result) => result,
         Err(error) => {
             eprintln!("pingbb-probe: {error}");
@@ -459,7 +461,7 @@ async fn run_traceroute(args: TracerouteArgs) -> ExitCode {
     };
     let policy = target_policy(args.allow_private);
 
-    let result = match traceroute::measure(&options, policy).await {
+    let result = match traceroute::measure(&options, policy, &Throttle::unlimited()).await {
         Ok(result) => result,
         Err(error) => {
             eprintln!("pingbb-probe: {error}");
@@ -539,7 +541,7 @@ async fn run_mtr(args: MtrArgs) -> ExitCode {
     };
     let policy = target_policy(args.allow_private);
 
-    let result = match mtr::measure(&options, policy).await {
+    let result = match mtr::measure(&options, policy, &Throttle::unlimited()).await {
         Ok(result) => result,
         Err(error) => {
             eprintln!("pingbb-probe: {error}");
@@ -641,7 +643,7 @@ async fn run_dns(args: DnsArgs) -> ExitCode {
     };
     let policy = target_policy(args.allow_private);
 
-    let result = match dns::measure(&options, policy).await {
+    let result = match dns::measure(&options, policy, &Throttle::unlimited()).await {
         Ok(result) => result,
         Err(error) => {
             eprintln!("pingbb-probe: {error}");
@@ -768,7 +770,7 @@ async fn run_http(args: HttpArgs) -> ExitCode {
     options.ip_version = ip_version(args.ipv4, args.ipv6);
     let policy = target_policy(args.allow_private);
 
-    let result = match http::measure(&options, policy).await {
+    let result = match http::measure(&options, policy, &Throttle::unlimited()).await {
         Ok(result) => result,
         Err(error) => {
             eprintln!("pingbb-probe: {error}");

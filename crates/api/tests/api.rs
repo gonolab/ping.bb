@@ -9,8 +9,10 @@ use axum::body::{Body, to_bytes};
 use axum::http::{HeaderMap, Request, StatusCode, header};
 use futures_util::{SinkExt, StreamExt};
 use pingbb_api::auth::{NewToken, TokenSet};
+use pingbb_api::limits::Limits;
 use pingbb_api::locations::ProbeLocations;
 use pingbb_api::{AppState, Auth, Config, router};
+use pingbb_proto::rate::Rate;
 use serde_json::{Value, json};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -35,6 +37,11 @@ impl TestApi {
 
     /// An API that knows the probe `tokyo-1` and the client `website`.
     async fn start_with_tokens() -> Self {
+        Self::start_with_tokens_and(Config::default()).await
+    }
+
+    /// [`TestApi::start_with_tokens`], with the given limits and settings.
+    async fn start_with_tokens_and(config: Config) -> Self {
         let probe = NewToken::generate().unwrap();
         let client = NewToken::generate().unwrap();
         let file = format!(
@@ -42,12 +49,18 @@ impl TestApi {
             probe.digest, client.digest
         );
         let auth = Auth::Tokens(TokenSet::parse(&file).unwrap());
-        Self::serve(auth, Some(client.secret), Some(probe.secret)).await
+        let state = AppState::new(config, auth);
+        Self::serve_state(state, Some(client.secret), Some(probe.secret)).await
     }
 
     /// An API that knows the probes `tokyo-1`, `tokyo-2` and `frankfurt-1`
     /// and where they are, with all three connected, in that order.
     async fn start_with_fleet() -> (Self, Vec<FakeProbe>) {
+        Self::start_with_fleet_and(Config::default()).await
+    }
+
+    /// [`TestApi::start_with_fleet`], with the given limits and settings.
+    async fn start_with_fleet_and(config: Config) -> (Self, Vec<FakeProbe>) {
         let names = ["tokyo-1", "tokyo-2", "frankfurt-1"];
         let tokens: Vec<NewToken> = names
             .iter()
@@ -70,7 +83,7 @@ impl TestApi {
         )
         .unwrap();
         let auth = Auth::Tokens(TokenSet::parse(&file).unwrap());
-        let state = AppState::with_locations(Config::default(), auth, locations);
+        let state = AppState::with_locations(config, auth, locations);
         let api = Self::serve_state(state, Some(client.secret), None).await;
 
         let mut probes = Vec::new();
@@ -98,7 +111,9 @@ impl TestApi {
         let app = router(state);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let served = app.clone();
+        let served = app
+            .clone()
+            .into_make_service_with_connect_info::<SocketAddr>();
         tokio::spawn(async move { axum::serve(listener, served).await.unwrap() });
         Self {
             app,
@@ -135,12 +150,28 @@ impl TestApi {
         path: &str,
         body: Option<Value>,
     ) -> (StatusCode, HeaderMap, Value) {
+        self.request_from(None, token, method, path, body).await
+    }
+
+    /// Sends a request the way a reverse proxy passes it on: with the
+    /// client's address in `X-Forwarded-For`, if one is given.
+    async fn request_from(
+        &self,
+        forwarded_for: Option<&str>,
+        token: Option<&str>,
+        method: &str,
+        path: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, HeaderMap, Value) {
         let mut request = Request::builder()
             .method(method)
             .uri(path)
             .header(header::CONTENT_TYPE, "application/json");
         if let Some(token) = token {
             request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
+        }
+        if let Some(addresses) = forwarded_for {
+            request = request.header("x-forwarded-for", addresses);
         }
         let request = request
             .body(body.map_or_else(Body::empty, |body| Body::from(body.to_string())))
@@ -235,6 +266,12 @@ impl FakeProbe {
     }
 
     /// The close reason the API gives, skipping anything sent before it.
+    /// Asserts that the API sends nothing for a moment.
+    async fn expect_silence(&mut self) {
+        let waited = tokio::time::timeout(Duration::from_millis(100), self.socket.next()).await;
+        assert!(waited.is_err(), "the probe was sent {waited:?}");
+    }
+
     async fn close_reason(&mut self) -> String {
         loop {
             match self.socket.next().await {
@@ -385,6 +422,8 @@ async fn invalid_requests_are_rejected_before_reaching_a_probe() {
         json!({ "type": "http", "target": "ping.bb", "protocol": "ftp" }),
         json!({ "type": "http", "target": "ping.bb", "port": 0 }),
         json!({ "type": "http", "target": "ping.bb", "port": 70000 }),
+        // The SSH port: not something to send HTTP requests to.
+        json!({ "type": "http", "target": "ping.bb", "port": 22 }),
         json!({ "type": "http", "target": "ping.bb", "path": "/a b" }),
         json!({ "type": "http", "target": "ping.bb", "path": "/\r\nX-Injected: 1" }),
         json!({ "type": "http", "target": "ping.bb", "host": "evil\r\nX-Injected: 1" }),
@@ -1033,4 +1072,313 @@ async fn the_web_page_loads_nothing_from_elsewhere_and_has_nothing_inline() {
     }
     assert_eq!(page.matches("<script").count(), 1);
     assert!(page.contains(r#"<script src="/app.js" defer></script>"#));
+}
+
+/// The value of a response header that holds a number.
+fn number(headers: &HeaderMap, name: &str) -> Option<u64> {
+    let value = headers.get(name)?.to_str().unwrap();
+    Some(value.parse().unwrap())
+}
+
+fn ping() -> Value {
+    json!({ "type": "ping", "target": "ping.bb" })
+}
+
+/// Limits small enough to run into.
+fn tight(client: u32, anonymous: u32, target: u32) -> Config {
+    Config {
+        limits: Limits {
+            client: Rate::per_hour(client),
+            anonymous: Rate::per_hour(anonymous),
+            target: Rate::per_minute(target),
+        },
+        ..Config::default()
+    }
+}
+
+/// An API that lets clients in without a token and is told their address by
+/// a reverse proxy.
+fn open_to_everyone(config: Config) -> Config {
+    Config {
+        anonymous: true,
+        client_ip_header: Some("x-forwarded-for".parse().unwrap()),
+        ..config
+    }
+}
+
+impl TestApi {
+    /// Creates a measurement as the client at `address`, without a token.
+    async fn create_from(&self, address: &str, body: Value) -> (StatusCode, HeaderMap, Value) {
+        self.request_from(Some(address), None, "POST", "/v1/measurements", Some(body))
+            .await
+    }
+
+    async fn create_with_headers(&self, body: Value) -> (StatusCode, HeaderMap, Value) {
+        let token = self.client_token.as_deref();
+        self.request_as(token, "POST", "/v1/measurements", Some(body))
+            .await
+    }
+}
+
+#[tokio::test]
+async fn a_measurement_says_what_is_left_of_the_allowance() {
+    let api = TestApi::start_with_tokens().await;
+    let _probe = api.connect_probe().await;
+
+    let (status, headers, _body) = api.create_with_headers(ping()).await;
+
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(number(&headers, "ratelimit-limit"), Some(1000));
+    assert_eq!(number(&headers, "ratelimit-remaining"), Some(999));
+    // One test of a thousand per hour is back within four seconds.
+    assert_eq!(number(&headers, "ratelimit-reset"), Some(4));
+
+    let (status, limits) = api.get("/v1/limits").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(limits["authenticated"], true);
+    assert_eq!(limits["limit"], 1000);
+    assert_eq!(limits["remaining"], 999);
+    assert_eq!(limits["windowSeconds"], 3600);
+    assert_eq!(
+        limits["target"],
+        json!({ "limit": 100, "windowSeconds": 60 })
+    );
+}
+
+#[tokio::test]
+async fn a_client_over_its_limit_is_refused() {
+    let api = TestApi::start_with_tokens_and(tight(3, 100, 100)).await;
+    let mut probe = api.connect_probe().await;
+
+    for left in [2, 1, 0] {
+        let (status, headers, _body) = api.create_with_headers(ping()).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert_eq!(number(&headers, "ratelimit-remaining"), Some(left));
+        assert_eq!(probe.receive().await["type"], "measure");
+    }
+
+    let (status, headers, body) = api.create_with_headers(ping()).await;
+
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(body["error"]["type"], "rate_limited");
+    assert_eq!(
+        body["error"]["message"],
+        "rate limit reached: this measurement takes 1 test and 0 of your 3 per hour are left; \
+         try again in 20 minutes"
+    );
+    // One of three tests per hour comes back after twenty minutes.
+    assert_eq!(number(&headers, "retry-after"), Some(20 * 60));
+    assert_eq!(number(&headers, "ratelimit-limit"), Some(3));
+    assert_eq!(number(&headers, "ratelimit-remaining"), Some(0));
+
+    // Reading is not limited, and the probe was not asked a fourth time.
+    let (status, limits) = api.get("/v1/limits").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(limits["remaining"], 0);
+    let (status, _probes) = api.get("/v1/probes").await;
+    assert_eq!(status, StatusCode::OK);
+    probe.expect_silence().await;
+}
+
+#[tokio::test]
+async fn a_measurement_costs_one_test_for_each_probe_it_found() {
+    let (api, _probes) = TestApi::start_with_fleet().await;
+
+    // Asks for ten probes, but there are only three.
+    let mut body = ping();
+    body["limit"] = json!(10);
+    let (status, headers, created) = api.create_with_headers(body).await;
+
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(created["probesCount"], 3);
+    assert_eq!(number(&headers, "ratelimit-remaining"), Some(997));
+}
+
+#[tokio::test]
+async fn a_measurement_that_is_not_created_costs_nothing() {
+    let (api, _probes) = TestApi::start_with_fleet().await;
+
+    let mut nowhere = ping();
+    nowhere["locations"] = json!([{ "country": "BR" }]);
+    let (status, _headers, _body) = api.create_with_headers(nowhere).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let invalid = json!({ "type": "ping", "target": "not a target" });
+    let (status, _headers, _body) = api.create_with_headers(invalid).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let (_status, limits) = api.get("/v1/limits").await;
+    assert_eq!(limits["remaining"], 1000);
+}
+
+#[tokio::test]
+async fn asking_for_more_probes_than_the_limit_ever_allows_is_refused_for_good() {
+    let (api, _probes) = TestApi::start_with_fleet_and(tight(2, 100, 100)).await;
+
+    let mut body = ping();
+    body["limit"] = json!(3);
+    let (status, headers, body) = api.create_with_headers(body).await;
+
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        body["error"]["message"],
+        "this measurement takes 3 tests, more than the limit of 2 per hour ever allows; ask \
+         for fewer probes"
+    );
+    // Waiting would not help, so the response does not suggest it.
+    assert_eq!(headers.get("retry-after"), None);
+    assert_eq!(number(&headers, "ratelimit-remaining"), Some(2));
+}
+
+#[tokio::test]
+async fn clients_without_a_token_are_let_in_only_if_the_api_says_so() {
+    let closed = TestApi::start_with_tokens().await;
+    let (status, _headers, _body) = closed.request_as(None, "GET", "/v1/limits", None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let config = Config {
+        anonymous: true,
+        ..Config::default()
+    };
+    let api = TestApi::start_with_tokens_and(config).await;
+    let _probe = api.connect_probe().await;
+
+    let (status, headers, _body) = api
+        .request_as(None, "POST", "/v1/measurements", Some(ping()))
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(number(&headers, "ratelimit-limit"), Some(100));
+    assert_eq!(number(&headers, "ratelimit-remaining"), Some(99));
+
+    let (status, _headers, limits) = api.request_as(None, "GET", "/v1/limits", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(limits["authenticated"], false);
+    assert_eq!(limits["limit"], 100);
+
+    // A token still gets its own, larger allowance.
+    let (_status, limits) = api.get("/v1/limits").await;
+    assert_eq!(limits["authenticated"], true);
+    assert_eq!(limits["limit"], 1000);
+    assert_eq!(limits["remaining"], 1000);
+}
+
+#[tokio::test]
+async fn a_wrong_token_is_refused_even_where_none_is_needed() {
+    let config = Config {
+        anonymous: true,
+        ..Config::default()
+    };
+    let api = TestApi::start_with_tokens_and(config).await;
+
+    let (status, _headers, _body) = api
+        .request_as(Some("not-a-token"), "GET", "/v1/limits", None)
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let probe_token = api.probe_token.as_deref();
+    let (status, _headers, _body) = api.request_as(probe_token, "GET", "/v1/limits", None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // And a probe still needs its token to connect.
+    assert!(api.open_socket_as(None).await.is_err());
+}
+
+#[tokio::test]
+async fn clients_without_a_token_are_counted_by_address() {
+    let api = TestApi::start_with_tokens_and(open_to_everyone(tight(100, 2, 100))).await;
+    let _probe = api.connect_probe().await;
+
+    for _ in 0..2 {
+        let (status, _headers, _body) = api.create_from("192.0.2.1", ping()).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+    }
+    let (status, _headers, body) = api.create_from("192.0.2.1", ping()).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(body["error"]["type"], "rate_limited");
+
+    // Someone else is not affected.
+    let (status, headers, _body) = api.create_from("192.0.2.2", ping()).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(number(&headers, "ratelimit-remaining"), Some(1));
+
+    // What a client writes into the header itself does not count: the proxy
+    // adds the real address at the end.
+    let (status, _headers, _body) = api.create_from("198.51.100.9, 192.0.2.1", ping()).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+
+    // Addresses of one IPv6 /64 are one caller.
+    for address in ["2001:db8::1", "2001:db8::2"] {
+        let (status, _headers, _body) = api.create_from(address, ping()).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+    }
+    let (status, _headers, _body) = api.create_from("2001:db8::3", ping()).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
+async fn the_address_header_is_ignored_unless_the_api_is_told_to_trust_it() {
+    let config = Config {
+        anonymous: true,
+        ..tight(100, 1, 100)
+    };
+    let api = TestApi::start_with_tokens_and(config).await;
+    let _probe = api.connect_probe().await;
+
+    let (status, _headers, _body) = api.create_from("192.0.2.1", ping()).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+
+    // Claiming another address does not get a second allowance.
+    let (status, _headers, _body) = api.create_from("192.0.2.2", ping()).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
+async fn a_target_is_limited_over_all_callers_together() {
+    let api = TestApi::start_with_tokens_and(open_to_everyone(tight(100, 100, 2))).await;
+    let _probe = api.connect_probe().await;
+
+    let (status, _headers, _body) = api.create_from("192.0.2.1", ping()).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let (status, _headers, _body) = api.create_with_headers(ping()).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+
+    // A third caller, who has done nothing yet, is refused all the same.
+    let (status, headers, body) = api.create_from("192.0.2.3", ping()).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(body["error"]["type"], "target_rate_limited");
+    assert_eq!(
+        body["error"]["message"],
+        "ping.bb is being measured too often: one target gets at most 2 tests per minute, from \
+         everyone together; try again in 30 seconds"
+    );
+    assert_eq!(number(&headers, "retry-after"), Some(30));
+    // It cost that caller nothing.
+    assert_eq!(number(&headers, "ratelimit-remaining"), Some(100));
+
+    // Another spelling, or another kind of measurement, is the same target.
+    for body in [
+        json!({ "type": "ping", "target": "PING.BB." }),
+        json!({ "type": "http", "target": "ping.bb" }),
+        json!({ "type": "dns", "target": "example.com", "resolver": "ping.bb" }),
+    ] {
+        let (status, _headers, _body) = api.create_from("192.0.2.3", body).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    // Another target is not affected.
+    let other = json!({ "type": "ping", "target": "example.com" });
+    let (status, _headers, _body) = api.create_from("192.0.2.3", other).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+}
+
+#[tokio::test]
+async fn a_request_body_larger_than_any_measurement_is_refused() {
+    let api = TestApi::start().await;
+    let _probe = api.connect_probe().await;
+
+    let mut body = ping();
+    body["padding"] = json!("x".repeat(20_000));
+    let (status, body) = api.create(body).await;
+
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(body["error"]["type"], "too_large");
 }

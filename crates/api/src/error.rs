@@ -1,9 +1,13 @@
 //! Errors as the HTTP API reports them.
 
+use std::time::Duration;
+
 use axum::Json;
-use axum::http::{StatusCode, header};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde_json::json;
+
+use crate::limits::{Quota, Refusal, period, wait};
 
 #[derive(Debug)]
 pub enum ApiError {
@@ -14,14 +18,106 @@ pub enum ApiError {
     /// The token is valid but belongs to the other role.
     Forbidden,
     NotFound,
+    /// The request body is larger than any measurement request.
+    TooLarge,
     /// No probe is connected that could run the measurement, or none where
     /// the measurement asks for one.
     NoProbes,
+    /// The measurement breaks a rate limit.
+    RateLimited(Refusal),
+}
+
+/// Headers that tell a caller where it stands with its allowance, named as
+/// in the IETF's `RateLimit` header drafts: the allowance, what is left of
+/// it, and the seconds until all of it is back.
+pub fn quota_headers(quota: &Quota) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    let mut set = |name: &'static str, value: u64| {
+        headers.insert(HeaderName::from_static(name), HeaderValue::from(value));
+    };
+    set("ratelimit-limit", u64::from(quota.rate.tests));
+    set("ratelimit-remaining", u64::from(quota.remaining));
+    set("ratelimit-reset", quota.reset.as_secs());
+    headers
+}
+
+fn tests(count: u32) -> String {
+    match count {
+        1 => "1 test".to_owned(),
+        count => format!("{count} tests"),
+    }
+}
+
+/// What to tell a caller whose measurement broke a limit: the kind of error,
+/// the message, and how long to wait if waiting helps.
+fn describe(refusal: &Refusal) -> (&'static str, String, Option<Duration>) {
+    match refusal {
+        Refusal::Caller { quota, shortfall } => {
+            let (limit, per) = (quota.rate.tests, period(quota.rate.per));
+            let cost = tests(shortfall.cost);
+            let message = match shortfall.retry_after {
+                Some(after) => format!(
+                    "rate limit reached: this measurement takes {cost} and {} of your {limit} \
+                     per {per} are left; try again in {}",
+                    shortfall.remaining,
+                    wait(after)
+                ),
+                None => format!(
+                    "this measurement takes {cost}, more than the limit of {limit} per {per} \
+                     ever allows; ask for fewer probes"
+                ),
+            };
+            ("rate_limited", message, shortfall.retry_after)
+        }
+        Refusal::Target {
+            target,
+            rate,
+            shortfall,
+            ..
+        } => {
+            let (limit, per) = (rate.tests, period(rate.per));
+            let message = match shortfall.retry_after {
+                Some(after) => format!(
+                    "{target} is being measured too often: one target gets at most {limit} \
+                     tests per {per}, from everyone together; try again in {}",
+                    wait(after)
+                ),
+                None => format!(
+                    "this measurement takes {}, more than the {limit} per {per} one target \
+                     ever gets; ask for fewer probes",
+                    tests(shortfall.cost)
+                ),
+            };
+            ("target_rate_limited", message, shortfall.retry_after)
+        }
+        Refusal::Overloaded => (
+            "overloaded",
+            "too many measurements are being made right now; try again later".to_owned(),
+            Some(Duration::from_secs(60)),
+        ),
+    }
 }
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
+        let mut headers = HeaderMap::new();
         let (status, kind, message) = match self {
+            Self::RateLimited(refusal) => {
+                let (kind, message, retry_after) = describe(&refusal);
+                if let Some(after) = retry_after {
+                    // At least a second: zero would invite an instant retry.
+                    let seconds = HeaderValue::from(after.as_secs().max(1));
+                    headers.insert(header::RETRY_AFTER, seconds);
+                }
+                let status = match &refusal {
+                    Refusal::Caller { quota, .. } | Refusal::Target { quota, .. } => {
+                        headers.extend(quota_headers(quota));
+                        StatusCode::TOO_MANY_REQUESTS
+                    }
+                    Refusal::Overloaded => StatusCode::SERVICE_UNAVAILABLE,
+                };
+                (status, kind, message)
+            }
             Self::InvalidRequest(message) => (StatusCode::BAD_REQUEST, "invalid_request", message),
             Self::Unauthorized => (
                 StatusCode::UNAUTHORIZED,
@@ -32,6 +128,11 @@ impl IntoResponse for ApiError {
                 StatusCode::FORBIDDEN,
                 "forbidden",
                 "this token is not allowed to do that".to_owned(),
+            ),
+            Self::TooLarge => (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "too_large",
+                "the request body is too large".to_owned(),
             ),
             Self::NotFound => (
                 StatusCode::NOT_FOUND,
@@ -45,7 +146,7 @@ impl IntoResponse for ApiError {
             ),
         };
         let body = json!({ "error": { "type": kind, "message": message } });
-        let mut response = (status, Json(body)).into_response();
+        let mut response = (status, headers, Json(body)).into_response();
         if status == StatusCode::UNAUTHORIZED {
             let challenge = header::HeaderValue::from_static("Bearer");
             response
