@@ -38,6 +38,7 @@ pub async fn create_measurement(
         .create_measurement(&caller, create.request, create.limit, &create.locations)
         .map_err(|error| match error {
             CreateError::NoProbes => ApiError::NoProbes,
+            CreateError::Unavailable => ApiError::Unavailable,
             CreateError::Blocked(blocked) => {
                 let (host, entry) = (&blocked.host, &blocked.entry);
                 info!(%caller, kind, %target, blocked = %host, entry, "measurement refused");
@@ -126,7 +127,10 @@ pub async fn get_measurement(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<Measurement>, ApiError> {
-    state.measurement(&id).map(Json).ok_or(ApiError::NotFound)
+    let measurement = state
+        .measurement(&id)
+        .map_err(|_unavailable| ApiError::Unavailable)?;
+    measurement.map(Json).ok_or(ApiError::NotFound)
 }
 
 /// `GET /v1/probes`: the probes connected right now.

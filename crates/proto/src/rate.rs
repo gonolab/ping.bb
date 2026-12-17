@@ -145,6 +145,28 @@ impl<K: Hash + Eq> Buckets<K> {
         Ok(())
     }
 
+    /// What each key has in use at `now`, for the keys that have anything
+    /// in use: all there is to save for the limits to outlast a restart.
+    pub fn in_use_all(&self, now: Instant) -> impl Iterator<Item = (&K, f64)> {
+        self.used
+            .keys()
+            .map(move |key| (key, self.in_use(key, now)))
+            .filter(|(_key, in_use)| *in_use > 0.0)
+    }
+
+    /// Puts back what [`Buckets::in_use_all`] reported for `key`, `age`
+    /// ago: the credits have been coming back in the meantime. No more
+    /// than the whole amount is ever in use, should the limit have been
+    /// lowered since.
+    pub fn restore(&mut self, key: K, in_use: f64, age: Duration, now: Instant) {
+        let returned = age.as_secs_f64() * self.rate.refill();
+        let amount = (in_use - returned).min(f64::from(self.rate.tests));
+        // What was saved is read from a file, so it may not be a number.
+        if in_use.is_finite() && amount > 0.0 {
+            self.used.insert(key, Used { amount, at: now });
+        }
+    }
+
     /// Forgets the keys whose credits have all come back.
     pub fn sweep(&mut self, now: Instant) {
         let refill = self.rate.refill();
@@ -290,5 +312,46 @@ mod tests {
         assert_eq!(key("192.0.2.7").to_string(), "192.0.2.7");
         assert_ne!(key("192.0.2.7"), key("192.0.2.8"));
         assert_eq!(key("::ffff:192.0.2.7"), key("192.0.2.7"));
+    }
+
+    #[test]
+    fn what_is_in_use_can_be_saved_and_put_back_later() {
+        let start = Instant::now();
+        let mut buckets = Buckets::new(Rate::per_minute(60));
+        buckets.charge("busy", 30, start);
+        buckets.charge("done", 5, start);
+
+        // Ten seconds on, ten credits are back; "done" has all of its own.
+        let later = after(start, 10);
+        let mut saved: Vec<(&str, f64)> = buckets
+            .in_use_all(later)
+            .map(|(key, in_use)| (*key, in_use))
+            .collect();
+        saved.sort_by_key(|(key, _)| *key);
+        assert_eq!(saved, [("busy", 20.0)]);
+
+        // Restored five seconds after it was saved, on another clock.
+        let restart = Instant::now();
+        let mut restored = Buckets::new(Rate::per_minute(60));
+        restored.restore("busy", 20.0, Duration::from_secs(5), restart);
+
+        assert_eq!(restored.remaining(&"busy", restart), 45);
+        assert_eq!(restored.remaining(&"busy", after(restart, 15)), 60);
+    }
+
+    #[test]
+    fn nothing_is_restored_that_has_come_back_or_never_made_sense() {
+        let now = Instant::now();
+        let mut buckets = Buckets::new(Rate::per_minute(60));
+
+        buckets.restore("old", 20.0, Duration::from_secs(20), now);
+        buckets.restore("negative", -3.0, Duration::ZERO, now);
+        buckets.restore("nonsense", f64::NAN, Duration::ZERO, now);
+        assert!(buckets.is_empty());
+
+        // More than a lowered limit allows is cut down to that limit.
+        buckets.restore("heavy", 500.0, Duration::ZERO, now);
+        assert_eq!(buckets.remaining(&"heavy", now), 0);
+        assert_eq!(buckets.full_in(&"heavy", now), Duration::from_secs(60));
     }
 }

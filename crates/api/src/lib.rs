@@ -14,6 +14,7 @@ mod probe_ws;
 mod routes;
 mod selection;
 mod state;
+pub mod storage;
 mod web;
 
 use axum::Router;

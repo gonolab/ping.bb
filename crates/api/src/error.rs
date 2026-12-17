@@ -27,6 +27,8 @@ pub enum ApiError {
     RateLimited(Refusal),
     /// The measurement names this target, which is on the blocklist.
     TargetBlocked(String),
+    /// The API's storage failed. The log says how.
+    Unavailable,
 }
 
 /// Headers that tell a caller where it stands with its allowance, named as
@@ -135,6 +137,11 @@ impl IntoResponse for ApiError {
                 StatusCode::FORBIDDEN,
                 "target_blocked",
                 format!("{host} is on the list of targets this service does not measure"),
+            ),
+            Self::Unavailable => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "unavailable",
+                "the API cannot use its storage right now; try again later".to_owned(),
             ),
             Self::TooLarge => (
                 StatusCode::PAYLOAD_TOO_LARGE,

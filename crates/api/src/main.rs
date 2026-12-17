@@ -2,6 +2,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Duration;
 
 use axum::http::HeaderName;
 use clap::{Args, Parser, Subcommand};
@@ -9,10 +10,18 @@ use pingbb_api::auth::{NewToken, Role, TokenSet, validate_name};
 use pingbb_api::blocklist::BlocklistFile;
 use pingbb_api::limits::Limits;
 use pingbb_api::locations::ProbeLocations;
+use pingbb_api::storage::{Storage, unix_now};
 use pingbb_api::{AppState, Auth, Config, router};
 use pingbb_proto::rate::Rate;
 use tokio::net::TcpListener;
 use tracing::{info, warn};
+
+/// How long measurements are kept, and how many tests of them, when they
+/// live in memory and when they live in a database file.
+const KEPT_IN_MEMORY_HOURS: u32 = 1;
+const KEPT_IN_MEMORY_TESTS: u32 = 50_000;
+const KEPT_ON_DISK_HOURS: u32 = 7 * 24;
+const KEPT_ON_DISK_TESTS: u32 = 1_000_000;
 
 #[derive(Parser)]
 #[command(
@@ -51,6 +60,23 @@ struct ServeArgs {
     /// only ask for probes by location if their location is listed here
     #[arg(long, value_name = "FILE")]
     locations: Option<PathBuf>,
+
+    /// SQLite database to keep measurements and used allowances in; it is
+    /// created if it does not exist. Without it both live in memory and are
+    /// gone when the API stops
+    #[arg(long, value_name = "FILE")]
+    database: Option<PathBuf>,
+
+    /// Hours a measurement stays readable [default: 1, or 168 with
+    /// --database]
+    #[arg(long, value_name = "HOURS", value_parser = clap::value_parser!(u32).range(1..=8760))]
+    retention_hours: Option<u32>,
+
+    /// Tests kept at most, over all measurements together; past this the
+    /// oldest measurements go first [default: 50000, or 1000000 with
+    /// --database]
+    #[arg(long, value_name = "TESTS", value_parser = clap::value_parser!(u32).range(1..))]
+    max_stored_tests: Option<u32>,
 
     /// File listing the targets that must not be measured, one hostname, IP
     /// address or network ('192.0.2.0/24') per line. A hostname covers every
@@ -154,6 +180,35 @@ async fn main() -> ExitCode {
         None => None,
     };
 
+    // The port is taken before the database is opened: an API started a
+    // second time by mistake stops here, and not after it has failed the
+    // tests the first one is still waiting for.
+    let listener = match TcpListener::bind(cli.serve.listen).await {
+        Ok(listener) => listener,
+        Err(error) => {
+            eprintln!("pingbb-api: cannot listen on {}: {error}", cli.serve.listen);
+            return ExitCode::FAILURE;
+        }
+    };
+
+    // A disk holds more than memory should, and holds it for longer.
+    let (default_hours, default_tests) = match &cli.serve.database {
+        Some(_) => (KEPT_ON_DISK_HOURS, KEPT_ON_DISK_TESTS),
+        None => (KEPT_IN_MEMORY_HOURS, KEPT_IN_MEMORY_TESTS),
+    };
+    let retention_hours = cli.serve.retention_hours.unwrap_or(default_hours);
+    let max_stored_tests = cli.serve.max_stored_tests.unwrap_or(default_tests);
+    let (storage, database) = match &cli.serve.database {
+        Some(path) => match Storage::open(path, unix_now()) {
+            Ok(storage) => (storage, path.display().to_string()),
+            Err(problem) => {
+                eprintln!("pingbb-api: {}: {problem}", path.display());
+                return ExitCode::from(2);
+            }
+        },
+        None => (Storage::in_memory(), "memory".to_owned()),
+    };
+
     let serve_args = &cli.serve;
     let config = Config {
         limits: Limits {
@@ -164,17 +219,37 @@ async fn main() -> ExitCode {
         // Without authentication nobody has a token to present.
         anonymous: serve_args.anonymous || serve_args.no_auth,
         client_ip_header: serve_args.client_ip_header.clone(),
+        retention: Duration::from_secs(u64::from(retention_hours) * 60 * 60),
+        max_stored_tests: max_stored_tests as usize,
         ..Config::default()
     };
     describe_limits(&config, serve_args);
 
-    let state = AppState::with_locations(config, auth, locations);
+    let state = AppState::with_storage(config, auth, locations, storage);
+    let (measurements, tests, interrupted) = state.stored();
+    info!(
+        database = %database,
+        measurements,
+        tests,
+        retention_hours,
+        max_stored_tests,
+        "storage ready"
+    );
+    if interrupted > 0 {
+        warn!(
+            tests = interrupted,
+            "tests were in progress when the API last stopped; they have been failed"
+        );
+    }
     if let Some((file, list)) = blocklist {
         state.set_blocklist(list);
         file.follow(state.clone());
     }
 
-    match serve(cli.serve.listen, state).await {
+    let served = serve(listener, state.clone()).await;
+    // What was used since the sweeper last saved it.
+    state.save_allowances();
+    match served {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("pingbb-api: {error}");
@@ -269,10 +344,9 @@ fn describe_limits(config: &Config, args: &ServeArgs) {
     }
 }
 
-async fn serve(listen: SocketAddr, state: AppState) -> io::Result<()> {
+async fn serve(listener: TcpListener, state: AppState) -> io::Result<()> {
     state.spawn_sweeper();
 
-    let listener = TcpListener::bind(listen).await?;
     info!(address = %listener.local_addr()?, "listening");
     // The peer address is how callers without a token are told apart.
     let service = router(state).into_make_service_with_connect_info::<SocketAddr>();
@@ -281,11 +355,32 @@ async fn serve(listen: SocketAddr, state: AppState) -> io::Result<()> {
         .await
 }
 
+/// Resolves on Ctrl-C or, where there is such a thing, on the signal a
+/// service manager stops a process with.
 async fn shutdown_signal() {
-    // If the handler cannot be installed, never resolve: the process then
+    // If a handler cannot be installed, never resolve: the process then
     // stops the default way, on the signal itself.
-    if tokio::signal::ctrl_c().await.is_err() {
-        std::future::pending::<()>().await;
+    let interrupted = async {
+        if tokio::signal::ctrl_c().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    };
+    #[cfg(unix)]
+    let terminated = async {
+        use tokio::signal::unix::{SignalKind, signal};
+        match signal(SignalKind::terminate()) {
+            Ok(mut terminate) => {
+                terminate.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+    #[cfg(not(unix))]
+    let terminated = std::future::pending::<()>();
+
+    tokio::select! {
+        () = interrupted => {}
+        () = terminated => {}
     }
     info!("shutting down");
 }

@@ -290,6 +290,43 @@ remembers it.
   `Content-Security-Policy` header also forbids inline scripts and anything
   from another origin.
 
+### Storage
+
+Measurements and what callers have used of their allowances are kept in a
+SQLite database. Without `--database` it lives in memory and is gone when
+the API stops, which is fine for trying things out. Give it a file to keep
+both across restarts:
+
+```bash
+cargo run -p pingbb-api -- --tokens tokens.txt --database /var/lib/pingbb/api.db
+```
+
+| | In memory | With `--database` | Flag |
+|---|---|---|---|
+| A measurement stays readable for | 1 hour | 7 days | `--retention-hours` |
+| Tests kept at most | 50,000 | 1,000,000 | `--max-stored-tests` |
+
+- Past the number of tests, the oldest measurements are forgotten before
+  their time is up. A test takes from under 1 KB for a ping to some 10 KB
+  for an HTTP response with a full body, so a million of them are a few
+  gigabytes at most.
+- Every report of a probe is written as it arrives. A test that was still
+  running when the API stopped can never be reported on, since its probe
+  was asked over a connection that is gone; when the API starts again the
+  test is failed with a message saying so, and the rest of its measurement
+  is as it was.
+- Used allowances are saved every minute and when the API is stopped with
+  Ctrl-C or `SIGTERM`, so a restart does not hand everybody a full
+  allowance. After a crash, up to the last minute of use is forgotten. The
+  limit per target is not saved: it is counted over a minute.
+- The file is created readable by the API's user alone, because it names
+  the addresses of callers without a token for as long as they have
+  something in use. SQLite keeps two more files next to it, ending in
+  `-wal` and `-shm`; they belong to the database and move with it.
+- A power cut can lose the last moments of writes but does not damage the
+  file. `sqlite3 api.db ".backup copy.db"` copies it while the API runs.
+- SQLite is compiled into the API; nothing has to be installed for it.
+
 ### TLS
 
 The API itself speaks plain HTTP. To expose it, keep it on `127.0.0.1` and
@@ -318,12 +355,11 @@ told apart (see "Rate limits").
   the routers of a listed network it passes through. And whoever runs a
   probe sees the listed addresses and networks, which will include
   strangers once probes are open to the public.
-- **Limits are lost on restart**, like everything else the API remembers,
-  and every client token has the same allowance.
+- **Every client token has the same allowance.**
 - **No TLS in the API itself.** It relies on a reverse proxy for that.
-- **In-memory state.** Measurements are kept for an hour, or less once
-  50,000 tests are stored, and are lost on restart. Only a single API
-  instance is supported.
+- **A single API instance.** The database is a local file and the probes
+  are connections to one process, so the API cannot be run as several
+  instances, and stopping it drops every probe until it is back.
 - **Traceroute and MTR are ICMP only.**
 - **DNS has no DNSSEC record types** (`DNSKEY`, `DS`, `RRSIG`), no custom
   port and no trace from the root servers.

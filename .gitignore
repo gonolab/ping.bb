@@ -26,6 +26,15 @@ tmp/
 temp/
 .local/
 
+# Databases the API is run with locally, and the files SQLite keeps next
+# to them
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+
 # Environment and secret configuration
 .env
 .env.*

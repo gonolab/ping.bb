@@ -1,9 +1,11 @@
-//! Everything the API remembers: the connected probes and recent measurements.
+//! Everything the API remembers: the connected probes, recent measurements
+//! and what callers have used of their allowances.
 //!
-//! All of it lives in memory, so it is lost on restart and cannot be shared
-//! between several API instances.
+//! Measurements and allowances are kept in [`Storage`], which outlasts a
+//! restart if it is given a file. The probes are connections, and those are
+//! made anew. None of it can be shared between several API instances.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -12,18 +14,19 @@ use axum::http::HeaderName;
 use pingbb_proto::blocklist::Blocklist;
 use pingbb_proto::location::LocationFilter;
 use pingbb_proto::measurement::{
-    Measurement, MeasurementCreated, MeasurementRequest, MeasurementStatus, ProbeInfo, ProbeReport,
-    TestState,
+    Measurement, MeasurementCreated, MeasurementRequest, ProbeInfo, TestState,
 };
 use pingbb_proto::wire::ApiMessage;
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
+use tracing::{error, info, warn};
 use uuid::Uuid;
 
 use crate::auth::Auth;
 use crate::limits::{Caller, Limiter, Limits, Quota, Refusal};
 use crate::locations::ProbeLocations;
 use crate::selection;
+use crate::storage::{NewMeasurement, Storage, StorageError, unix_now};
 
 /// Requests that may wait for one probe's connection. A probe that falls this
 /// far behind is not given more work.
@@ -40,7 +43,7 @@ pub struct Config {
     pub retention: Duration,
     /// How many tests are kept at most, over all measurements together.
     /// Past this the oldest measurements are forgotten before their
-    /// retention is over, which bounds the memory results can take.
+    /// retention is over, which bounds the room results can take.
     pub max_stored_tests: usize,
     /// How much callers may ask for.
     pub limits: Limits,
@@ -74,7 +77,13 @@ pub enum CreateError {
     NoProbes,
     Refused(Refusal),
     Blocked(BlockedTarget),
+    Unavailable,
 }
+
+/// The storage failed. What went wrong is in the log; a caller can only
+/// try again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Unavailable;
 
 /// A name or address in a request that the blocklist keeps from being
 /// measured.
@@ -93,9 +102,10 @@ struct Inner {
     config: Config,
     auth: Auth,
     locations: ProbeLocations,
+    clock: Clock,
     // No two of these locks are ever held at the same time.
     probes: Mutex<HashMap<String, ConnectedProbe>>,
-    measurements: Mutex<Store>,
+    storage: Mutex<Storage>,
     limiter: Mutex<Limiter>,
     /// A channel so that the probes' connections hear of a new list.
     blocklist: watch::Sender<Arc<Blocklist>>,
@@ -106,69 +116,71 @@ struct ConnectedProbe {
     outbox: mpsc::Sender<ApiMessage>,
 }
 
-struct StoredMeasurement {
-    request: MeasurementRequest,
-    reports: Vec<ProbeReport>,
-    expires_at: Instant,
+/// The time of day, for what is written to storage. It moves with tokio's
+/// clock from the moment the API started, so it never jumps while the API
+/// runs, and tests that stop that clock stop this one with it.
+struct Clock {
+    started: Instant,
+    /// Seconds since the Unix epoch at `started`.
+    started_at: u64,
 }
 
-/// The measurements that can still be read.
-#[derive(Default)]
-struct Store {
-    by_id: HashMap<String, StoredMeasurement>,
-    /// IDs from the oldest measurement to the newest, which is also the
-    /// order they expire in.
-    order: VecDeque<String>,
-    /// Tests of all stored measurements together.
-    tests: usize,
-}
-
-impl Store {
-    /// Adds a measurement, then forgets the oldest ones until no more than
-    /// `max_tests` tests are stored. The new one always stays.
-    fn insert(&mut self, id: String, stored: StoredMeasurement, max_tests: usize) {
-        self.tests += stored.reports.len();
-        self.by_id.insert(id.clone(), stored);
-        self.order.push_back(id);
-        while self.tests > max_tests && self.order.len() > 1 {
-            self.forget_oldest();
+impl Clock {
+    fn start() -> Self {
+        Self {
+            started: Instant::now(),
+            started_at: unix_now(),
         }
     }
 
-    fn forget_oldest(&mut self) {
-        if let Some(id) = self.order.pop_front()
-            && let Some(stored) = self.by_id.remove(&id)
-        {
-            self.tests -= stored.reports.len();
-        }
-    }
-
-    /// Forgets the measurements past their retention.
-    fn expire(&mut self, now: Instant) {
-        while let Some(oldest) = self.order.front() {
-            match self.by_id.get(oldest) {
-                Some(stored) if stored.expires_at > now => break,
-                _ => self.forget_oldest(),
-            }
-        }
+    fn now(&self) -> u64 {
+        self.started_at + self.started.elapsed().as_secs()
     }
 }
 
 impl AppState {
-    /// An API that knows the location of no probe.
+    /// An API that knows the location of no probe and forgets everything
+    /// when it stops.
     pub fn new(config: Config, auth: Auth) -> Self {
         Self::with_locations(config, auth, ProbeLocations::default())
     }
 
+    /// An API that forgets everything when it stops.
     pub fn with_locations(config: Config, auth: Auth, locations: ProbeLocations) -> Self {
-        let limiter = Mutex::new(Limiter::new(config.limits));
+        Self::with_storage(config, auth, locations, Storage::in_memory())
+    }
+
+    /// An API that keeps its measurements and allowances in `storage`, and
+    /// picks up the allowances saved there.
+    pub fn with_storage(
+        config: Config,
+        auth: Auth,
+        locations: ProbeLocations,
+        storage: Storage,
+    ) -> Self {
+        let clock = Clock::start();
+        let mut limiter = Limiter::new(config.limits);
+        let now = Instant::now().into_std();
+        let saved = stored(storage.allowances(), "reading the saved allowances");
+        if !saved.is_empty() {
+            info!(callers = saved.len(), "used allowances restored");
+        }
+        for saved in saved {
+            // A clock set back in between makes the save look recent, which
+            // only makes the allowance come back a little later.
+            let age = Duration::from_secs(clock.now().saturating_sub(saved.saved_at));
+            if !limiter.restore(&saved.kind, &saved.key, saved.in_use, age, now) {
+                warn!(kind = %saved.kind, key = %saved.key, "a saved allowance was not understood");
+            }
+        }
         Self(Arc::new(Inner {
             config,
             auth,
             locations,
+            clock,
             probes: Mutex::default(),
-            measurements: Mutex::default(),
-            limiter,
+            storage: Mutex::new(storage),
+            limiter: Mutex::new(limiter),
             blocklist: watch::Sender::default(),
         }))
     }
@@ -214,18 +226,38 @@ impl AppState {
 
     /// Starts the background task that forgets measurements past their
     /// retention, and callers and targets that are within their limits
-    /// again.
+    /// again, and that saves what the others have used.
     pub fn spawn_sweeper(&self) {
         let state = self.clone();
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(SWEEP_INTERVAL);
             loop {
                 ticker.tick().await;
-                let now = Instant::now();
-                state.measurements().expire(now);
-                state.limiter().sweep(now.into_std());
+                let expired = state.storage().expire(state.0.clock.now());
+                stored(expired, "forgetting old measurements");
+                state.limiter().sweep(Instant::now().into_std());
+                state.save_allowances();
             }
         });
+    }
+
+    /// Writes what callers have used of their allowances to storage, so
+    /// that a restart does not hand everybody a full one. Done every minute
+    /// by the sweeper, and to be done once more when the API stops.
+    pub fn save_allowances(&self) {
+        let snapshot = self.limiter().snapshot(Instant::now().into_std());
+        let saved = self
+            .storage()
+            .save_allowances(&snapshot, self.0.clock.now());
+        stored(saved, "saving the allowances");
+    }
+
+    /// How many measurements and tests are stored, and how many of those
+    /// tests were failed because the API had stopped under them.
+    pub fn stored(&self) -> (usize, usize, usize) {
+        let storage = self.storage();
+        let measurements = stored(storage.measurements(), "counting the measurements");
+        (measurements, storage.tests(), storage.interrupted())
     }
 
     /// What `caller` may still ask for.
@@ -287,15 +319,10 @@ impl AppState {
     }
 
     fn fail_tests_of(&self, probe_id: &str) {
-        let mut measurements = self.measurements();
-        let unfinished = measurements
-            .by_id
-            .values_mut()
-            .flat_map(|stored| &mut stored.reports)
-            .filter(|report| report.probe.id == probe_id && report.state == TestState::InProgress);
-        for report in unfinished {
-            report.state = failed("the probe disconnected");
-        }
+        let failed = self
+            .storage()
+            .fail_probe(probe_id, "the probe disconnected");
+        stored(failed, "failing the tests of a probe that left");
     }
 
     pub fn probes_info(&self) -> Vec<ProbeInfo> {
@@ -314,7 +341,9 @@ impl AppState {
     /// success, returns what the caller has left as well.
     ///
     /// A measurement that names a target on the blocklist is refused before
-    /// anything else, and costs nothing.
+    /// anything else, and costs nothing. One that cannot be stored has been
+    /// charged for all the same: that is a failing disk, which is rare
+    /// enough not to build a refund for.
     pub fn create_measurement(
         &self,
         caller: &Caller,
@@ -355,20 +384,21 @@ impl AppState {
             .map_err(CreateError::Refused)?;
 
         let id = new_id();
-        let stored = StoredMeasurement {
-            request: request.clone(),
-            reports: chosen
-                .iter()
-                .map(|(info, _)| ProbeReport {
-                    probe: info.clone(),
-                    state: TestState::InProgress,
-                })
-                .collect(),
-            expires_at: Instant::now() + self.0.config.retention,
+        let probes: Vec<ProbeInfo> = chosen.iter().map(|(info, _)| info.clone()).collect();
+        let now = self.0.clock.now();
+        let new = NewMeasurement {
+            id: &id,
+            request: &request,
+            probes: &probes,
+            created_at: now,
+            expires_at: now + self.0.config.retention.as_secs(),
         };
         // Stored before it is dispatched, so even an immediate report finds it.
-        self.measurements()
-            .insert(id.clone(), stored, self.0.config.max_stored_tests);
+        let inserted = self.storage().insert(&new, self.0.config.max_stored_tests);
+        if let Err(error) = inserted {
+            error!(%error, "a measurement could not be stored");
+            return Err(CreateError::Unavailable);
+        }
 
         for (info, outbox) in &chosen {
             let message = ApiMessage::Measure {
@@ -398,63 +428,32 @@ impl AppState {
     /// nothing, unless that probe was asked to run the measurement and has not
     /// reported on it yet.
     pub fn record_report(&self, probe_id: &str, measurement_id: &str, state: TestState) -> bool {
-        if state == TestState::InProgress {
-            return false;
-        }
-        let mut measurements = self.measurements();
-        let report = measurements
-            .by_id
-            .get_mut(measurement_id)
-            .and_then(|stored| {
-                stored.reports.iter_mut().find(|report| {
-                    report.probe.id == probe_id && report.state == TestState::InProgress
-                })
-            });
-        match report {
-            Some(report) => {
-                report.state = state;
-                true
-            }
-            None => false,
-        }
+        let recorded = self.storage().record(measurement_id, probe_id, &state);
+        stored(recorded, "storing a report")
     }
 
-    pub fn measurement(&self, id: &str) -> Option<Measurement> {
-        let measurements = self.measurements();
-        let stored = measurements.by_id.get(id)?;
-        let in_progress = stored
-            .reports
-            .iter()
-            .any(|report| report.state == TestState::InProgress);
-
-        Some(Measurement {
-            id: id.to_owned(),
-            status: if in_progress {
-                MeasurementStatus::InProgress
-            } else {
-                MeasurementStatus::Finished
-            },
-            request: stored.request.clone(),
-            results: stored.reports.clone(),
+    /// The measurement and what its probes have reported so far, or `None`
+    /// if there is none with that ID, or no longer.
+    pub fn measurement(&self, id: &str) -> Result<Option<Measurement>, Unavailable> {
+        self.storage().measurement(id).map_err(|error| {
+            error!(%error, measurement = id, "a measurement could not be read");
+            Unavailable
         })
     }
 
     fn fail_unfinished(&self, measurement_id: &str) {
-        if let Some(stored) = self.measurements().by_id.get_mut(measurement_id) {
-            for report in &mut stored.reports {
-                if report.state == TestState::InProgress {
-                    report.state = failed("timed out waiting for the probe");
-                }
-            }
-        }
+        let failed = self
+            .storage()
+            .fail_measurement(measurement_id, "timed out waiting for the probe");
+        stored(failed, "failing the tests of a measurement that timed out");
     }
 
     fn probes(&self) -> MutexGuard<'_, HashMap<String, ConnectedProbe>> {
         lock(&self.0.probes)
     }
 
-    fn measurements(&self) -> MutexGuard<'_, Store> {
-        lock(&self.0.measurements)
+    fn storage(&self) -> MutexGuard<'_, Storage> {
+        lock(&self.0.storage)
     }
 
     fn limiter(&self) -> MutexGuard<'_, Limiter> {
@@ -466,6 +465,16 @@ impl AppState {
 /// map consistent even if it panics part-way.
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The value storage returned, or nothing of its kind if storage failed.
+/// For the work that goes on behind a caller's back, where there is nobody
+/// to tell: the failure is logged and the API carries on.
+fn stored<T: Default>(result: Result<T, StorageError>, doing: &str) -> T {
+    result.unwrap_or_else(|error| {
+        error!(%error, "storage failed while {doing}");
+        T::default()
+    })
 }
 
 /// Measurement IDs double as the capability to read a result, so they must
@@ -482,10 +491,11 @@ fn failed(error: &str) -> TestState {
 
 #[cfg(test)]
 mod tests {
-    use pingbb_proto::measurement::MeasurementResult;
+    use pingbb_proto::measurement::{MeasurementResult, MeasurementStatus};
     use pingbb_proto::ping::{PingOptions, PingResult, PingStats};
 
     use super::*;
+    use crate::storage::testing::TempFile;
 
     fn request() -> MeasurementRequest {
         MeasurementRequest::Ping(PingOptions::new("ping.bb"))
@@ -505,6 +515,10 @@ mod tests {
             .create_measurement(&caller(), request(), limit, locations)
             .ok()
             .map(|(created, _quota)| created)
+    }
+
+    fn read(state: &AppState, id: &str) -> Option<Measurement> {
+        state.measurement(id).unwrap()
     }
 
     fn finished() -> TestState {
@@ -540,12 +554,12 @@ mod tests {
                 request: request(),
             })
         );
-        let measurement = state.measurement(&created.id).unwrap();
+        let measurement = read(&state, &created.id).unwrap();
         assert_eq!(measurement.status, MeasurementStatus::InProgress);
 
         assert!(state.record_report(&probe.id, &created.id, finished()));
 
-        let measurement = state.measurement(&created.id).unwrap();
+        let measurement = read(&state, &created.id).unwrap();
         assert_eq!(measurement.status, MeasurementStatus::Finished);
         assert_eq!(measurement.results[0].probe, probe);
         assert_eq!(measurement.results[0].state, finished());
@@ -579,7 +593,7 @@ mod tests {
         assert!(state.record_report(&probe.id, &created.id, finished()));
         assert!(!state.record_report(&probe.id, &created.id, failed("again")));
 
-        let measurement = state.measurement(&created.id).unwrap();
+        let measurement = read(&state, &created.id).unwrap();
         assert_eq!(measurement.results[0].state, finished());
     }
 
@@ -591,7 +605,7 @@ mod tests {
 
         state.unregister_probe(&probe.id);
 
-        let measurement = state.measurement(&created.id).unwrap();
+        let measurement = read(&state, &created.id).unwrap();
         assert_eq!(measurement.status, MeasurementStatus::Finished);
         assert_eq!(
             measurement.results[0].state,
@@ -610,7 +624,7 @@ mod tests {
 
         tokio::time::sleep(timeout + Duration::from_secs(1)).await;
 
-        let measurement = state.measurement(&created.id).unwrap();
+        let measurement = read(&state, &created.id).unwrap();
         assert_eq!(
             measurement.results[0].state,
             failed("timed out waiting for the probe")
@@ -626,9 +640,9 @@ mod tests {
             .map(|_| create(&state, Some(1), &[]).unwrap().id)
             .collect();
 
-        let last = state.measurement(ids.last().unwrap()).unwrap();
+        let last = read(&state, ids.last().unwrap()).unwrap();
         assert_eq!(last.results[0].state, failed("the probe is overloaded"));
-        let first = state.measurement(&ids[0]).unwrap();
+        let first = read(&state, &ids[0]).unwrap();
         assert_eq!(first.results[0].state, TestState::InProgress);
     }
 
@@ -677,7 +691,7 @@ mod tests {
         let created = create(&state, Some(10), &[in_country("JP")]).unwrap();
 
         assert_eq!(created.probes_count, 2);
-        let measurement = state.measurement(&created.id).unwrap();
+        let measurement = read(&state, &created.id).unwrap();
         for report in &measurement.results {
             let name = report.probe.name.as_deref().unwrap();
             assert!(name.starts_with("tokyo-"), "{name}");
@@ -704,9 +718,9 @@ mod tests {
             .map(|_| create(&state, Some(2), &[]).unwrap().id)
             .collect();
 
-        assert_eq!(state.measurement(&ids[0]), None);
-        assert!(state.measurement(&ids[1]).is_some());
-        assert!(state.measurement(&ids[2]).is_some());
+        assert_eq!(read(&state, &ids[0]), None);
+        assert!(read(&state, &ids[1]).is_some());
+        assert!(read(&state, &ids[2]).is_some());
 
         // A report for the forgotten one is ignored like any stray report.
         let probe = state.probes_info().remove(0);
@@ -726,7 +740,7 @@ mod tests {
 
         let created = create(&state, Some(3), &[]).unwrap();
 
-        assert!(state.measurement(&created.id).is_some());
+        assert!(read(&state, &created.id).is_some());
     }
 
     #[tokio::test(start_paused = true)]
@@ -742,8 +756,8 @@ mod tests {
         let young = create(&state, Some(1), &[]).unwrap();
         tokio::time::sleep(retention / 2 + SWEEP_INTERVAL).await;
 
-        assert_eq!(state.measurement(&old.id), None);
-        assert!(state.measurement(&young.id).is_some());
+        assert_eq!(read(&state, &old.id), None);
+        assert!(read(&state, &young.id).is_some());
     }
 
     #[tokio::test(start_paused = true)]
@@ -775,5 +789,86 @@ mod tests {
         tokio::time::sleep(Duration::from_secs(30 * 60)).await;
         assert_eq!(state.quota(&caller()).remaining, 1);
         assert!(create(&state, Some(1), &[]).is_some());
+    }
+
+    /// Opens the database in `file` the way the API does when it starts.
+    fn open(file: &TempFile, config: Config) -> AppState {
+        let storage = Storage::open(&file.0, unix_now()).unwrap();
+        AppState::with_storage(config, Auth::Disabled, ProbeLocations::default(), storage)
+    }
+
+    #[tokio::test]
+    async fn measurements_in_a_database_file_outlast_a_restart() {
+        let file = TempFile::new("state-measurements");
+        let (reported, unreported) = {
+            let state = open(&file, Config::default());
+            let (probe, _inbox) = state.register_probe(Some("tokyo-1".into()), "0.1.0".into());
+            let reported = create(&state, Some(1), &[]).unwrap();
+            assert!(state.record_report(&probe.id, &reported.id, finished()));
+            let unreported = create(&state, Some(1), &[]).unwrap();
+            assert_eq!(state.stored(), (2, 2, 0));
+            (reported, unreported)
+        };
+
+        let state = open(&file, Config::default());
+
+        assert_eq!(state.stored(), (2, 2, 1));
+        let measurement = read(&state, &reported.id).unwrap();
+        assert_eq!(measurement.status, MeasurementStatus::Finished);
+        assert_eq!(measurement.request, request());
+        assert_eq!(measurement.results[0].state, finished());
+        assert_eq!(
+            measurement.results[0].probe.name.as_deref(),
+            Some("tokyo-1")
+        );
+        // The probe of this one never got to report, and now cannot.
+        let measurement = read(&state, &unreported.id).unwrap();
+        assert_eq!(measurement.status, MeasurementStatus::Finished);
+        assert_eq!(
+            measurement.results[0].state,
+            failed("the API restarted before the probe reported")
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn used_allowances_in_a_database_file_outlast_a_restart() {
+        let file = TempFile::new("state-allowances");
+        let config = || Config {
+            limits: Limits {
+                client: pingbb_proto::rate::Rate::per_hour(10),
+                ..Limits::default()
+            },
+            ..Config::default()
+        };
+        {
+            let state = open(&file, config());
+            let (_probe, _inbox) = state.register_probe(None, "0.1.0".into());
+            for _ in 0..4 {
+                create(&state, Some(1), &[]).unwrap();
+            }
+            // Saved as it stands twelve minutes on: two tests are back.
+            tokio::time::sleep(Duration::from_secs(12 * 60)).await;
+            state.save_allowances();
+            assert_eq!(state.quota(&caller()).remaining, 8);
+        }
+
+        let state = open(&file, config());
+
+        assert_eq!(state.quota(&caller()).remaining, 8);
+        assert_eq!(state.quota(&Caller::Client("other".into())).remaining, 10);
+    }
+
+    #[tokio::test]
+    async fn without_a_database_file_nothing_outlasts_the_api() {
+        let id = {
+            let state = AppState::new(Config::default(), Auth::Disabled);
+            let (_probe, _inbox) = state.register_probe(None, "0.1.0".into());
+            create(&state, Some(1), &[]).unwrap().id
+        };
+
+        let state = AppState::new(Config::default(), Auth::Disabled);
+
+        assert_eq!(read(&state, &id), None);
+        assert_eq!(state.stored(), (0, 0, 0));
     }
 }

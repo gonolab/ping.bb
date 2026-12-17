@@ -21,6 +21,8 @@ hyper = { version = "1", default-features = false, features = ["client", "http1"
 hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
 libc = "0.2"
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
+# SQLite is compiled in, so the API needs no library on the machine it runs on.
+rusqlite = { version = "0.44", features = ["bundled"] }
 # aws-lc-rs is the provider rustls recommends; its ring provider is deprecated
 # for lacking post-quantum key exchange.
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }

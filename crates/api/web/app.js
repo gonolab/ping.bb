@@ -430,7 +430,7 @@ async function poll(id) {
     }
     const message =
       error.status === 404
-        ? 'This measurement is not available. Measurements are kept for an hour.'
+        ? 'This measurement is not available. Measurements are only kept for a while.'
         : error.message;
     $('result-error').textContent = message;
     $('result-error').hidden = false;

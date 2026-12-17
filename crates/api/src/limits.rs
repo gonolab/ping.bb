@@ -102,6 +102,10 @@ pub enum Refusal {
     Overloaded,
 }
 
+/// The kinds of caller, as a saved allowance names them.
+const CLIENT: &str = "client";
+const ANONYMOUS: &str = "anonymous";
+
 pub(crate) struct Limiter {
     clients: Buckets<String>,
     anonymous: Buckets<IpAddr>,
@@ -175,6 +179,44 @@ impl Limiter {
         }
         self.targets.charge(target, cost, now);
         Ok(self.quota(caller, now))
+    }
+
+    /// What each caller has in use at `now`, as `(kind, key, tests)`: what
+    /// has to be saved for the allowances to outlast a restart.
+    ///
+    /// Targets are left out. Their limit is counted over a minute, which a
+    /// restart takes a good part of.
+    pub fn snapshot(&self, now: Instant) -> Vec<(String, String, f64)> {
+        let clients = self
+            .clients
+            .in_use_all(now)
+            .map(|(name, in_use)| (CLIENT.to_owned(), name.clone(), in_use));
+        let anonymous = self
+            .anonymous
+            .in_use_all(now)
+            .map(|(address, in_use)| (ANONYMOUS.to_owned(), address.to_string(), in_use));
+        clients.chain(anonymous).collect()
+    }
+
+    /// Puts back one entry of a [`Limiter::snapshot`] taken `age` ago.
+    /// Returns `false` for an entry that is not understood.
+    pub fn restore(
+        &mut self,
+        kind: &str,
+        key: &str,
+        in_use: f64,
+        age: Duration,
+        now: Instant,
+    ) -> bool {
+        match kind {
+            CLIENT => self.clients.restore(key.to_owned(), in_use, age, now),
+            ANONYMOUS => match key.parse() {
+                Ok(address) => self.anonymous.restore(address, in_use, age, now),
+                Err(_) => return false,
+            },
+            _ => return false,
+        }
+        true
     }
 
     /// Forgets callers and targets that have their whole allowance back.
@@ -408,5 +450,62 @@ mod tests {
         assert_eq!(wait(Duration::from_secs(0)), "1 second");
         assert_eq!(wait(Duration::from_secs(45)), "45 seconds");
         assert_eq!(wait(Duration::from_secs(121)), "3 minutes");
+    }
+
+    #[test]
+    fn what_callers_have_used_outlasts_a_restart_and_targets_do_not() {
+        let start = Instant::now();
+        let mut limiter = Limiter::new(limits());
+        limiter
+            .admit(&client("website"), "ping.bb", 5, start)
+            .unwrap();
+        limiter
+            .admit(&address("192.0.2.1"), "ping.bb", 4, start)
+            .unwrap();
+        limiter
+            .admit(&address("2001:db8::1"), "example.com", 2, start)
+            .unwrap();
+
+        let mut snapshot = limiter.snapshot(start);
+        snapshot.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let entry = |kind: &str, key: &str, in_use: f64| (kind.to_owned(), key.to_owned(), in_use);
+        assert_eq!(
+            snapshot,
+            [
+                entry("anonymous", "192.0.2.1", 4.0),
+                entry("anonymous", "2001:db8::", 2.0),
+                entry("client", "website", 5.0),
+            ]
+        );
+
+        // The API comes back six minutes later: one of the address's ten
+        // tests per hour has returned, and two of the client's twenty.
+        let restart = Instant::now();
+        let mut restored = Limiter::new(limits());
+        for (kind, key, in_use) in &snapshot {
+            let age = Duration::from_secs(6 * 60);
+            assert!(restored.restore(kind, key, *in_use, age, restart));
+        }
+
+        assert_eq!(restored.quota(&client("website"), restart).remaining, 17);
+        assert_eq!(restored.quota(&address("192.0.2.1"), restart).remaining, 7);
+        assert_eq!(
+            restored.quota(&address("2001:db8::9"), restart).remaining,
+            9
+        );
+        assert_eq!(restored.quota(&address("192.0.2.2"), restart).remaining, 10);
+        // Nothing is held against the target.
+        assert!(restored.targets.is_empty());
+    }
+
+    #[test]
+    fn a_saved_allowance_that_makes_no_sense_is_left_out() {
+        let now = Instant::now();
+        let mut limiter = Limiter::new(limits());
+
+        assert!(!limiter.restore("anonymous", "not an address", 3.0, Duration::ZERO, now));
+        assert!(!limiter.restore("target", "ping.bb", 3.0, Duration::ZERO, now));
+
+        assert_eq!(limiter.tracked(), 0);
     }
 }
