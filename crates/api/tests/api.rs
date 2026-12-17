@@ -9,6 +9,7 @@ use axum::body::{Body, to_bytes};
 use axum::http::{HeaderMap, Request, StatusCode, header};
 use futures_util::{SinkExt, StreamExt};
 use pingbb_api::auth::{NewToken, TokenSet};
+use pingbb_api::locations::ProbeLocations;
 use pingbb_api::{AppState, Auth, Config, router};
 use serde_json::{Value, json};
 use tokio::net::{TcpListener, TcpStream};
@@ -44,8 +45,57 @@ impl TestApi {
         Self::serve(auth, Some(client.secret), Some(probe.secret)).await
     }
 
+    /// An API that knows the probes `tokyo-1`, `tokyo-2` and `frankfurt-1`
+    /// and where they are, with all three connected, in that order.
+    async fn start_with_fleet() -> (Self, Vec<FakeProbe>) {
+        let names = ["tokyo-1", "tokyo-2", "frankfurt-1"];
+        let tokens: Vec<NewToken> = names
+            .iter()
+            .map(|_| NewToken::generate().unwrap())
+            .collect();
+        let client = NewToken::generate().unwrap();
+        let mut file = format!("client website {}\n", client.digest);
+        for (name, token) in names.iter().zip(&tokens) {
+            file.push_str(&format!("probe {name} {}\n", token.digest));
+        }
+        let locations = ProbeLocations::parse(
+            r#"{
+                "tokyo-1": {
+                    "country": "JP", "city": "Tokyo", "latitude": 35.68, "longitude": 139.69,
+                    "asn": 64500, "network": "Example Networks"
+                },
+                "tokyo-2": { "country": "JP", "city": "Tokyo", "asn": 64501 },
+                "frankfurt-1": { "country": "DE", "city": "Frankfurt" }
+            }"#,
+        )
+        .unwrap();
+        let auth = Auth::Tokens(TokenSet::parse(&file).unwrap());
+        let state = AppState::with_locations(Config::default(), auth, locations);
+        let api = Self::serve_state(state, Some(client.secret), None).await;
+
+        let mut probes = Vec::new();
+        for token in &tokens {
+            let mut probe = api.open_socket_as(Some(&token.secret)).await.unwrap();
+            probe
+                .send(json!({ "type": "hello", "protocol": 1, "version": "0.0.0-test" }))
+                .await;
+            probes.push(probe);
+        }
+        api.wait_for_probes(names.len()).await;
+        (api, probes)
+    }
+
     async fn serve(auth: Auth, client_token: Option<String>, probe_token: Option<String>) -> Self {
-        let app = router(AppState::new(Config::default(), auth));
+        let state = AppState::new(Config::default(), auth);
+        Self::serve_state(state, client_token, probe_token).await
+    }
+
+    async fn serve_state(
+        state: AppState,
+        client_token: Option<String>,
+        probe_token: Option<String>,
+    ) -> Self {
+        let app = router(state);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let served = app.clone();
@@ -308,6 +358,20 @@ async fn invalid_requests_are_rejected_before_reaching_a_probe() {
         json!({ "type": "ping", "target": "ping.bb", "packets": 1000 }),
         json!({ "type": "ping", "target": "ping.bb", "limit": 0 }),
         json!({ "type": "ping", "target": "ping.bb", "limit": 51 }),
+        json!({ "type": "ping", "target": "ping.bb", "locations": { "country": "JP" } }),
+        json!({ "type": "ping", "target": "ping.bb", "locations": [{}] }),
+        json!({ "type": "ping", "target": "ping.bb", "locations": [{ "country": "Japan" }] }),
+        json!({ "type": "ping", "target": "ping.bb", "locations": [{ "county": "JP" }] }),
+        json!({ "type": "ping", "target": "ping.bb", "locations": [{ "continent": "Asia" }] }),
+        json!({ "type": "ping", "target": "ping.bb", "locations": [{ "country": "JP", "limit": 0 }] }),
+        json!({
+            "type": "ping", "target": "ping.bb", "limit": 2,
+            "locations": [{ "country": "JP", "limit": 1 }],
+        }),
+        json!({
+            "type": "ping", "target": "ping.bb",
+            "locations": [{ "country": "JP", "limit": 1 }, { "country": "DE" }],
+        }),
         json!({ "type": "traceroute", "target": "ping.bb", "maxHops": 31 }),
         json!({ "type": "traceroute", "target": "ping.bb", "queries": 0 }),
         json!({ "type": "dns", "target": "ping.bb", "queryType": "ANY" }),
@@ -755,4 +819,155 @@ async fn an_mtr_request_travels_to_a_probe_and_its_report_back() {
         .await;
     assert_eq!(finished["request"]["type"], "mtr");
     assert_eq!(finished["results"][0]["result"], result);
+}
+
+/// The names of the probes a measurement was handed to, sorted.
+async fn probes_of(api: &TestApi, created: &Value) -> Vec<String> {
+    let id = created["id"].as_str().unwrap();
+    let (_status, measurement) = api.get(&format!("/v1/measurements/{id}")).await;
+    let mut names: Vec<String> = measurement["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|report| report["probe"]["name"].as_str().unwrap().to_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+#[tokio::test]
+async fn probes_are_listed_with_their_location() {
+    let (api, _probes) = TestApi::start_with_fleet().await;
+
+    let (status, probes) = api.get("/v1/probes").await;
+
+    assert_eq!(status, StatusCode::OK);
+    let location_of = |name: &str| {
+        let probe = probes
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|probe| probe["name"] == name)
+            .unwrap_or_else(|| panic!("{name} is not listed"));
+        probe["location"].clone()
+    };
+    assert_eq!(
+        location_of("tokyo-1"),
+        json!({
+            "continent": "AS",
+            "country": "JP",
+            "city": "Tokyo",
+            "latitude": 35.68,
+            "longitude": 139.69,
+            "asn": 64500,
+            "network": "Example Networks",
+        })
+    );
+    assert_eq!(
+        location_of("frankfurt-1"),
+        json!({ "continent": "EU", "country": "DE", "city": "Frankfurt" })
+    );
+}
+
+#[tokio::test]
+async fn a_probe_without_a_declared_location_has_none() {
+    let api = TestApi::start_with_tokens().await;
+    let _probe = api.connect_probe().await;
+
+    let (_status, probes) = api.get("/v1/probes").await;
+
+    assert_eq!(probes[0]["name"], "tokyo-1");
+    assert_eq!(probes[0].get("location"), None);
+}
+
+#[tokio::test]
+async fn a_measurement_runs_where_it_asks_for_probes() {
+    let (api, mut probes) = TestApi::start_with_fleet().await;
+
+    // More probes are asked for than Japan has.
+    let (status, created) = api
+        .create(json!({
+            "type": "ping", "target": "ping.bb", "limit": 5,
+            "locations": [{ "country": "jp" }],
+        }))
+        .await;
+
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(created["probesCount"], 2);
+    assert_eq!(probes_of(&api, &created).await, ["tokyo-1", "tokyo-2"]);
+    for probe in &mut probes[..2] {
+        assert_eq!(probe.receive().await["type"], "measure");
+    }
+
+    // The location of each probe comes back with its result.
+    let id = created["id"].as_str().unwrap();
+    let (_status, measurement) = api.get(&format!("/v1/measurements/{id}")).await;
+    for report in measurement["results"].as_array().unwrap() {
+        assert_eq!(report["probe"]["location"]["country"], "JP");
+        assert_eq!(report["probe"]["location"]["city"], "Tokyo");
+    }
+
+    // The next thing the probe in Frankfurt hears is a measurement for it.
+    let (_status, created) = api
+        .create(json!({
+            "type": "ping", "target": "ping.bb",
+            "locations": [{ "city": "frankfurt" }],
+        }))
+        .await;
+    assert_eq!(probes_of(&api, &created).await, ["frankfurt-1"]);
+    let measure = probes[2].receive().await;
+    assert_eq!(measure["measurementId"], created["id"]);
+}
+
+#[tokio::test]
+async fn locations_can_each_ask_for_their_own_number_of_probes() {
+    let (api, _probes) = TestApi::start_with_fleet().await;
+
+    let (status, created) = api
+        .create(json!({
+            "type": "ping", "target": "ping.bb",
+            "locations": [
+                { "asn": 64501, "limit": 1 },
+                { "continent": "EU", "limit": 3 },
+                { "country": "BR", "limit": 2 },
+            ],
+        }))
+        .await;
+
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(probes_of(&api, &created).await, ["frankfurt-1", "tokyo-2"]);
+}
+
+#[tokio::test]
+async fn a_limit_is_spread_over_the_locations() {
+    let (api, _probes) = TestApi::start_with_fleet().await;
+
+    for _ in 0..10 {
+        let (_status, created) = api
+            .create(json!({
+                "type": "ping", "target": "ping.bb", "limit": 2,
+                "locations": [{ "country": "JP" }, { "country": "DE" }],
+            }))
+            .await;
+
+        let names = probes_of(&api, &created).await;
+        assert_eq!(names.len(), 2);
+        assert_eq!(names[0], "frankfurt-1");
+        assert!(names[1].starts_with("tokyo-"), "{names:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_measurement_for_a_place_without_probes_cannot_be_created() {
+    let (api, _probes) = TestApi::start_with_fleet().await;
+
+    let (status, error) = api
+        .create(json!({
+            "type": "ping", "target": "ping.bb",
+            "locations": [{ "country": "BR" }, { "country": "JP", "city": "Osaka" }],
+        }))
+        .await;
+
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(error["error"]["type"], "no_probes");
 }

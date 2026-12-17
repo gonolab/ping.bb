@@ -6,8 +6,10 @@
 
 pub mod auth;
 mod error;
+pub mod locations;
 mod probe_ws;
 mod routes;
+mod selection;
 mod state;
 
 use axum::Router;

@@ -37,9 +37,9 @@ curl -s http://127.0.0.1:8080/v1/measurements/<id>
 
 | Endpoint | Token | What it does |
 |---|---|---|
-| `POST /v1/measurements` | client | Creates a measurement and answers `202` with its `id`. The body is `{"type":"…","target":"…"}` plus any option of that type (see below) and `limit`, the number of probes to ask (default 1, at most 50). |
+| `POST /v1/measurements` | client | Creates a measurement and answers `202` with its `id`. The body is `{"type":"…","target":"…"}` plus any option of that type (see below), `limit`, the number of probes to ask (default 1, at most 50), and `locations`, where those probes should be (see "Probe locations"). |
 | `GET /v1/measurements/{id}` | client | The measurement and one result per probe. `status` is `inProgress` until every probe has answered. |
-| `GET /v1/probes` | client | The probes connected right now. |
+| `GET /v1/probes` | client | The probes connected right now, with their location. |
 | `GET /v1/probes/ws` | probe | The WebSocket probes connect to. See `crates/proto/src/wire.rs` for the protocol. |
 
 Errors are JSON: `{"error":{"type":"…","message":"…"}}`.
@@ -125,6 +125,51 @@ Clients send their token the same way:
 curl -s -X POST https://api.example.com/v1/measurements -H "Authorization: Bearer $PINGBB_TOKEN" -H 'content-type: application/json' -d '{"type":"ping","target":"one.one.one.one"}'
 ```
 
+### Probe locations
+
+The API learns where a probe is from a locations file, a JSON object with one
+entry per probe, keyed by the name of the probe's token:
+
+```json
+{
+  "tokyo-1": { "country": "JP", "city": "Tokyo", "latitude": 35.68, "longitude": 139.69, "asn": 64500, "network": "Example Networks" },
+  "frankfurt-1": { "country": "DE" }
+}
+```
+
+Only `country`, an ISO 3166-1 alpha-2 code, is required; the continent
+follows from it. Pass the file with `--locations`:
+
+```bash
+cargo run -p pingbb-api -- --tokens tokens.txt --locations locations.json
+```
+
+Like the tokens file it is read once at startup. A probe does not report its
+own location, which could not be trusted, and one that is not listed has
+none: it still runs measurements that ask for no location.
+
+A measurement says where it wants its probes with `locations`, a list of up
+to 16 places. Each place gives one or more of `continent` (`AF`, `AN`, `AS`,
+`EU`, `NA`, `OC` or `SA`), `country`, `city`, `asn` and `network` (part of
+the operator's name), and a probe must meet all that are given. Probes are
+chosen at random among those that match:
+
+```json
+{ "type": "ping", "target": "one.one.one.one", "limit": 4, "locations": [{ "country": "JP" }, { "continent": "EU" }] }
+```
+
+Here the four probes are spread evenly over Japan and Europe, and a place
+with too few probes leaves its share to the other. Alternatively every place
+names its own `limit`, and the measurement has none:
+
+```json
+{ "type": "ping", "target": "one.one.one.one", "locations": [{ "city": "Tokyo", "limit": 2 }, { "asn": 64500, "limit": 1 }] }
+```
+
+A measurement gets fewer probes than it asked for when there are not enough,
+and is refused with `422` when there is none at all. The location of each
+probe is part of its result.
+
 ### TLS
 
 The API itself speaks plain HTTP. To expose it, keep it on `127.0.0.1` and
@@ -149,8 +194,9 @@ api.example.com {
   port and no trace from the root servers.
 - **HTTP is HTTP/1.1 only**, without HTTP/2 or HTTP/3, custom request
   headers or compressed responses.
-- **Random probe selection.** Probes have no location yet, so a measurement
-  cannot ask for a country or network.
+- **Locations are declared by hand** in the locations file. They are not
+  looked up from a probe's address, which opening probes to the public will
+  need.
 
 ## Probe
 

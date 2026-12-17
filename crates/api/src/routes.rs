@@ -5,7 +5,7 @@ use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use pingbb_proto::measurement::{CreateMeasurement, MAX_PROBE_LIMIT, Measurement, ProbeInfo};
+use pingbb_proto::measurement::{CreateMeasurement, Measurement, ProbeInfo};
 
 use crate::auth::ClientAccess;
 use crate::error::ApiError;
@@ -23,14 +23,12 @@ pub async fn create_measurement(
         .request
         .validate()
         .map_err(|error| ApiError::InvalidRequest(error.to_string()))?;
-    if !(1..=MAX_PROBE_LIMIT).contains(&create.limit) {
-        return Err(ApiError::InvalidRequest(format!(
-            "limit must be between 1 and {MAX_PROBE_LIMIT}"
-        )));
-    }
+    create
+        .validate_selection()
+        .map_err(|error| ApiError::InvalidRequest(error.to_string()))?;
 
     let created = state
-        .create_measurement(create.request, create.limit)
+        .create_measurement(create.request, create.limit, &create.locations)
         .ok_or(ApiError::NoProbes)?;
     let location = format!("/v1/measurements/{}", created.id);
     Ok((

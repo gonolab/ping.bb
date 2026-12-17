@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use pingbb_proto::location::LocationFilter;
 use pingbb_proto::measurement::{
     Measurement, MeasurementCreated, MeasurementRequest, MeasurementStatus, ProbeInfo, ProbeReport,
     TestState,
@@ -17,6 +18,8 @@ use tokio::time::Instant;
 use uuid::Uuid;
 
 use crate::auth::Auth;
+use crate::locations::ProbeLocations;
+use crate::selection;
 
 /// Requests that may wait for one probe's connection. A probe that falls this
 /// far behind is not given more work.
@@ -48,6 +51,7 @@ pub struct AppState(Arc<Inner>);
 struct Inner {
     config: Config,
     auth: Auth,
+    locations: ProbeLocations,
     // The two locks are never held at the same time.
     probes: Mutex<HashMap<String, ConnectedProbe>>,
     measurements: Mutex<HashMap<String, StoredMeasurement>>,
@@ -65,10 +69,16 @@ struct StoredMeasurement {
 }
 
 impl AppState {
+    /// An API that knows the location of no probe.
     pub fn new(config: Config, auth: Auth) -> Self {
+        Self::with_locations(config, auth, ProbeLocations::default())
+    }
+
+    pub fn with_locations(config: Config, auth: Auth, locations: ProbeLocations) -> Self {
         Self(Arc::new(Inner {
             config,
             auth,
+            locations,
             probes: Mutex::default(),
             measurements: Mutex::default(),
         }))
@@ -97,7 +107,8 @@ impl AppState {
     /// Adds a probe and returns its identity together with the stream of
     /// messages to forward to it.
     ///
-    /// `name` is the name of the probe's token. A named probe has one
+    /// `name` is the name of the probe's token, which is also what its
+    /// location is declared under. A named probe has one
     /// connection at a time: a new one replaces the old, which is usually a
     /// connection the probe already gave up on. The old connection's stream
     /// of messages ends, and that closes it.
@@ -107,10 +118,15 @@ impl AppState {
         version: String,
     ) -> (ProbeInfo, mpsc::Receiver<ApiMessage>) {
         let (outbox, inbox) = mpsc::channel(PROBE_OUTBOX_CAPACITY);
+        let location = name
+            .as_deref()
+            .and_then(|name| self.0.locations.get(name))
+            .cloned();
         let info = ProbeInfo {
             id: new_id(),
             name,
             version,
+            location,
         };
         let probe = ConnectedProbe {
             info: info.clone(),
@@ -159,18 +175,29 @@ impl AppState {
             .collect()
     }
 
-    /// Hands the request to up to `limit` randomly chosen probes. Returns
-    /// `None` when no probe is connected.
+    /// Hands the request to probes chosen at random among those at the
+    /// `locations`, or among all of them if no location is given; how many is
+    /// explained at [`selection::select`]. Returns `None` when there is no
+    /// such probe.
     pub fn create_measurement(
         &self,
         request: MeasurementRequest,
-        limit: u16,
+        limit: Option<u16>,
+        locations: &[LocationFilter],
     ) -> Option<MeasurementCreated> {
-        let chosen: Vec<(ProbeInfo, mpsc::Sender<ApiMessage>)> =
-            fastrand::choose_multiple(self.probes().values(), usize::from(limit))
-                .into_iter()
-                .map(|probe| (probe.info.clone(), probe.outbox.clone()))
+        let chosen: Vec<(ProbeInfo, mpsc::Sender<ApiMessage>)> = {
+            let probes = self.probes();
+            let connected: Vec<&ConnectedProbe> = probes.values().collect();
+            let places: Vec<_> = connected
+                .iter()
+                .map(|probe| probe.info.location.as_ref())
                 .collect();
+            selection::select(&places, limit, locations)
+                .into_iter()
+                .map(|index| connected[index])
+                .map(|probe| (probe.info.clone(), probe.outbox.clone()))
+                .collect()
+        };
         if chosen.is_empty() {
             return None;
         }
@@ -319,7 +346,7 @@ mod tests {
     async fn without_probes_no_measurement_is_created() {
         let state = AppState::new(Config::default(), Auth::Disabled);
 
-        assert_eq!(state.create_measurement(request(), 1), None);
+        assert_eq!(state.create_measurement(request(), Some(1), &[]), None);
     }
 
     #[tokio::test]
@@ -327,7 +354,7 @@ mod tests {
         let state = AppState::new(Config::default(), Auth::Disabled);
         let (probe, mut inbox) = state.register_probe(None, "0.1.0".into());
 
-        let created = state.create_measurement(request(), 1).unwrap();
+        let created = state.create_measurement(request(), Some(1), &[]).unwrap();
 
         assert_eq!(created.probes_count, 1);
         assert_eq!(
@@ -355,10 +382,10 @@ mod tests {
             .map(|_| state.register_probe(None, "0.1.0".into()))
             .collect();
 
-        let created = state.create_measurement(request(), 3).unwrap();
+        let created = state.create_measurement(request(), Some(3), &[]).unwrap();
         assert_eq!(created.probes_count, 3);
 
-        let created = state.create_measurement(request(), 50).unwrap();
+        let created = state.create_measurement(request(), Some(50), &[]).unwrap();
         assert_eq!(created.probes_count, 5);
     }
 
@@ -366,7 +393,7 @@ mod tests {
     async fn only_the_asked_probe_can_report_and_only_once() {
         let state = AppState::new(Config::default(), Auth::Disabled);
         let (probe, _inbox) = state.register_probe(None, "0.1.0".into());
-        let created = state.create_measurement(request(), 1).unwrap();
+        let created = state.create_measurement(request(), Some(1), &[]).unwrap();
         // Connects afterwards, so it was not asked.
         let (stranger, _stranger_inbox) = state.register_probe(None, "0.1.0".into());
 
@@ -384,7 +411,7 @@ mod tests {
     async fn a_disconnect_fails_the_probes_unfinished_tests() {
         let state = AppState::new(Config::default(), Auth::Disabled);
         let (probe, _inbox) = state.register_probe(None, "0.1.0".into());
-        let created = state.create_measurement(request(), 1).unwrap();
+        let created = state.create_measurement(request(), Some(1), &[]).unwrap();
 
         state.unregister_probe(&probe.id);
 
@@ -403,7 +430,7 @@ mod tests {
         let timeout = config.test_timeout;
         let state = AppState::new(config, Auth::Disabled);
         let (_probe, _inbox) = state.register_probe(None, "0.1.0".into());
-        let created = state.create_measurement(request(), 1).unwrap();
+        let created = state.create_measurement(request(), Some(1), &[]).unwrap();
 
         tokio::time::sleep(timeout + Duration::from_secs(1)).await;
 
@@ -420,12 +447,78 @@ mod tests {
         let (_probe, _inbox) = state.register_probe(None, "0.1.0".into());
 
         let ids: Vec<String> = (0..=PROBE_OUTBOX_CAPACITY)
-            .map(|_| state.create_measurement(request(), 1).unwrap().id)
+            .map(|_| {
+                state
+                    .create_measurement(request(), Some(1), &[])
+                    .unwrap()
+                    .id
+            })
             .collect();
 
         let last = state.measurement(ids.last().unwrap()).unwrap();
         assert_eq!(last.results[0].state, failed("the probe is overloaded"));
         let first = state.measurement(&ids[0]).unwrap();
         assert_eq!(first.results[0].state, TestState::InProgress);
+    }
+
+    fn locations() -> ProbeLocations {
+        ProbeLocations::parse(
+            r#"{
+                "tokyo-1": { "country": "JP", "city": "Tokyo" },
+                "tokyo-2": { "country": "JP", "city": "Tokyo" },
+                "frankfurt-1": { "country": "DE", "city": "Frankfurt" }
+            }"#,
+        )
+        .unwrap()
+    }
+
+    fn in_country(country: &str) -> LocationFilter {
+        LocationFilter {
+            country: Some(country.to_owned()),
+            ..LocationFilter::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_probe_gets_the_location_declared_for_its_name() {
+        let state = AppState::with_locations(Config::default(), Auth::Disabled, locations());
+
+        let (tokyo, _inbox) = state.register_probe(Some("tokyo-1".into()), "0.1.0".into());
+        let (unlisted, _inbox) = state.register_probe(Some("osaka-1".into()), "0.1.0".into());
+        let (unnamed, _inbox) = state.register_probe(None, "0.1.0".into());
+
+        let location = tokyo.location.unwrap();
+        assert_eq!(location.country, "JP");
+        assert_eq!(location.city.as_deref(), Some("Tokyo"));
+        assert_eq!(unlisted.location, None);
+        assert_eq!(unnamed.location, None);
+    }
+
+    #[tokio::test]
+    async fn a_measurement_goes_to_probes_at_the_requested_location() {
+        let state = AppState::with_locations(Config::default(), Auth::Disabled, locations());
+        let _inboxes: Vec<_> = ["tokyo-1", "tokyo-2", "frankfurt-1"]
+            .into_iter()
+            .map(|name| state.register_probe(Some(name.into()), "0.1.0".into()))
+            .collect();
+        let (_unlisted, _inbox) = state.register_probe(None, "0.1.0".into());
+
+        let created = state
+            .create_measurement(request(), Some(10), &[in_country("JP")])
+            .unwrap();
+
+        assert_eq!(created.probes_count, 2);
+        let measurement = state.measurement(&created.id).unwrap();
+        for report in &measurement.results {
+            let name = report.probe.name.as_deref().unwrap();
+            assert!(name.starts_with("tokyo-"), "{name}");
+            assert_eq!(report.probe.location.as_ref().unwrap().country, "JP");
+        }
+
+        // Nobody is where the measurement asks for probes.
+        assert_eq!(
+            state.create_measurement(request(), None, &[in_country("BR")]),
+            None
+        );
     }
 }

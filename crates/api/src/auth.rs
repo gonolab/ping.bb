@@ -155,6 +155,13 @@ impl TokenSet {
         self.by_digest.is_empty()
     }
 
+    /// Whether a token of this role is listed under `name`.
+    pub fn has(&self, role: Role, name: &str) -> bool {
+        self.by_digest
+            .values()
+            .any(|identity| identity.role == role && identity.name == name)
+    }
+
     /// How many tokens of a role are listed.
     pub fn count(&self, role: Role) -> usize {
         self.by_digest

@@ -14,7 +14,8 @@ pub enum ApiError {
     /// The token is valid but belongs to the other role.
     Forbidden,
     NotFound,
-    /// No probe is connected that could run the measurement.
+    /// No probe is connected that could run the measurement, or none where
+    /// the measurement asks for one.
     NoProbes,
 }
 

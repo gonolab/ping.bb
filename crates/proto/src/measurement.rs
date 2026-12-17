@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::dns::{self, DnsOptions, DnsResult};
 use crate::http::{self, HttpOptions, HttpResult};
+use crate::location::{self, LocationFilter, ProbeLocation, SelectionError};
 use crate::mtr::{self, MtrOptions, MtrResult};
 use crate::ping::{self, PingOptions, PingResult};
 use crate::traceroute::{self, TracerouteOptions, TracerouteResult};
@@ -77,13 +78,22 @@ pub enum TestState {
 pub struct CreateMeasurement {
     #[serde(flatten)]
     pub request: MeasurementRequest,
-    /// How many probes should run the measurement.
-    #[serde(default = "default_probe_limit")]
-    pub limit: u16,
+    /// How many probes should run the measurement; one if neither this nor
+    /// a limit on the locations is given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u16>,
+    /// Where the probes should be. A probe qualifies when it matches any of
+    /// the locations; without locations every probe does.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub locations: Vec<LocationFilter>,
 }
 
-fn default_probe_limit() -> u16 {
-    DEFAULT_PROBE_LIMIT
+impl CreateMeasurement {
+    /// Checks how the measurement asks for its probes. The options of the
+    /// measurement itself are checked by [`MeasurementRequest::validate`].
+    pub fn validate_selection(&self) -> Result<(), SelectionError> {
+        location::validate_selection(self.limit, &self.locations)
+    }
 }
 
 /// Response of `POST /v1/measurements`.
@@ -123,7 +133,7 @@ pub struct ProbeReport {
 
 /// The public description of a probe. It deliberately leaves out the probe's
 /// IP address: probes are hosted by volunteers.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProbeInfo {
     /// Identifies one connection: a probe gets a new ID when it reconnects.
     pub id: String,
@@ -132,6 +142,9 @@ pub struct ProbeInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     pub version: String,
+    /// Where the probe is, if the API has been told.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<ProbeLocation>,
 }
 
 #[cfg(test)]
@@ -151,7 +164,41 @@ mod tests {
         };
         assert_eq!(options.target, "ping.bb");
         assert_eq!(options.packets, 5);
-        assert_eq!(create.limit, 3);
+        assert_eq!(create.limit, Some(3));
+        assert_eq!(create.locations, []);
+        assert_eq!(create.validate_selection(), Ok(()));
+    }
+
+    #[test]
+    fn a_request_body_can_say_where_the_probes_should_be() {
+        let body = json!({
+            "type": "ping",
+            "target": "ping.bb",
+            "locations": [{ "country": "JP", "limit": 2 }, { "continent": "EU", "limit": 1 }],
+        });
+
+        let create: CreateMeasurement = serde_json::from_value(body.clone()).unwrap();
+
+        assert_eq!(create.limit, None);
+        assert_eq!(create.locations.len(), 2);
+        assert_eq!(create.locations[0].country.as_deref(), Some("JP"));
+        assert_eq!(create.locations[0].limit, Some(2));
+        assert_eq!(create.validate_selection(), Ok(()));
+        // The options of the measurement are not disturbed by the fields
+        // next to them.
+        assert_eq!(
+            create.request,
+            MeasurementRequest::Ping(PingOptions::new("ping.bb"))
+        );
+
+        let mixed = json!({
+            "type": "ping",
+            "target": "ping.bb",
+            "limit": 3,
+            "locations": [{ "country": "JP", "limit": 2 }],
+        });
+        let create: CreateMeasurement = serde_json::from_value(mixed).unwrap();
+        assert_eq!(create.validate_selection(), Err(SelectionError::BothLimits));
     }
 
     #[test]
@@ -180,12 +227,18 @@ mod tests {
     }
 
     #[test]
-    fn the_probe_limit_defaults_to_one() {
+    fn the_probe_limit_may_be_left_out() {
         let body = json!({ "type": "ping", "target": "ping.bb" });
 
-        let create: CreateMeasurement = serde_json::from_value(body).unwrap();
+        let create: CreateMeasurement = serde_json::from_value(body.clone()).unwrap();
 
-        assert_eq!(create.limit, DEFAULT_PROBE_LIMIT);
+        assert_eq!(create.limit, None);
+        assert_eq!(create.validate_selection(), Ok(()));
+        assert_eq!(serde_json::to_value(&create).unwrap()["limit"], json!(null));
+        assert_eq!(
+            serde_json::to_value(&create).unwrap().get("locations"),
+            None
+        );
     }
 
     #[test]
@@ -202,6 +255,7 @@ mod tests {
                 id: "p1".into(),
                 name: Some("tokyo-1".into()),
                 version: "0.1.0".into(),
+                location: None,
             },
             state: TestState::Failed {
                 error: "probe disconnected".into(),

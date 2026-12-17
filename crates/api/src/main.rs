@@ -5,6 +5,7 @@ use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
 use pingbb_api::auth::{NewToken, Role, TokenSet, validate_name};
+use pingbb_api::locations::ProbeLocations;
 use pingbb_api::{AppState, Auth, Config, router};
 use tokio::net::TcpListener;
 use tracing::{info, warn};
@@ -40,6 +41,12 @@ struct ServeArgs {
     /// development only)
     #[arg(long)]
     no_auth: bool,
+
+    /// JSON file saying where each probe is, by the name of its token:
+    /// '{"tokyo-1": {"country": "JP", "city": "Tokyo"}}'. Measurements can
+    /// only ask for probes by location if their location is listed here
+    #[arg(long, value_name = "FILE")]
+    locations: Option<PathBuf>,
 }
 
 #[derive(Subcommand)]
@@ -85,7 +92,18 @@ async fn main() -> ExitCode {
         }
     };
 
-    match serve(cli.serve.listen, auth).await {
+    let locations = match &cli.serve.locations {
+        Some(path) => match load_locations(path, &auth) {
+            Ok(locations) => locations,
+            Err(problem) => {
+                eprintln!("pingbb-api: {}: {problem}", path.display());
+                return ExitCode::from(2);
+            }
+        },
+        None => ProbeLocations::default(),
+    };
+
+    match serve(cli.serve.listen, auth, locations).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("pingbb-api: {error}");
@@ -132,8 +150,29 @@ fn load_tokens(path: &Path) -> Result<TokenSet, String> {
     Ok(tokens)
 }
 
-async fn serve(listen: SocketAddr, auth: Auth) -> io::Result<()> {
-    let state = AppState::new(Config::default(), auth);
+fn load_locations(path: &Path, auth: &Auth) -> Result<ProbeLocations, String> {
+    let text = std::fs::read_to_string(path).map_err(|error| error.to_string())?;
+    let locations = ProbeLocations::parse(&text).map_err(|error| error.to_string())?;
+    info!(probes = locations.len(), "probe locations loaded");
+
+    // A location only reaches a probe through the name of its token.
+    match auth {
+        Auth::Tokens(tokens) => {
+            for name in locations.names() {
+                if !tokens.has(Role::Probe, name) {
+                    warn!(name, "a location is listed for a probe that has no token");
+                }
+            }
+        }
+        Auth::Disabled => {
+            warn!("probes have no names without authentication, so no location will apply");
+        }
+    }
+    Ok(locations)
+}
+
+async fn serve(listen: SocketAddr, auth: Auth, locations: ProbeLocations) -> io::Result<()> {
+    let state = AppState::with_locations(Config::default(), auth, locations);
     state.spawn_sweeper();
 
     let listener = TcpListener::bind(listen).await?;
