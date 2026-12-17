@@ -3,6 +3,8 @@ name = "pingbb-api"
 description = "ping.bb API: accepts measurements and hands them to connected probes"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+repository.workspace = true
 publish.workspace = true
 
 [dependencies]

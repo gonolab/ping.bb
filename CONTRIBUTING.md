@@ -84,6 +84,13 @@ fix: keep the reply box open after a failed post
 The body, if there is one, says why the change was needed and anything a
 reader of the diff would not guess.
 
+## License
+
+The project is licensed under either of the [Apache License, Version
+2.0](LICENSE-APACHE) or the [MIT license](LICENSE-MIT), at the choice of
+whoever uses it. Unless you say otherwise, what you contribute is licensed
+the same way, without any additional terms or conditions.
+
 ## Security problems
 
 Please do not open a public issue for something that could be used against a
