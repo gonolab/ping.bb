@@ -16,6 +16,8 @@ use tokio::sync::mpsc;
 use tokio::time::Instant;
 use uuid::Uuid;
 
+use crate::auth::Auth;
+
 /// Requests that may wait for one probe's connection. A probe that falls this
 /// far behind is not given more work.
 const PROBE_OUTBOX_CAPACITY: usize = 32;
@@ -45,6 +47,7 @@ pub struct AppState(Arc<Inner>);
 
 struct Inner {
     config: Config,
+    auth: Auth,
     // The two locks are never held at the same time.
     probes: Mutex<HashMap<String, ConnectedProbe>>,
     measurements: Mutex<HashMap<String, StoredMeasurement>>,
@@ -62,12 +65,17 @@ struct StoredMeasurement {
 }
 
 impl AppState {
-    pub fn new(config: Config) -> Self {
+    pub fn new(config: Config, auth: Auth) -> Self {
         Self(Arc::new(Inner {
             config,
+            auth,
             probes: Mutex::default(),
             measurements: Mutex::default(),
         }))
+    }
+
+    pub(crate) fn auth(&self) -> &Auth {
+        &self.0.auth
     }
 
     /// Starts the background task that forgets measurements past their
@@ -88,24 +96,52 @@ impl AppState {
 
     /// Adds a probe and returns its identity together with the stream of
     /// messages to forward to it.
-    pub fn register_probe(&self, version: String) -> (ProbeInfo, mpsc::Receiver<ApiMessage>) {
+    ///
+    /// `name` is the name of the probe's token. A named probe has one
+    /// connection at a time: a new one replaces the old, which is usually a
+    /// connection the probe already gave up on. The old connection's stream
+    /// of messages ends, and that closes it.
+    pub fn register_probe(
+        &self,
+        name: Option<String>,
+        version: String,
+    ) -> (ProbeInfo, mpsc::Receiver<ApiMessage>) {
         let (outbox, inbox) = mpsc::channel(PROBE_OUTBOX_CAPACITY);
         let info = ProbeInfo {
             id: new_id(),
+            name,
             version,
         };
         let probe = ConnectedProbe {
             info: info.clone(),
             outbox,
         };
-        self.probes().insert(info.id.clone(), probe);
+
+        let replaced = {
+            let mut probes = self.probes();
+            let replaced = probes
+                .values()
+                .find(|other| info.name.is_some() && other.info.name == info.name)
+                .map(|other| other.info.id.clone());
+            if let Some(old_id) = &replaced {
+                probes.remove(old_id);
+            }
+            probes.insert(info.id.clone(), probe);
+            replaced
+        };
+        if let Some(old_id) = replaced {
+            self.fail_tests_of(&old_id);
+        }
         (info, inbox)
     }
 
     /// Removes a probe and fails the tests it will now never report on.
     pub fn unregister_probe(&self, probe_id: &str) {
         self.probes().remove(probe_id);
+        self.fail_tests_of(probe_id);
+    }
 
+    fn fail_tests_of(&self, probe_id: &str) {
         let mut measurements = self.measurements();
         let unfinished = measurements
             .values_mut()
@@ -281,15 +317,15 @@ mod tests {
 
     #[tokio::test]
     async fn without_probes_no_measurement_is_created() {
-        let state = AppState::new(Config::default());
+        let state = AppState::new(Config::default(), Auth::Disabled);
 
         assert_eq!(state.create_measurement(request(), 1), None);
     }
 
     #[tokio::test]
     async fn a_measurement_reaches_the_probe_and_finishes_with_its_report() {
-        let state = AppState::new(Config::default());
-        let (probe, mut inbox) = state.register_probe("0.1.0".into());
+        let state = AppState::new(Config::default(), Auth::Disabled);
+        let (probe, mut inbox) = state.register_probe(None, "0.1.0".into());
 
         let created = state.create_measurement(request(), 1).unwrap();
 
@@ -314,9 +350,9 @@ mod tests {
 
     #[tokio::test]
     async fn the_limit_caps_how_many_probes_are_asked() {
-        let state = AppState::new(Config::default());
+        let state = AppState::new(Config::default(), Auth::Disabled);
         let _probes: Vec<_> = (0..5)
-            .map(|_| state.register_probe("0.1.0".into()))
+            .map(|_| state.register_probe(None, "0.1.0".into()))
             .collect();
 
         let created = state.create_measurement(request(), 3).unwrap();
@@ -328,11 +364,11 @@ mod tests {
 
     #[tokio::test]
     async fn only_the_asked_probe_can_report_and_only_once() {
-        let state = AppState::new(Config::default());
-        let (probe, _inbox) = state.register_probe("0.1.0".into());
+        let state = AppState::new(Config::default(), Auth::Disabled);
+        let (probe, _inbox) = state.register_probe(None, "0.1.0".into());
         let created = state.create_measurement(request(), 1).unwrap();
         // Connects afterwards, so it was not asked.
-        let (stranger, _stranger_inbox) = state.register_probe("0.1.0".into());
+        let (stranger, _stranger_inbox) = state.register_probe(None, "0.1.0".into());
 
         assert!(!state.record_report(&stranger.id, &created.id, finished()));
         assert!(!state.record_report(&probe.id, "no-such-measurement", finished()));
@@ -346,8 +382,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_disconnect_fails_the_probes_unfinished_tests() {
-        let state = AppState::new(Config::default());
-        let (probe, _inbox) = state.register_probe("0.1.0".into());
+        let state = AppState::new(Config::default(), Auth::Disabled);
+        let (probe, _inbox) = state.register_probe(None, "0.1.0".into());
         let created = state.create_measurement(request(), 1).unwrap();
 
         state.unregister_probe(&probe.id);
@@ -365,8 +401,8 @@ mod tests {
     async fn a_silent_probe_times_out() {
         let config = Config::default();
         let timeout = config.test_timeout;
-        let state = AppState::new(config);
-        let (_probe, _inbox) = state.register_probe("0.1.0".into());
+        let state = AppState::new(config, Auth::Disabled);
+        let (_probe, _inbox) = state.register_probe(None, "0.1.0".into());
         let created = state.create_measurement(request(), 1).unwrap();
 
         tokio::time::sleep(timeout + Duration::from_secs(1)).await;
@@ -380,8 +416,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_probe_that_stopped_reading_is_reported_as_overloaded() {
-        let state = AppState::new(Config::default());
-        let (_probe, _inbox) = state.register_probe("0.1.0".into());
+        let state = AppState::new(Config::default(), Auth::Disabled);
+        let (_probe, _inbox) = state.register_probe(None, "0.1.0".into());
 
         let ids: Vec<String> = (0..=PROBE_OUTBOX_CAPACITY)
             .map(|_| state.create_measurement(request(), 1).unwrap().id)

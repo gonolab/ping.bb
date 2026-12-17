@@ -11,7 +11,10 @@ pingbb-proto.workspace = true
 axum.workspace = true
 clap.workspace = true
 fastrand.workspace = true
+getrandom.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "signal"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true

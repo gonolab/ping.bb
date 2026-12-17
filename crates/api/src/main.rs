@@ -1,31 +1,142 @@
 use std::io;
 use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 
-use clap::Parser;
-use pingbb_api::{AppState, Config, router};
+use clap::{Args, Parser, Subcommand};
+use pingbb_api::auth::{NewToken, Role, TokenSet, validate_name};
+use pingbb_api::{AppState, Auth, Config, router};
 use tokio::net::TcpListener;
-use tracing::info;
+use tracing::{info, warn};
 
 #[derive(Parser)]
-#[command(name = "pingbb-api", version, about)]
+#[command(
+    name = "pingbb-api",
+    version,
+    about,
+    args_conflicts_with_subcommands = true
+)]
 struct Cli {
-    /// Address to listen on. There is no authentication or rate limiting
-    /// yet, so keep it on a private interface.
+    #[command(subcommand)]
+    command: Option<Command>,
+
+    #[command(flatten)]
+    serve: ServeArgs,
+}
+
+#[derive(Args)]
+struct ServeArgs {
+    /// Address to listen on. The API speaks plain HTTP: put a TLS-terminating
+    /// reverse proxy in front of it before exposing it.
     #[arg(long, value_name = "ADDRESS", default_value = "127.0.0.1:8080")]
     listen: SocketAddr,
+
+    /// File listing the tokens of probes and clients, one
+    /// '<role> <name> <sha256>' per line (see the 'token' command)
+    #[arg(long, value_name = "FILE", conflicts_with = "no_auth")]
+    tokens: Option<PathBuf>,
+
+    /// Let anyone connect as a probe and create measurements (local
+    /// development only)
+    #[arg(long)]
+    no_auth: bool,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Generate a token and print the line to add to the tokens file
+    Token {
+        /// Who the token is for: 'probe' or 'client'
+        role: Role,
+        /// Name to list the token under, e.g. 'tokyo-1'
+        name: String,
+    },
 }
 
 #[tokio::main]
-async fn main() -> io::Result<()> {
+async fn main() -> ExitCode {
     let cli = Cli::parse();
+    if let Some(Command::Token { role, name }) = cli.command {
+        return new_token(role, &name);
+    }
+
     tracing_subscriber::fmt()
         .with_max_level(tracing::Level::INFO)
         .init();
 
-    let state = AppState::new(Config::default());
+    let auth = match (&cli.serve.tokens, cli.serve.no_auth) {
+        (Some(path), _) => match load_tokens(path) {
+            Ok(tokens) => Auth::Tokens(tokens),
+            Err(problem) => {
+                eprintln!("pingbb-api: {}: {problem}", path.display());
+                return ExitCode::from(2);
+            }
+        },
+        (None, true) => {
+            warn!("authentication is disabled: anyone who can reach the API can use it");
+            Auth::Disabled
+        }
+        (None, false) => {
+            eprintln!(
+                "pingbb-api: pass --tokens <FILE> to say who may use the API, or --no-auth for \
+                 local development"
+            );
+            return ExitCode::from(2);
+        }
+    };
+
+    match serve(cli.serve.listen, auth).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("pingbb-api: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn new_token(role: Role, name: &str) -> ExitCode {
+    if let Err(problem) = validate_name(name) {
+        eprintln!("pingbb-api: {problem}");
+        return ExitCode::from(2);
+    }
+    let token = match NewToken::generate() {
+        Ok(token) => token,
+        Err(error) => {
+            eprintln!("pingbb-api: no random numbers available: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    println!("Token for {role} '{name}'. It is not stored anywhere and cannot be shown again:");
+    println!();
+    println!("  {}", token.secret);
+    println!();
+    println!("Add this line to the API's tokens file, then restart the API:");
+    println!();
+    println!("  {role} {name} {}", token.digest);
+    ExitCode::SUCCESS
+}
+
+fn load_tokens(path: &Path) -> Result<TokenSet, String> {
+    let text = std::fs::read_to_string(path).map_err(|error| error.to_string())?;
+    let tokens = TokenSet::parse(&text).map_err(|error| error.to_string())?;
+
+    let (probes, clients) = (tokens.count(Role::Probe), tokens.count(Role::Client));
+    info!(probes, clients, "tokens loaded");
+    if probes == 0 {
+        warn!("the tokens file lists no probe: no probe will be able to connect");
+    }
+    if clients == 0 {
+        warn!("the tokens file lists no client: nobody will be able to create measurements");
+    }
+    Ok(tokens)
+}
+
+async fn serve(listen: SocketAddr, auth: Auth) -> io::Result<()> {
+    let state = AppState::new(Config::default(), auth);
     state.spawn_sweeper();
 
-    let listener = TcpListener::bind(cli.listen).await?;
+    let listener = TcpListener::bind(listen).await?;
     info!(address = %listener.local_addr()?, "listening");
     axum::serve(listener, router(state))
         .with_graceful_shutdown(shutdown_signal())

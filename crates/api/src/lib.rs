@@ -1,8 +1,10 @@
 //! The ping.bb API.
 //!
 //! Clients create measurements over HTTP. Probes keep a WebSocket open, are
-//! handed those measurements and report the results back.
+//! handed those measurements and report the results back. Both identify
+//! themselves with a bearer token; see [`auth`].
 
+pub mod auth;
 mod error;
 mod probe_ws;
 mod routes;
@@ -12,6 +14,7 @@ use axum::Router;
 use axum::routing::{get, post};
 use pingbb_proto::wire::PROBE_WS_PATH;
 
+pub use crate::auth::Auth;
 pub use crate::state::{AppState, Config};
 
 pub fn router(state: AppState) -> Router {

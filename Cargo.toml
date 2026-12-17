@@ -14,17 +14,25 @@ axum = { version = "0.8", features = ["ws"] }
 clap = { version = "4", features = ["derive"] }
 fastrand = "2"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+getrandom = "0.4"
 libc = "0.2"
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
+# aws-lc-rs is the provider rustls recommends; its ring provider is deprecated
+# for lacking post-quantum key exchange.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.11"
 socket2 = { version = "0.5", features = ["all"] }
 thiserror = "2"
 tokio = { version = "1.54", features = ["macros", "net", "rt", "sync", "time"] }
+tokio-rustls = { version = "0.26", default-features = false }
 tokio-tungstenite = "0.30"
 tower = { version = "0.5", features = ["util"] }
 tracing = "0.1"
 tracing-subscriber = "0.3"
 uuid = { version = "1", features = ["v4"] }
+webpki-roots = "1"
 
 # The probe ships as one small static binary, so favour size.
 [profile.release]

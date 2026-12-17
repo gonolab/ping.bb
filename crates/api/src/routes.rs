@@ -7,12 +7,14 @@ use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use pingbb_proto::measurement::{CreateMeasurement, MAX_PROBE_LIMIT, Measurement, ProbeInfo};
 
+use crate::auth::ClientAccess;
 use crate::error::ApiError;
 use crate::state::AppState;
 
 /// `POST /v1/measurements`: answers at once with the measurement's ID; the
 /// result is read from `GET /v1/measurements/{id}` as probes report.
 pub async fn create_measurement(
+    _access: ClientAccess,
     State(state): State<AppState>,
     body: Result<Json<CreateMeasurement>, JsonRejection>,
 ) -> Result<Response, ApiError> {
@@ -41,6 +43,7 @@ pub async fn create_measurement(
 
 /// `GET /v1/measurements/{id}`
 pub async fn get_measurement(
+    _access: ClientAccess,
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<Measurement>, ApiError> {
@@ -48,7 +51,10 @@ pub async fn get_measurement(
 }
 
 /// `GET /v1/probes`: the probes connected right now.
-pub async fn list_probes(State(state): State<AppState>) -> Json<Vec<ProbeInfo>> {
+pub async fn list_probes(
+    _access: ClientAccess,
+    State(state): State<AppState>,
+) -> Json<Vec<ProbeInfo>> {
     Json(state.probes_info())
 }
 

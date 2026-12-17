@@ -6,28 +6,56 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::body::{Body, to_bytes};
-use axum::http::{Request, StatusCode, header};
+use axum::http::{HeaderMap, Request, StatusCode, header};
 use futures_util::{SinkExt, StreamExt};
-use pingbb_api::{AppState, Config, router};
+use pingbb_api::auth::{NewToken, TokenSet};
+use pingbb_api::{AppState, Auth, Config, router};
 use serde_json::{Value, json};
 use tokio::net::{TcpListener, TcpStream};
-use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::{self, Message};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use tower::ServiceExt;
 
 struct TestApi {
     app: Router,
     address: SocketAddr,
+    /// Sent with every request and probe connection unless a test says
+    /// otherwise. `None` when the API runs without authentication.
+    client_token: Option<String>,
+    probe_token: Option<String>,
 }
 
 impl TestApi {
+    /// An API without authentication.
     async fn start() -> Self {
-        let app = router(AppState::new(Config::default()));
+        Self::serve(Auth::Disabled, None, None).await
+    }
+
+    /// An API that knows the probe `tokyo-1` and the client `website`.
+    async fn start_with_tokens() -> Self {
+        let probe = NewToken::generate().unwrap();
+        let client = NewToken::generate().unwrap();
+        let file = format!(
+            "probe tokyo-1 {}\nclient website {}\n",
+            probe.digest, client.digest
+        );
+        let auth = Auth::Tokens(TokenSet::parse(&file).unwrap());
+        Self::serve(auth, Some(client.secret), Some(probe.secret)).await
+    }
+
+    async fn serve(auth: Auth, client_token: Option<String>, probe_token: Option<String>) -> Self {
+        let app = router(AppState::new(Config::default(), auth));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let served = app.clone();
         tokio::spawn(async move { axum::serve(listener, served).await.unwrap() });
-        Self { app, address }
+        Self {
+            app,
+            address,
+            client_token,
+            probe_token,
+        }
     }
 
     async fn request(&self, method: &str, path: &str, body: Option<Value>) -> (StatusCode, Value) {
@@ -41,22 +69,39 @@ impl TestApi {
         path: &str,
         body: Option<Value>,
     ) -> (StatusCode, Option<String>, Value) {
-        let request = Request::builder()
+        let token = self.client_token.as_deref();
+        let (status, headers, body) = self.request_as(token, method, path, body).await;
+        let location = headers
+            .get(header::LOCATION)
+            .map(|value| value.to_str().unwrap().to_owned());
+        (status, location, body)
+    }
+
+    /// Sends a request with the given bearer token, or with none.
+    async fn request_as(
+        &self,
+        token: Option<&str>,
+        method: &str,
+        path: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, HeaderMap, Value) {
+        let mut request = Request::builder()
             .method(method)
             .uri(path)
-            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::CONTENT_TYPE, "application/json");
+        if let Some(token) = token {
+            request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
+        }
+        let request = request
             .body(body.map_or_else(Body::empty, |body| Body::from(body.to_string())))
             .unwrap();
         let response = self.app.clone().oneshot(request).await.unwrap();
 
         let status = response.status();
-        let location = response
-            .headers()
-            .get(header::LOCATION)
-            .map(|value| value.to_str().unwrap().to_owned());
+        let headers = response.headers().clone();
         let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
         let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-        (status, location, body)
+        (status, headers, body)
     }
 
     async fn get(&self, path: &str) -> (StatusCode, Value) {
@@ -78,9 +123,22 @@ impl TestApi {
     }
 
     async fn open_socket(&self) -> FakeProbe {
+        self.open_socket_as(self.probe_token.as_deref())
+            .await
+            .unwrap()
+    }
+
+    /// Attempts the WebSocket handshake with the given bearer token, or with
+    /// none.
+    async fn open_socket_as(&self, token: Option<&str>) -> Result<FakeProbe, tungstenite::Error> {
         let url = format!("ws://{}/v1/probes/ws", self.address);
-        let (socket, _response) = tokio_tungstenite::connect_async(url).await.unwrap();
-        FakeProbe { socket }
+        let mut request = url.into_client_request().unwrap();
+        if let Some(token) = token {
+            let value = format!("Bearer {token}").parse().unwrap();
+            request.headers_mut().insert(header::AUTHORIZATION, value);
+        }
+        let (socket, _response) = tokio_tungstenite::connect_async(request).await?;
+        Ok(FakeProbe { socket })
     }
 
     async fn wait_for_probes(&self, count: usize) {
@@ -302,4 +360,153 @@ async fn a_probe_must_open_with_a_hello() {
         probe.close_reason().await,
         "the first message must be a hello"
     );
+}
+
+#[tokio::test]
+async fn with_tokens_a_measurement_names_the_probe_that_ran_it() {
+    let api = TestApi::start_with_tokens().await;
+    let mut probe = api.connect_probe().await;
+
+    let (_status, probes) = api.get("/v1/probes").await;
+    assert_eq!(probes[0]["name"], "tokyo-1");
+
+    let (status, created) = api
+        .create(json!({ "type": "ping", "target": "ping.bb" }))
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let id = created["id"].as_str().unwrap();
+    probe.receive().await;
+    probe
+        .send(json!({
+            "type": "report",
+            "measurementId": id,
+            "state": { "status": "finished", "result": ping_result() },
+        }))
+        .await;
+
+    let finished = api
+        .eventually(&format!("/v1/measurements/{id}"), |measurement| {
+            measurement["status"] == "finished"
+        })
+        .await;
+    assert_eq!(finished["results"][0]["probe"]["name"], "tokyo-1");
+    assert_eq!(finished["results"][0]["status"], "finished");
+}
+
+#[tokio::test]
+async fn without_authentication_a_probe_has_no_name() {
+    let api = TestApi::start().await;
+    let _probe = api.connect_probe().await;
+
+    let (_status, probes) = api.get("/v1/probes").await;
+
+    assert!(probes[0].get("name").is_none(), "{probes}");
+}
+
+#[tokio::test]
+async fn client_endpoints_need_a_client_token() {
+    let api = TestApi::start_with_tokens().await;
+    let _probe = api.connect_probe().await;
+    let ping = json!({ "type": "ping", "target": "ping.bb" });
+    let endpoints = [
+        ("POST", "/v1/measurements", Some(ping)),
+        ("GET", "/v1/measurements/some-id", None),
+        ("GET", "/v1/probes", None),
+    ];
+    let stranger = NewToken::generate().unwrap().secret;
+
+    for (method, path, body) in endpoints {
+        for token in [None, Some(stranger.as_str()), Some("")] {
+            let (status, headers, error) = api.request_as(token, method, path, body.clone()).await;
+
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {path}");
+            assert_eq!(error["error"]["type"], "unauthorized", "{method} {path}");
+            assert_eq!(headers[header::WWW_AUTHENTICATE], "Bearer");
+        }
+
+        // A probe's token must not double as a client's.
+        let probe_token = api.probe_token.as_deref();
+        let (status, _headers, error) = api.request_as(probe_token, method, path, body).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}");
+        assert_eq!(error["error"]["type"], "forbidden", "{method} {path}");
+    }
+
+    // Nothing above reached a probe: the only measurement is still to come.
+    let (status, _created) = api
+        .create(json!({ "type": "ping", "target": "ping.bb" }))
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+}
+
+#[tokio::test]
+async fn an_invalid_body_does_not_get_past_a_missing_token() {
+    let api = TestApi::start_with_tokens().await;
+
+    let (status, _headers, _error) = api
+        .request_as(None, "POST", "/v1/measurements", Some(json!("nonsense")))
+        .await;
+
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn a_probe_needs_a_probe_token_to_connect() {
+    let api = TestApi::start_with_tokens().await;
+    let stranger = NewToken::generate().unwrap().secret;
+    let attempts = [
+        (None, StatusCode::UNAUTHORIZED),
+        (Some(stranger.as_str()), StatusCode::UNAUTHORIZED),
+        (api.client_token.as_deref(), StatusCode::FORBIDDEN),
+    ];
+
+    for (token, expected) in attempts {
+        // The handshake is answered with an HTTP error: no WebSocket opens.
+        match api.open_socket_as(token).await {
+            Err(tungstenite::Error::Http(response)) => assert_eq!(response.status(), expected),
+            Err(other) => panic!("expected an HTTP {expected}, got {other}"),
+            Ok(_) => panic!("expected an HTTP {expected}, but the probe was let in"),
+        }
+    }
+
+    let (_status, probes) = api.get("/v1/probes").await;
+    assert_eq!(probes, json!([]));
+}
+
+#[tokio::test]
+async fn a_reconnecting_probe_replaces_its_old_connection() {
+    let api = TestApi::start_with_tokens().await;
+    let mut old = api.connect_probe().await;
+    let (_status, probes) = api.get("/v1/probes").await;
+    let old_id = probes[0]["id"].as_str().unwrap().to_owned();
+    let (_status, created) = api
+        .create(json!({ "type": "ping", "target": "ping.bb" }))
+        .await;
+    let path = format!("/v1/measurements/{}", created["id"].as_str().unwrap());
+    old.receive().await;
+
+    // The same token connects again, as after a network change the API has
+    // not noticed yet.
+    let mut new = api.open_socket().await;
+    new.send(json!({ "type": "hello", "protocol": 1, "version": "0.0.0-test" }))
+        .await;
+
+    assert_eq!(
+        old.close_reason().await,
+        "replaced by a newer connection with the same token"
+    );
+    let probes = api
+        .eventually("/v1/probes", |probes| {
+            probes.as_array().unwrap().len() == 1 && probes[0]["id"] != old_id.as_str()
+        })
+        .await;
+    assert_eq!(probes[0]["name"], "tokyo-1");
+
+    // The old connection's test is written off, and the new one gets work.
+    let (_status, measurement) = api.get(&path).await;
+    assert_eq!(measurement["results"][0]["error"], "the probe disconnected");
+    let (status, _created) = api
+        .create(json!({ "type": "ping", "target": "ping.bb" }))
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(new.receive().await["type"], "measure");
 }

@@ -93,7 +93,12 @@ pub struct ProbeReport {
 /// IP address: probes are hosted by volunteers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProbeInfo {
+    /// Identifies one connection: a probe gets a new ID when it reconnects.
     pub id: String,
+    /// The name the probe's token is listed under at the API. Stable across
+    /// reconnects; absent when the API runs without authentication.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     pub version: String,
 }
 
@@ -136,6 +141,7 @@ mod tests {
         let report = ProbeReport {
             probe: ProbeInfo {
                 id: "p1".into(),
+                name: Some("tokyo-1".into()),
                 version: "0.1.0".into(),
             },
             state: TestState::Failed {
@@ -143,7 +149,7 @@ mod tests {
             },
         };
         let value = json!({
-            "probe": { "id": "p1", "version": "0.1.0" },
+            "probe": { "id": "p1", "name": "tokyo-1", "version": "0.1.0" },
             "status": "failed",
             "error": "probe disconnected",
         });

@@ -1,16 +1,23 @@
 //! Agent mode: stay connected to the API and run the measurements it asks for.
 
 use std::convert::Infallible;
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::{Sink, SinkExt, StreamExt};
 use pingbb_proto::measurement::{MeasurementRequest, MeasurementResult, TestState};
 use pingbb_proto::wire::{
-    ApiMessage, HEARTBEAT_INTERVAL, HEARTBEAT_TIMEOUT, PROTOCOL_VERSION, ProbeMessage,
+    ApiMessage, HEARTBEAT_INTERVAL, HEARTBEAT_TIMEOUT, PROBE_WS_PATH, PROTOCOL_VERSION,
+    ProbeMessage,
 };
+use rustls::ClientConfig;
 use tokio::sync::{Semaphore, mpsc};
 use tokio::time::Instant;
+use tokio_tungstenite::Connector;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::header::AUTHORIZATION;
+use tokio_tungstenite::tungstenite::http::{HeaderValue, StatusCode, Uri};
 use tokio_tungstenite::tungstenite::{self, Message};
 
 use crate::ping;
@@ -28,8 +35,90 @@ const STABLE_SESSION: Duration = Duration::from_secs(60);
 
 pub struct AgentConfig {
     /// Full WebSocket URL of the API's probe endpoint.
-    pub url: String,
-    pub policy: TargetPolicy,
+    url: String,
+    /// The `Authorization` header that carries the probe's token.
+    authorization: Option<HeaderValue>,
+    tls: Arc<ClientConfig>,
+    policy: TargetPolicy,
+}
+
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum ConfigError {
+    #[error("the API URL is not valid: {0}")]
+    InvalidUrl(String),
+    #[error("the API URL must start with ws:// or wss://")]
+    UnsupportedScheme,
+    #[error("the token must be printable ASCII without spaces")]
+    InvalidToken,
+    #[error(
+        "refusing to send the token to {0} unencrypted: use a wss:// URL, or pass \
+         --allow-plaintext if the network in between is trusted"
+    )]
+    PlaintextToken(String),
+}
+
+impl AgentConfig {
+    /// `api` is the base URL of the API. A token is only ever sent over TLS
+    /// or to this machine, unless `allow_plaintext` says the network is
+    /// trusted: on a plain connection anyone on the path could read it.
+    pub fn new(
+        api: &str,
+        token: Option<&str>,
+        allow_plaintext: bool,
+        tls: Arc<ClientConfig>,
+        policy: TargetPolicy,
+    ) -> Result<Self, ConfigError> {
+        let uri: Uri = api
+            .parse()
+            .map_err(|error: tungstenite::http::uri::InvalidUri| {
+                ConfigError::InvalidUrl(error.to_string())
+            })?;
+        let encrypted = match uri.scheme_str() {
+            Some("ws") => false,
+            Some("wss") => true,
+            _ => return Err(ConfigError::UnsupportedScheme),
+        };
+        let host = uri
+            .host()
+            .filter(|host| !host.is_empty())
+            .ok_or_else(|| ConfigError::InvalidUrl("it has no host".to_owned()))?;
+        if uri.query().is_some() {
+            return Err(ConfigError::InvalidUrl(
+                "it must not have a query".to_owned(),
+            ));
+        }
+
+        let authorization = match token {
+            Some(token) => {
+                if token.is_empty() || !token.bytes().all(|b| b.is_ascii_graphic()) {
+                    return Err(ConfigError::InvalidToken);
+                }
+                if !encrypted && !allow_plaintext && !is_loopback(host) {
+                    return Err(ConfigError::PlaintextToken(host.to_owned()));
+                }
+                let mut value = HeaderValue::from_str(&format!("Bearer {token}"))
+                    .map_err(|_| ConfigError::InvalidToken)?;
+                // Keeps the token out of debug output.
+                value.set_sensitive(true);
+                Some(value)
+            }
+            None => None,
+        };
+
+        Ok(Self {
+            url: format!("{}{PROBE_WS_PATH}", api.trim_end_matches('/')),
+            authorization,
+            tls,
+            policy,
+        })
+    }
+}
+
+fn is_loopback(host: &str) -> bool {
+    let address = host.trim_start_matches('[').trim_end_matches(']');
+    host == "localhost"
+        || host.ends_with(".localhost")
+        || address.parse().is_ok_and(|ip: IpAddr| ip.is_loopback())
 }
 
 /// Why a session with the API ended.
@@ -37,6 +126,8 @@ pub struct AgentConfig {
 enum SessionEnd {
     #[error("connecting to the API timed out")]
     ConnectTimeout,
+    #[error("the API did not accept this probe's token (HTTP {0})")]
+    TokenRefused(StatusCode),
     #[error("{0}")]
     WebSocket(#[from] Box<tungstenite::Error>),
     #[error("the API closed the connection{0}")]
@@ -47,7 +138,17 @@ enum SessionEnd {
 
 impl From<tungstenite::Error> for SessionEnd {
     fn from(error: tungstenite::Error) -> Self {
-        Self::WebSocket(Box::new(error))
+        match error {
+            tungstenite::Error::Http(response)
+                if matches!(
+                    response.status(),
+                    StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+                ) =>
+            {
+                Self::TokenRefused(response.status())
+            }
+            other => Self::WebSocket(Box::new(other)),
+        }
     }
 }
 
@@ -60,6 +161,11 @@ pub async fn run(config: AgentConfig) -> Infallible {
         let Err(end) = session(&config).await;
         if started.elapsed() >= STABLE_SESSION {
             backoff = MIN_BACKOFF;
+        }
+        // A refused token only starts working once the API's operator lists
+        // it, so there is no point in asking again quickly.
+        if matches!(end, SessionEnd::TokenRefused(_)) {
+            backoff = MAX_BACKOFF;
         }
 
         // Jitter keeps a fleet of probes from reconnecting in step after an
@@ -76,7 +182,16 @@ pub async fn run(config: AgentConfig) -> Infallible {
 
 /// Runs one connection to the API. It only returns once the connection ends.
 async fn session(config: &AgentConfig) -> Result<Infallible, SessionEnd> {
-    let connecting = tokio_tungstenite::connect_async(config.url.as_str());
+    let mut request = config.url.as_str().into_client_request()?;
+    if let Some(authorization) = &config.authorization {
+        request
+            .headers_mut()
+            .insert(AUTHORIZATION, authorization.clone());
+    }
+    // Only used for wss:// URLs; a ws:// connection stays plain.
+    let connector = Connector::Rustls(Arc::clone(&config.tls));
+    let connecting =
+        tokio_tungstenite::connect_async_tls_with_config(request, None, false, Some(connector));
     let (socket, _response) = tokio::time::timeout(CONNECT_TIMEOUT, connecting)
         .await
         .map_err(|_elapsed| SessionEnd::ConnectTimeout)??;
@@ -180,4 +295,282 @@ where
 {
     let json = serde_json::to_string(message).expect("probe messages are valid JSON");
     sink.send(Message::text(json)).await
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::SocketAddr;
+
+    use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+    use rustls::{RootCertStore, ServerConfig};
+    use serde_json::{Value, json};
+    use tokio::net::TcpListener;
+    use tokio_rustls::TlsAcceptor;
+    use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
+
+    use super::*;
+    use crate::tls;
+
+    const TOKEN: &str = "test-token-0123456789abcdef";
+
+    fn config(api: &str, token: Option<&str>) -> Result<AgentConfig, ConfigError> {
+        let tls = tls::client_config(None).unwrap();
+        AgentConfig::new(api, token, false, tls, TargetPolicy::PublicOnly)
+    }
+
+    #[test]
+    fn the_probe_endpoint_is_appended_to_the_api_url() {
+        for api in ["wss://api.ping.bb", "wss://api.ping.bb/"] {
+            let config = config(api, Some(TOKEN)).unwrap();
+
+            assert_eq!(config.url, "wss://api.ping.bb/v1/probes/ws");
+        }
+        let config = config("ws://127.0.0.1:8080/base", None).unwrap();
+        assert_eq!(config.url, "ws://127.0.0.1:8080/base/v1/probes/ws");
+    }
+
+    #[test]
+    fn only_websocket_urls_are_accepted() {
+        for api in ["https://api.ping.bb", "api.ping.bb", "/v1"] {
+            assert_eq!(
+                config(api, None).err(),
+                Some(ConfigError::UnsupportedScheme),
+                "for {api}"
+            );
+        }
+        for api in ["wss://", "wss://api.ping.bb/?token=1", "wss://bad host"] {
+            assert!(
+                matches!(config(api, None), Err(ConfigError::InvalidUrl(_))),
+                "for {api}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_token_is_not_sent_unencrypted_to_another_machine() {
+        assert_eq!(
+            config("ws://api.ping.bb", Some(TOKEN)).err(),
+            Some(ConfigError::PlaintextToken("api.ping.bb".to_owned()))
+        );
+        assert_eq!(
+            config("ws://192.0.2.7:8080", Some(TOKEN)).err(),
+            Some(ConfigError::PlaintextToken("192.0.2.7".to_owned()))
+        );
+
+        // Without a token there is nothing to protect.
+        assert!(config("ws://api.ping.bb", None).is_ok());
+        // This machine is always fine.
+        for api in [
+            "ws://localhost:8080",
+            "ws://127.0.0.1:8080",
+            "ws://[::1]:8080",
+        ] {
+            assert!(config(api, Some(TOKEN)).is_ok(), "for {api}");
+        }
+        // And so is a network the operator vouches for.
+        let tls = tls::client_config(None).unwrap();
+        let trusted = AgentConfig::new(
+            "ws://10.0.0.5:8080",
+            Some(TOKEN),
+            true,
+            tls,
+            TargetPolicy::PublicOnly,
+        );
+        assert!(trusted.is_ok());
+    }
+
+    #[test]
+    fn a_token_that_cannot_be_a_header_is_refused() {
+        for token in ["", "two words", "line\nbreak", "naïve"] {
+            assert_eq!(
+                config("wss://api.ping.bb", Some(token)).err(),
+                Some(ConfigError::InvalidToken),
+                "for {token:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_token_does_not_show_in_debug_output() {
+        let config = config("wss://api.ping.bb", Some(TOKEN)).unwrap();
+
+        let shown = format!("{:?}", config.authorization);
+
+        assert!(!shown.contains(TOKEN), "{shown}");
+    }
+
+    /// A TLS server with a fresh self-signed certificate for `localhost`.
+    struct TlsServer {
+        listener: TcpListener,
+        acceptor: TlsAcceptor,
+        address: SocketAddr,
+        /// Trusts exactly this server's certificate.
+        roots: RootCertStore,
+    }
+
+    impl TlsServer {
+        async fn start() -> Self {
+            let generated = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])
+                .expect("a self-signed certificate");
+            let certificate = generated.cert.der().clone();
+            let key = PrivatePkcs8KeyDer::from(generated.signing_key.serialize_der());
+
+            let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+            let server_config = ServerConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![certificate.clone()], PrivateKeyDer::Pkcs8(key))
+                .unwrap();
+            let mut roots = RootCertStore::empty();
+            roots.add(certificate).unwrap();
+
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            Self {
+                listener,
+                acceptor: TlsAcceptor::from(Arc::new(server_config)),
+                address,
+                roots,
+            }
+        }
+
+        fn agent_config(&self, roots: RootCertStore) -> AgentConfig {
+            AgentConfig::new(
+                &format!("wss://localhost:{}", self.address.port()),
+                Some(TOKEN),
+                false,
+                tls::with_roots(roots).unwrap(),
+                TargetPolicy::AllowPrivate,
+            )
+            .unwrap()
+        }
+    }
+
+    async fn next_json<S>(socket: &mut S) -> Value
+    where
+        S: StreamExt<Item = Result<Message, tungstenite::Error>> + Unpin,
+    {
+        loop {
+            match socket.next().await.unwrap().unwrap() {
+                Message::Text(text) => return serde_json::from_str(text.as_str()).unwrap(),
+                Message::Ping(_) | Message::Pong(_) => {}
+                other => panic!("unexpected message from the probe: {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_session_over_tls_presents_the_token_and_runs_a_measurement() {
+        let server = TlsServer::start().await;
+        let config = server.agent_config(server.roots.clone());
+
+        // Plays the API: checks the handshake, asks for one measurement and
+        // hangs up once the report is in.
+        let api = async {
+            let (tcp, _peer) = server.listener.accept().await.unwrap();
+            let tls = server.acceptor.accept(tcp).await.unwrap();
+            let mut authorization = None;
+            let mut path = String::new();
+            let callback = |request: &Request, response: Response| {
+                authorization = request.headers().get(AUTHORIZATION).cloned();
+                path = request.uri().path().to_owned();
+                Ok::<_, ErrorResponse>(response)
+            };
+            let mut socket = tokio_tungstenite::accept_hdr_async(tls, callback)
+                .await
+                .unwrap();
+
+            let expected = format!("Bearer {TOKEN}");
+            assert_eq!(authorization.unwrap().as_bytes(), expected.as_bytes());
+            assert_eq!(path, PROBE_WS_PATH);
+
+            let hello = next_json(&mut socket).await;
+            assert_eq!(hello["type"], "hello");
+            assert_eq!(hello["protocol"], PROTOCOL_VERSION);
+
+            let measure = json!({
+                "type": "measure",
+                "measurementId": "m1",
+                "request": { "type": "ping", "target": "127.0.0.1", "packets": 1, "timeoutMs": 500 },
+            });
+            socket
+                .send(Message::text(measure.to_string()))
+                .await
+                .unwrap();
+
+            // Whether the ping itself works depends on the machine's ICMP
+            // permissions; either way the probe must report on it.
+            let report = next_json(&mut socket).await;
+            assert_eq!(report["type"], "report");
+            assert_eq!(report["measurementId"], "m1");
+            assert!(
+                matches!(
+                    report["state"]["status"].as_str(),
+                    Some("finished" | "failed")
+                ),
+                "{report}"
+            );
+        };
+
+        let (_, session) = tokio::time::timeout(Duration::from_secs(20), async {
+            tokio::join!(api, session(&config))
+        })
+        .await
+        .expect("the session should end once the server hangs up");
+        let Err(end) = session;
+        assert!(
+            matches!(end, SessionEnd::Closed(_) | SessionEnd::WebSocket(_)),
+            "{end}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_certificate_from_an_unknown_issuer_is_refused() {
+        let server = TlsServer::start().await;
+        // The public roots do not vouch for the server's self-signed
+        // certificate.
+        let mut public_roots = RootCertStore::empty();
+        public_roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let config = server.agent_config(public_roots);
+
+        let api = async {
+            let (tcp, _peer) = server.listener.accept().await.unwrap();
+            // The probe must abort the TLS handshake, so no request and no
+            // token ever arrive.
+            assert!(server.acceptor.accept(tcp).await.is_err());
+        };
+
+        let (_, session) = tokio::join!(api, session(&config));
+        let Err(end) = session;
+        assert!(end.to_string().contains("certificate"), "{end}");
+    }
+
+    #[tokio::test]
+    async fn a_refused_token_is_reported_as_such() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api = format!("ws://{}", listener.local_addr().unwrap());
+        let config = config(&api, Some(TOKEN)).unwrap();
+
+        let server = async {
+            let (tcp, _peer) = listener.accept().await.unwrap();
+            let refuse = |_request: &Request, _response: Response| {
+                let mut response = ErrorResponse::new(None);
+                *response.status_mut() = StatusCode::UNAUTHORIZED;
+                Err(response)
+            };
+            assert!(
+                tokio_tungstenite::accept_hdr_async(tcp, refuse)
+                    .await
+                    .is_err()
+            );
+        };
+
+        let (_, session) = tokio::join!(server, session(&config));
+        let Err(end) = session;
+        assert!(
+            matches!(end, SessionEnd::TokenRefused(StatusCode::UNAUTHORIZED)),
+            "{end}"
+        );
+    }
 }

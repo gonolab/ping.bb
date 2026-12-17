@@ -1,6 +1,7 @@
 //! The protocol between a probe and the API.
 //!
-//! A probe opens a WebSocket to [`PROBE_WS_PATH`] and sends
+//! A probe opens a WebSocket to [`PROBE_WS_PATH`], presenting its token in the
+//! `Authorization` header of the handshake, and sends
 //! [`ProbeMessage::Hello`]. From then on both sides exchange JSON text frames:
 //! the API asks for measurements, the probe reports on them. Liveness is
 //! checked with WebSocket ping frames rather than with messages of our own.

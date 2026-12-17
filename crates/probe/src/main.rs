@@ -11,12 +11,13 @@ mod icmp;
 mod ping;
 mod socket;
 mod target;
+mod tls;
 
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
 use pingbb_proto::ping::{self as proto, IpVersion, PacketOutcome, PingOptions, PingResult};
-use pingbb_proto::wire::PROBE_WS_PATH;
 
 use crate::agent::AgentConfig;
 use crate::target::TargetPolicy;
@@ -38,9 +39,24 @@ enum Command {
 
 #[derive(Args)]
 struct RunArgs {
-    /// Base URL of the API
+    /// Base URL of the API, starting with wss:// (TLS) or ws://
     #[arg(long, value_name = "URL", default_value = "ws://127.0.0.1:8080")]
     api: String,
+
+    /// File holding this probe's token. Without it the token is read from
+    /// the PINGBB_PROBE_TOKEN environment variable
+    #[arg(long, value_name = "FILE")]
+    token_file: Option<PathBuf>,
+
+    /// PEM file of certificates to trust for wss:// instead of the built-in
+    /// public roots, for an API behind a private certificate authority
+    #[arg(long, value_name = "FILE")]
+    ca_file: Option<PathBuf>,
+
+    /// Send the token over ws:// to a host other than this machine (only on
+    /// a network you trust: anyone on the path can read the token)
+    #[arg(long)]
+    allow_plaintext: bool,
 
     /// Allow private and reserved targets (local development only)
     #[arg(long)]
@@ -105,17 +121,49 @@ fn target_policy(allow_private: bool) -> TargetPolicy {
     }
 }
 
+/// The name of the environment variable that can hold the probe's token.
+const TOKEN_VARIABLE: &str = "PINGBB_PROBE_TOKEN";
+
 async fn run_agent(args: RunArgs) -> ExitCode {
-    // TLS is not built in yet, so only plain WebSocket URLs can work.
-    if !args.api.starts_with("ws://") {
-        eprintln!("pingbb-probe: the API URL must start with ws:// (wss:// is not supported yet)");
-        return ExitCode::from(2);
-    }
-    let config = AgentConfig {
-        url: format!("{}{PROBE_WS_PATH}", args.api.trim_end_matches('/')),
-        policy: target_policy(args.allow_private),
+    let config = match agent_config(&args) {
+        Ok(config) => config,
+        Err(problem) => {
+            eprintln!("pingbb-probe: {problem}");
+            return ExitCode::from(2);
+        }
     };
     match agent::run(config).await {}
+}
+
+fn agent_config(args: &RunArgs) -> Result<AgentConfig, String> {
+    let token = read_token(args.token_file.as_deref())?;
+    let tls = tls::client_config(args.ca_file.as_deref()).map_err(|error| error.to_string())?;
+    AgentConfig::new(
+        &args.api,
+        token.as_deref(),
+        args.allow_plaintext,
+        tls,
+        target_policy(args.allow_private),
+    )
+    .map_err(|error| error.to_string())
+}
+
+/// Reads the token from the file if one is given, else from the environment.
+/// There is deliberately no command-line option for the token itself: other
+/// users of the machine can see a process's arguments.
+fn read_token(file: Option<&Path>) -> Result<Option<String>, String> {
+    let token = match file {
+        Some(path) => std::fs::read_to_string(path)
+            .map_err(|error| format!("cannot read the token from {}: {error}", path.display()))?,
+        None => match std::env::var(TOKEN_VARIABLE) {
+            Ok(token) => token,
+            Err(std::env::VarError::NotPresent) => return Ok(None),
+            Err(std::env::VarError::NotUnicode(_)) => {
+                return Err(format!("{TOKEN_VARIABLE} is not valid UTF-8"));
+            }
+        },
+    };
+    Ok(Some(token.trim().to_owned()))
 }
 
 /// Exits with 0 if any reply arrived, 1 if none did, and 2 if the measurement

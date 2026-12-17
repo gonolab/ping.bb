@@ -1,0 +1,466 @@
+//! Who may talk to the API.
+//!
+//! Every caller presents a bearer token in the `Authorization` header. A
+//! probe token lets a probe connect; a client token lets a caller create and
+//! read measurements. The API never stores the tokens themselves, only their
+//! SHA-256 digests, so a leaked tokens file does not let anyone in.
+//!
+//! The tokens file has one token per line, `<role> <name> <sha256>`:
+//!
+//! ```text
+//! # Lines starting with '#' are comments.
+//! probe  tokyo-1  9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08
+//! client website  2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae
+//! ```
+
+use std::collections::HashMap;
+use std::fmt;
+use std::str::FromStr;
+
+use axum::extract::FromRequestParts;
+use axum::http::header::AUTHORIZATION;
+use axum::http::request::Parts;
+use sha2::{Digest, Sha256};
+
+use crate::error::ApiError;
+use crate::state::AppState;
+
+/// Tokens are random, so a plain digest is enough: there is no low-entropy
+/// secret to protect with a slow hash.
+type TokenDigest = [u8; 32];
+
+const TOKEN_BYTES: usize = 32;
+const MAX_NAME_LEN: usize = 32;
+/// Longer credentials are refused without being hashed.
+const MAX_TOKEN_LEN: usize = 256;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Role {
+    /// May connect as a probe.
+    Probe,
+    /// May create and read measurements, and list probes.
+    Client,
+}
+
+impl Role {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Probe => "probe",
+            Self::Client => "client",
+        }
+    }
+}
+
+impl fmt::Display for Role {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for Role {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "probe" => Ok(Self::Probe),
+            "client" => Ok(Self::Client),
+            other => Err(format!(
+                "unknown role '{other}', expected 'probe' or 'client'"
+            )),
+        }
+    }
+}
+
+/// How the API decides who may call it.
+#[derive(Debug, Clone)]
+pub enum Auth {
+    /// Everyone is let in. For local development only.
+    Disabled,
+    Tokens(TokenSet),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Identity {
+    role: Role,
+    name: String,
+}
+
+/// The tokens the API accepts, keyed by digest.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TokenSet {
+    by_digest: HashMap<TokenDigest, Identity>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("line {line}: {problem}")]
+pub struct TokenFileError {
+    pub line: usize,
+    pub problem: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthError {
+    /// No bearer token, or one the API does not know.
+    Unauthorized,
+    /// A known token, but for the other role.
+    WrongRole,
+}
+
+impl TokenSet {
+    /// Parses the contents of a tokens file.
+    pub fn parse(text: &str) -> Result<Self, TokenFileError> {
+        let mut set = Self::default();
+        for (index, line) in text.lines().enumerate() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            set.add_line(line).map_err(|problem| TokenFileError {
+                line: index + 1,
+                problem,
+            })?;
+        }
+        Ok(set)
+    }
+
+    fn add_line(&mut self, line: &str) -> Result<(), String> {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        let &[role, name, digest] = fields.as_slice() else {
+            return Err("expected '<role> <name> <sha256>'".to_owned());
+        };
+        let role: Role = role.parse()?;
+        validate_name(name)?;
+        let digest = decode_digest(digest)
+            .ok_or("the digest must be 64 hexadecimal characters (a SHA-256 digest)")?;
+
+        // The name identifies a probe, so two tokens cannot share one.
+        let taken = self
+            .by_digest
+            .values()
+            .any(|identity| identity.role == role && identity.name == name);
+        if taken {
+            return Err(format!("there is already a {role} named '{name}'"));
+        }
+        let identity = Identity {
+            role,
+            name: name.to_owned(),
+        };
+        if self.by_digest.insert(digest, identity).is_some() {
+            return Err("this token is already listed".to_owned());
+        }
+        Ok(())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.by_digest.is_empty()
+    }
+
+    /// How many tokens of a role are listed.
+    pub fn count(&self, role: Role) -> usize {
+        self.by_digest
+            .values()
+            .filter(|identity| identity.role == role)
+            .count()
+    }
+}
+
+impl Auth {
+    /// Checks the `Authorization` header value of a request that needs
+    /// `role`. Returns the name the caller's token is listed under, or `None`
+    /// when authentication is disabled.
+    pub fn authorize(
+        &self,
+        role: Role,
+        authorization: Option<&[u8]>,
+    ) -> Result<Option<String>, AuthError> {
+        let Self::Tokens(tokens) = self else {
+            return Ok(None);
+        };
+        let token = authorization
+            .and_then(bearer_token)
+            .ok_or(AuthError::Unauthorized)?;
+        // The lookup is by digest, so its timing says nothing about how close
+        // a guess came to a real token.
+        let identity = tokens
+            .by_digest
+            .get(&digest(token))
+            .ok_or(AuthError::Unauthorized)?;
+        if identity.role != role {
+            return Err(AuthError::WrongRole);
+        }
+        Ok(Some(identity.name.clone()))
+    }
+}
+
+/// Extracts the token from an `Authorization: Bearer <token>` header value.
+fn bearer_token(header: &[u8]) -> Option<&[u8]> {
+    let (scheme, token) = header.split_at_checked(7)?;
+    let token = token.trim_ascii();
+    let plausible = !token.is_empty() && token.len() <= MAX_TOKEN_LEN;
+    (scheme.eq_ignore_ascii_case(b"bearer ") && plausible).then_some(token)
+}
+
+fn digest(token: &[u8]) -> TokenDigest {
+    Sha256::digest(token).into()
+}
+
+/// Names end up in logs and API responses, so they are kept short and plain.
+pub fn validate_name(name: &str) -> Result<(), String> {
+    let plain = name
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    if name.is_empty() || name.len() > MAX_NAME_LEN || !plain || name.starts_with('-') {
+        return Err(format!(
+            "invalid name '{name}': use 1 to {MAX_NAME_LEN} lowercase letters, digits and \
+             hyphens, not starting with a hyphen"
+        ));
+    }
+    Ok(())
+}
+
+/// A freshly generated token.
+pub struct NewToken {
+    /// What the probe or client presents. It cannot be recovered later.
+    pub secret: String,
+    /// What goes into the tokens file.
+    pub digest: String,
+}
+
+impl NewToken {
+    /// Draws a token from the operating system's random number generator.
+    pub fn generate() -> Result<Self, getrandom::Error> {
+        let mut bytes = [0u8; TOKEN_BYTES];
+        getrandom::fill(&mut bytes)?;
+        let secret = encode_hex(&bytes);
+        let digest = encode_hex(&digest(secret.as_bytes()));
+        Ok(Self { secret, digest })
+    }
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        hex.push(char::from(DIGITS[usize::from(byte >> 4)]));
+        hex.push(char::from(DIGITS[usize::from(byte & 0x0f)]));
+    }
+    hex
+}
+
+fn decode_digest(hex: &str) -> Option<TokenDigest> {
+    let (pairs, rest) = hex.as_bytes().as_chunks::<2>();
+    let mut digest = TokenDigest::default();
+    if pairs.len() != digest.len() || !rest.is_empty() {
+        return None;
+    }
+    for (byte, &[high, low]) in digest.iter_mut().zip(pairs) {
+        let high = char::from(high).to_digit(16)?;
+        let low = char::from(low).to_digit(16)?;
+        *byte = (high * 16 + low) as u8;
+    }
+    Some(digest)
+}
+
+fn check(parts: &Parts, state: &AppState, role: Role) -> Result<Option<String>, ApiError> {
+    let header = parts
+        .headers
+        .get(AUTHORIZATION)
+        .map(|value| value.as_bytes());
+    state
+        .auth()
+        .authorize(role, header)
+        .map_err(|error| match error {
+            AuthError::Unauthorized => ApiError::Unauthorized,
+            AuthError::WrongRole => ApiError::Forbidden,
+        })
+}
+
+/// Extractor that lets a request through only with a client token. List it
+/// first in a handler so nothing else is looked at before the token.
+pub struct ClientAccess;
+
+impl FromRequestParts<AppState> for ClientAccess {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
+        check(parts, state, Role::Client).map(|_name| Self)
+    }
+}
+
+/// Extractor that lets a request through only with a probe token.
+pub struct ProbeAccess {
+    /// The name the probe's token is listed under; `None` when
+    /// authentication is disabled.
+    pub name: Option<String>,
+}
+
+impl FromRequestParts<AppState> for ProbeAccess {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
+        check(parts, state, Role::Probe).map(|name| Self { name })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A tokens file with one probe and one client, and their secrets.
+    fn tokens() -> (Auth, NewToken, NewToken) {
+        let probe = NewToken::generate().unwrap();
+        let client = NewToken::generate().unwrap();
+        let file = format!(
+            "# test tokens\n\nprobe tokyo-1 {}\n  client  website\t{}  \n",
+            probe.digest, client.digest
+        );
+        let set = TokenSet::parse(&file).unwrap();
+        (Auth::Tokens(set), probe, client)
+    }
+
+    fn bearer(secret: &str) -> Vec<u8> {
+        format!("Bearer {secret}").into_bytes()
+    }
+
+    #[test]
+    fn a_listed_token_is_let_in_under_its_name() {
+        let (auth, probe, client) = tokens();
+
+        assert_eq!(
+            auth.authorize(Role::Probe, Some(&bearer(&probe.secret))),
+            Ok(Some("tokyo-1".to_owned()))
+        );
+        assert_eq!(
+            auth.authorize(Role::Client, Some(&bearer(&client.secret))),
+            Ok(Some("website".to_owned()))
+        );
+    }
+
+    #[test]
+    fn a_token_only_works_for_its_own_role() {
+        let (auth, probe, client) = tokens();
+
+        assert_eq!(
+            auth.authorize(Role::Client, Some(&bearer(&probe.secret))),
+            Err(AuthError::WrongRole)
+        );
+        assert_eq!(
+            auth.authorize(Role::Probe, Some(&bearer(&client.secret))),
+            Err(AuthError::WrongRole)
+        );
+    }
+
+    #[test]
+    fn missing_unknown_and_malformed_credentials_are_refused() {
+        let (auth, probe, _client) = tokens();
+        let stranger = NewToken::generate().unwrap();
+        let basic = format!("Basic {}", probe.secret);
+        let too_long = bearer(&"a".repeat(MAX_TOKEN_LEN + 1));
+
+        for header in [
+            None,
+            Some(bearer(&stranger.secret)),
+            // The digest is what the file holds; it must not work as a token.
+            Some(bearer(&probe.digest)),
+            Some(basic.into_bytes()),
+            Some(probe.secret.clone().into_bytes()),
+            Some(b"Bearer ".to_vec()),
+            Some(b"Bearer".to_vec()),
+            Some(too_long),
+        ] {
+            assert_eq!(
+                auth.authorize(Role::Probe, header.as_deref()),
+                Err(AuthError::Unauthorized),
+                "for {:?}",
+                header.as_deref().map(String::from_utf8_lossy)
+            );
+        }
+    }
+
+    #[test]
+    fn the_scheme_is_case_insensitive() {
+        let (auth, probe, _client) = tokens();
+        let header = format!("bearer {}", probe.secret);
+
+        assert!(auth.authorize(Role::Probe, Some(header.as_bytes())).is_ok());
+    }
+
+    #[test]
+    fn disabled_authentication_lets_everyone_in_without_a_name() {
+        assert_eq!(Auth::Disabled.authorize(Role::Probe, None), Ok(None));
+        assert_eq!(
+            Auth::Disabled.authorize(Role::Client, Some(b"garbage")),
+            Ok(None)
+        );
+    }
+
+    #[test]
+    fn generated_tokens_are_distinct_and_hex() {
+        let first = NewToken::generate().unwrap();
+        let second = NewToken::generate().unwrap();
+
+        assert_ne!(first.secret, second.secret);
+        assert_eq!(first.secret.len(), TOKEN_BYTES * 2);
+        assert_eq!(first.digest.len(), 64);
+        assert!(first.secret.bytes().all(|b| b.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn the_digest_is_plain_sha256() {
+        // The well-known SHA-256 test vector for "abc".
+        assert_eq!(
+            encode_hex(&digest(b"abc")),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn a_tokens_file_counts_tokens_per_role() {
+        let (auth, _probe, _client) = tokens();
+        let Auth::Tokens(set) = auth else {
+            unreachable!()
+        };
+
+        assert_eq!(set.count(Role::Probe), 1);
+        assert_eq!(set.count(Role::Client), 1);
+        assert!(TokenSet::parse("# nothing\n\n").unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_bad_line_is_reported_with_its_number() {
+        let digest = "0".repeat(64);
+        let other = "1".repeat(64);
+        let cases = [
+            ("probe tokyo-1\n".to_owned(), 1, "expected"),
+            (format!("\nadmin root {digest}\n"), 2, "unknown role"),
+            (format!("probe Tokyo {digest}\n"), 1, "invalid name"),
+            (format!("probe -a {digest}\n"), 1, "invalid name"),
+            ("probe a xyz\n".to_owned(), 1, "64 hexadecimal"),
+            (format!("probe a {digest}0\n"), 1, "64 hexadecimal"),
+            (
+                format!("probe a {digest}\nprobe a {other}\n"),
+                2,
+                "already a probe named",
+            ),
+            (
+                format!("probe a {digest}\nclient a {digest}\n"),
+                2,
+                "already listed",
+            ),
+        ];
+
+        for (file, line, problem) in cases {
+            let error = TokenSet::parse(&file).unwrap_err();
+
+            assert_eq!(error.line, line, "for {file:?}");
+            assert!(error.problem.contains(problem), "for {file:?}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_probe_and_a_client_may_share_a_name() {
+        let file = format!("probe a {}\nclient a {}\n", "0".repeat(64), "1".repeat(64));
+
+        assert_eq!(TokenSet::parse(&file).unwrap().count(Role::Probe), 1);
+    }
+}

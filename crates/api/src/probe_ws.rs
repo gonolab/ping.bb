@@ -12,6 +12,7 @@ use tokio::sync::mpsc;
 use tokio::time::{Duration, Instant, MissedTickBehavior};
 use tracing::{info, warn};
 
+use crate::auth::ProbeAccess;
 use crate::state::AppState;
 
 /// A report holds one measurement result, a few kilobytes at most.
@@ -20,27 +21,42 @@ const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 /// The version is shown to API clients, so keep it short and printable.
 const MAX_VERSION_LEN: usize = 32;
 
-pub async fn connect(upgrade: WebSocketUpgrade, State(state): State<AppState>) -> Response {
+/// The token is checked before the upgrade, so a probe without a valid one is
+/// answered with a plain HTTP error and never gets a WebSocket.
+pub async fn connect(
+    access: ProbeAccess,
+    upgrade: WebSocketUpgrade,
+    State(state): State<AppState>,
+) -> Response {
     upgrade
         .max_message_size(MAX_MESSAGE_BYTES)
-        .on_upgrade(|socket| serve_probe(socket, state))
+        .on_upgrade(|socket| serve_probe(socket, state, access.name))
 }
 
-async fn serve_probe(mut socket: WebSocket, state: AppState) {
+async fn serve_probe(mut socket: WebSocket, state: AppState, name: Option<String>) {
     let hello = tokio::time::timeout(HELLO_TIMEOUT, read_hello(&mut socket)).await;
     let version = match hello {
         Ok(Ok(version)) => version,
-        Ok(Err(reason)) => return refuse(socket, reason).await,
-        Err(_elapsed) => return refuse(socket, "no hello received in time").await,
+        Ok(Err(reason)) => {
+            warn!(reason, "probe refused");
+            return close(&mut socket, close_code::POLICY, reason).await;
+        }
+        Err(_elapsed) => {
+            warn!("probe refused: no hello received in time");
+            return close(&mut socket, close_code::POLICY, "no hello received in time").await;
+        }
     };
 
-    let (probe, mut outbox) = state.register_probe(version);
-    info!(probe = %probe.id, version = %probe.version, "probe connected");
+    let (probe, mut outbox) = state.register_probe(name, version);
+    let name = probe.name.as_deref().unwrap_or("-");
+    info!(probe = %probe.id, name, version = %probe.version, "probe connected");
 
     let reason = run_session(&mut socket, &state, &probe, &mut outbox).await;
 
     state.unregister_probe(&probe.id);
-    info!(probe = %probe.id, reason, "probe disconnected");
+    info!(probe = %probe.id, name, reason, "probe disconnected");
+    // Tells the probe why, so its log explains the reconnect.
+    close(&mut socket, close_code::NORMAL, reason).await;
 }
 
 /// Waits for the hello that must open every connection and returns the
@@ -68,10 +84,9 @@ async fn read_hello(socket: &mut WebSocket) -> Result<String, &'static str> {
     }
 }
 
-async fn refuse(mut socket: WebSocket, reason: &'static str) {
-    warn!(reason, "probe refused");
+async fn close(socket: &mut WebSocket, code: u16, reason: &'static str) {
     let frame = CloseFrame {
-        code: close_code::POLICY,
+        code,
         reason: reason.into(),
     };
     // The probe may already be gone; there is nobody left to tell.
@@ -93,8 +108,10 @@ async fn run_session(
     loop {
         tokio::select! {
             message = outbox.recv() => {
+                // The state drops the sending half when the same probe
+                // connects again.
                 let Some(message) = message else {
-                    return "the probe was unregistered";
+                    return "replaced by a newer connection with the same token";
                 };
                 let json = serde_json::to_string(&message).expect("API messages are valid JSON");
                 if socket.send(Message::text(json)).await.is_err() {
