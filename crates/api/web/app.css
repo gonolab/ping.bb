@@ -624,6 +624,83 @@ footer p {
   margin: 0;
 }
 
+footer nav {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 18px;
+}
+
+footer p + nav {
+  margin-top: 10px;
+}
+
+footer a {
+  color: inherit;
+}
+
+footer a:hover {
+  color: var(--text);
+}
+
+/* The pages that are read, not used: terms, privacy, abuse. */
+
+.doc {
+  padding: 28px 32px 24px;
+  line-height: 1.6;
+}
+
+/* A measure that reads comfortably, whatever the width of the card. */
+.doc > * {
+  max-width: 70ch;
+}
+
+.doc h1 {
+  margin: 0 0 12px;
+  font-size: 26px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+}
+
+.doc h2 {
+  margin: 28px 0 8px;
+  font-size: 17px;
+}
+
+.doc p,
+.doc ul {
+  margin: 0 0 12px;
+}
+
+.doc ul {
+  padding-left: 22px;
+}
+
+.doc li + li {
+  margin-top: 6px;
+}
+
+.doc .lead {
+  color: var(--muted);
+  font-size: 16px;
+}
+
+.doc a {
+  color: var(--accent);
+}
+
+.doc code {
+  font-family: var(--mono);
+  font-size: 0.9em;
+}
+
+.doc .contact {
+  margin-top: 16px;
+  padding: 12px 14px;
+  background: var(--accent-soft);
+  border-radius: 8px;
+  overflow-wrap: anywhere;
+}
+
 dialog {
   width: min(440px, 100% - 32px);
   padding: 20px;
@@ -669,5 +746,9 @@ dialog p {
   .types span {
     padding: 6px 10px;
     font-size: 14px;
+  }
+
+  .doc {
+    padding: 20px 18px 16px;
   }
 }

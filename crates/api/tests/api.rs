@@ -1037,6 +1037,17 @@ async fn the_web_page_is_served_without_a_token() {
 
     for (path, content_type, marker) in [
         ("/", "text/html; charset=utf-8", "<title>ping.bb"),
+        (
+            "/terms",
+            "text/html; charset=utf-8",
+            "<h1>Terms of use</h1>",
+        ),
+        ("/privacy", "text/html; charset=utf-8", "<h1>Privacy</h1>"),
+        (
+            "/abuse",
+            "text/html; charset=utf-8",
+            "<h1>Report abuse</h1>",
+        ),
         ("/app.css", "text/css; charset=utf-8", "--accent"),
         ("/app.js", "text/javascript; charset=utf-8", "'use strict'"),
         ("/favicon.svg", "image/svg+xml", "<svg"),
@@ -1069,28 +1080,58 @@ async fn the_web_page_is_served_without_a_token() {
 }
 
 #[tokio::test]
-async fn the_web_page_loads_nothing_from_elsewhere_and_has_nothing_inline() {
+async fn the_web_pages_load_nothing_from_elsewhere_and_have_nothing_inline() {
     let api = TestApi::start().await;
-    let request = Request::builder().uri("/").body(Body::empty()).unwrap();
-    let response = api.app.clone().oneshot(request).await.unwrap();
-    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-    let page = String::from_utf8(body.to_vec()).unwrap();
 
-    // The content security policy would block all of these; the page must
-    // not rely on any.
-    for forbidden in [
-        "http://",
-        "https://ex",
-        "//cdn",
-        "<style",
-        "style=\"",
-        "onclick",
-        "javascript:",
-    ] {
-        assert!(!page.contains(forbidden), "the page contains {forbidden:?}");
+    for (path, scripts) in [("/", 1), ("/terms", 0), ("/privacy", 0), ("/abuse", 0)] {
+        let request = Request::builder().uri(path).body(Body::empty()).unwrap();
+        let response = api.app.clone().oneshot(request).await.unwrap();
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let page = String::from_utf8(body.to_vec()).unwrap();
+
+        // The content security policy would block all of these; the pages
+        // must not rely on any.
+        for forbidden in [
+            "http://",
+            "https://",
+            "//cdn",
+            "<style",
+            "style=\"",
+            "onclick",
+            "javascript:",
+        ] {
+            assert!(!page.contains(forbidden), "{path} contains {forbidden:?}");
+        }
+        assert_eq!(page.matches("<script").count(), scripts, "{path}");
+        // Every page says where the terms, the privacy note and the abuse
+        // contact are.
+        for link in ["/terms", "/privacy", "/abuse"] {
+            assert!(page.contains(&format!(r#"href="{link}""#)), "{path}");
+        }
     }
-    assert_eq!(page.matches("<script").count(), 1);
-    assert!(page.contains(r#"<script src="/app.js" defer></script>"#));
+}
+
+#[tokio::test]
+async fn the_pages_name_the_contact_the_api_was_started_with() {
+    let config = Config {
+        contact: Some("abuse@example.com".parse().unwrap()),
+        ..Config::default()
+    };
+    let state = AppState::new(config, Auth::Disabled);
+    let app = router(state);
+
+    for path in ["/terms", "/privacy", "/abuse"] {
+        let request = Request::builder().uri(path).body(Body::empty()).unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let page = String::from_utf8(body.to_vec()).unwrap();
+
+        assert!(
+            page.contains(r#"href="mailto:abuse@example.com""#),
+            "{path} does not name the contact"
+        );
+    }
 }
 
 /// The value of a response header that holds a number.

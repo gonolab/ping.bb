@@ -44,6 +44,7 @@ curl -s http://127.0.0.1:8080/v1/measurements/<id>
 | `GET /v1/limits` | client | What the caller may still ask for (see "Rate limits"). |
 | `GET /v1/probes/ws` | probe | The WebSocket probes connect to. See `crates/proto/src/wire.rs` for the protocol. |
 | `GET /` | none | The web page (see "Web page"), with `/app.css`, `/app.js` and `/favicon.svg`. |
+| `GET /terms`, `/privacy`, `/abuse` | none | What the service may be used for, what it records, and how to have its traffic stopped (see "Terms, privacy and abuse"). |
 
 Errors are JSON: `{"error":{"type":"…","message":"…"}}`.
 
@@ -289,6 +290,35 @@ remembers it.
   bodies, comes from the network and is shown as text only. A
   `Content-Security-Policy` header also forbids inline scripts and anything
   from another origin.
+
+### Terms, privacy and abuse
+
+Whoever opens a service like this to others owes them three things, and the
+API serves a page for each, linked from the foot of every page:
+
+| Page | What it says |
+|---|---|
+| `/terms` | What the service may be used for and what not, that results can be read by anyone with their link, and that nothing is promised. |
+| `/privacy` | What is recorded about a caller and for how long: the measurement, the log entry and the count for the rate limit. |
+| `/abuse` | For someone who sees traffic from a probe: what it is, how much of it there can be, and how to get on the blocklist. |
+
+Say where you can be reached with `--contact`, an email address or an
+`https://` URL; all three pages end in it:
+
+```bash
+cargo run -p pingbb-api -- --tokens tokens.txt --anonymous --contact abuse@example.com
+```
+
+Without it the pages say that no contact was published, and an API started
+with `--anonymous` warns about that: the address is how the owner of a
+target asks for the measuring to stop.
+
+The pages describe what this software does, and take the numbers they quote
+(how long measurements are kept, the limit per target) from how the API was
+started. They are not legal advice and know nothing of the law where you
+are; read them before you rely on them. What the reverse proxy in front of
+the API logs, and how long the system keeps the API's own log, is up to you:
+the privacy page only says that such logs exist.
 
 ### Storage
 

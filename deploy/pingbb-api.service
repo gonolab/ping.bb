@@ -22,7 +22,7 @@ UMask=0077
 #     systemctl edit pingbb-api
 #
 #     [Service]
-#     Environment=PINGBB_API_OPTIONS=--anonymous
+#     Environment="PINGBB_API_OPTIONS=--anonymous --contact abuse@example.com"
 Environment=PINGBB_API_OPTIONS=
 
 # The API speaks plain HTTP and trusts X-Forwarded-For, so it listens on this

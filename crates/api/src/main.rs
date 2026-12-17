@@ -12,7 +12,7 @@ use pingbb_api::blocklist::BlocklistFile;
 use pingbb_api::limits::Limits;
 use pingbb_api::locations::ProbeLocations;
 use pingbb_api::storage::{Storage, unix_now};
-use pingbb_api::{AppState, Auth, Config, router};
+use pingbb_api::{AppState, Auth, Config, Contact, router};
 use pingbb_proto::rate::Rate;
 use tokio::net::TcpListener;
 use tracing::{info, warn};
@@ -103,6 +103,12 @@ struct ServeArgs {
     /// Tests per minute that all callers together may aim at one target
     #[arg(long, value_name = "TESTS", default_value_t = 100, value_parser = clap::value_parser!(u32).range(1..))]
     target_limit: u32,
+
+    /// Where people can reach whoever runs this API: an email address or an
+    /// https:// URL. It is shown on the terms, privacy and abuse pages, which
+    /// is where someone who is measured through this API looks for it
+    #[arg(long, value_name = "ADDRESS")]
+    contact: Option<Contact>,
 
     /// Header in which the reverse proxy in front of the API reports the
     /// client's address, e.g. 'X-Forwarded-For'; its last address is used.
@@ -224,6 +230,7 @@ async fn main() -> ExitCode {
         // Without authentication nobody has a token to present.
         anonymous: serve_args.anonymous || serve_args.no_auth,
         client_ip_header: serve_args.client_ip_header.clone(),
+        contact: serve_args.contact.clone(),
         retention: Duration::from_secs(u64::from(retention_hours) * 60 * 60),
         max_stored_tests: max_stored_tests as usize,
         ..Config::default()
@@ -344,6 +351,15 @@ fn describe_limits(config: &Config, args: &ServeArgs) {
         None if args.anonymous && listen.ip().is_loopback() => warn!(
             "clients without a token are told apart by address, and behind a reverse proxy \
              every client has the proxy's: pass --client-ip-header to tell them apart"
+        ),
+        None => {}
+    }
+    match &config.contact {
+        Some(contact) => info!(%contact, "contact shown on the terms, privacy and abuse pages"),
+        // Whoever is open to everyone will be asked to stop measuring someone.
+        None if args.anonymous => warn!(
+            "clients need no token, but the pages name nobody to turn to: pass --contact so \
+             that someone who is measured through this API can ask for it to stop"
         ),
         None => {}
     }

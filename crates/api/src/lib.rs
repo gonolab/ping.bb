@@ -3,7 +3,8 @@
 //! Clients create measurements over HTTP. Probes keep a WebSocket open, are
 //! handed those measurements and report the results back. Both identify
 //! themselves with a bearer token; see [`auth`]. The API also serves a web
-//! page that is such a client.
+//! page that is such a client, and the pages that say what the service may
+//! be used for, what it records and whom to ask to have its traffic stopped.
 
 pub mod auth;
 pub mod blocklist;
@@ -24,6 +25,7 @@ use pingbb_proto::wire::PROBE_WS_PATH;
 
 pub use crate::auth::Auth;
 pub use crate::state::{AppState, Config};
+pub use crate::web::Contact;
 
 /// A measurement request is a few hundred bytes of JSON.
 const MAX_BODY_BYTES: usize = 16 * 1024;
@@ -35,6 +37,9 @@ const MAX_BODY_BYTES: usize = 16 * 1024;
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/", get(web::index))
+        .route("/terms", get(web::terms))
+        .route("/privacy", get(web::privacy))
+        .route("/abuse", get(web::abuse))
         .route("/app.css", get(web::style))
         .route("/app.js", get(web::script))
         .route("/favicon.svg", get(web::icon))

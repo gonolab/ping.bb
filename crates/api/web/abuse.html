@@ -1,0 +1,22 @@
+      <h1>Report abuse</h1>
+      <p class="lead">If traffic from this service reaches a host or a network of yours and you want it explained or stopped, this page is for you.</p>
+
+      <h2>What the traffic is</h2>
+      <p>People use this service to see how a host looks from other places. A probe then sends that host one small measurement:</p>
+      <ul>
+        <li>a <strong>ping</strong>, <strong>traceroute</strong> or <strong>MTR</strong>: ICMP echo requests, a few hundred small packets at the very most;</li>
+        <li>a <strong>DNS</strong> measurement: one query, to the resolver it names;</li>
+        <li>an <strong>HTTP</strong> measurement: one <code>HEAD</code>, <code>GET</code> or <code>OPTIONS</code> request without a body, whose <code>User-Agent</code> begins with <code>pingbb-probe/</code>. Redirects are not followed, and no more than the first 8 KiB of the answer is read.</li>
+      </ul>
+      <p>Probes do not scan ports, do not log in anywhere and do not send anything a visitor could not. They refuse to measure private addresses.</p>
+
+      <h2>How much of it there can be</h2>
+      <p>All callers together can aim {{target_limit}} tests a minute at one target, and each probe measures any one address at most {{probe_limit}} times a minute, whoever asks. If you see more than that from one probe, the service is at fault, and the operator will want to know.</p>
+
+      <h2>Having it stopped</h2>
+      <p>Say which hostnames, addresses or networks must not be measured. They are put on a list that the service checks before it accepts a measurement and that every probe checks before it sends a packet. A hostname on the list covers every name under it.</p>
+      <p>To find who caused traffic you have seen, the operator needs the target, the time with its time zone, and the address the traffic came from. A few lines of a log or a packet capture help.</p>
+{{contact}}
+
+      <h2>Reporting misuse of the service</h2>
+      <p>If you know of someone using the service against its <a href="/terms">terms</a>, the same address is the place to say so.</p>

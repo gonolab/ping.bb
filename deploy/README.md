@@ -91,7 +91,9 @@ journalctl -u pingbb-api -n 20
 
 The unit starts the API with tokens required. To open the web page to
 everyone, give it `--anonymous` in a drop-in and restart it; see "Rate
-limits" in the README for what callers without a token may do:
+limits" in the README for what callers without a token may do. Give it
+`--contact` as well: that is the address the terms, privacy and abuse pages
+send people to (see "Terms, privacy and abuse" in the README):
 
 ```bash
 systemctl edit pingbb-api
@@ -99,7 +101,7 @@ systemctl edit pingbb-api
 
 ```ini
 [Service]
-Environment=PINGBB_API_OPTIONS=--anonymous
+Environment="PINGBB_API_OPTIONS=--anonymous --contact abuse@example.com"
 ```
 
 The tokens and locations files are read at startup, so

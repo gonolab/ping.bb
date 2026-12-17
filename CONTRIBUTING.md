@@ -61,6 +61,9 @@ example a change to the probe's sockets that you only ran on macOS.
   one small binary and runs on other people's machines.
 - When behavior that the README describes changes, change the README with
   it, including "Current limits".
+- When what the API stores or logs about a caller changes, change the
+  privacy page (`crates/api/web/privacy.html`) in the same pull request. It
+  is a promise to the people who use the service.
 
 ## Commit messages
 

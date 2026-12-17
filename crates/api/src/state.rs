@@ -27,6 +27,7 @@ use crate::limits::{Caller, Limiter, Limits, Quota, Refusal};
 use crate::locations::ProbeLocations;
 use crate::selection;
 use crate::storage::{NewMeasurement, Storage, StorageError, unix_now};
+use crate::web::{Contact, Pages};
 
 /// Requests that may wait for one probe's connection. A probe that falls this
 /// far behind is not given more work.
@@ -54,6 +55,9 @@ pub struct Config {
     /// address in, such as `X-Forwarded-For`. Without it the address is that
     /// of the connection, which behind a proxy is the proxy's own.
     pub client_ip_header: Option<HeaderName>,
+    /// How to reach whoever runs this API, for the pages that people who
+    /// use it, or are measured by it, are sent to.
+    pub contact: Option<Contact>,
 }
 
 impl Default for Config {
@@ -65,6 +69,7 @@ impl Default for Config {
             limits: Limits::default(),
             anonymous: false,
             client_ip_header: None,
+            contact: None,
         }
     }
 }
@@ -100,6 +105,7 @@ pub struct AppState(Arc<Inner>);
 
 struct Inner {
     config: Config,
+    pages: Pages,
     auth: Auth,
     locations: ProbeLocations,
     clock: Clock,
@@ -174,6 +180,7 @@ impl AppState {
             }
         }
         Self(Arc::new(Inner {
+            pages: Pages::new(&config),
             config,
             auth,
             locations,
@@ -218,6 +225,10 @@ impl AppState {
 
     pub(crate) fn auth(&self) -> &Auth {
         &self.0.auth
+    }
+
+    pub(crate) fn pages(&self) -> &Pages {
+        &self.0.pages
     }
 
     pub(crate) fn config(&self) -> &Config {
