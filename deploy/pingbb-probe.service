@@ -2,7 +2,7 @@
 
 [Unit]
 Description=ping.bb probe
-Documentation=https://github.com/pingbb/ping
+Documentation=https://github.com/gonolab/ping.bb
 After=network-online.target
 Wants=network-online.target
 
