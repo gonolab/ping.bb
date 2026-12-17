@@ -5,4 +5,6 @@
 
 pub mod measurement;
 pub mod ping;
+pub mod target;
+pub mod traceroute;
 pub mod wire;

@@ -1,23 +1,28 @@
 //! The ping.bb probe.
 //!
 //! `run` connects to the API and runs the measurements it hands out. `ping`
-//! runs a single measurement from the command line, without an API.
+//! and `traceroute` run a single measurement from the command line, without
+//! an API.
 
 #[cfg(not(unix))]
 compile_error!("pingbb-probe currently supports Unix-like systems only");
 
 mod agent;
 mod icmp;
+mod measure;
 mod ping;
 mod socket;
 mod target;
 mod tls;
+mod traceroute;
 
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
 use pingbb_proto::ping::{self as proto, IpVersion, PacketOutcome, PingOptions, PingResult};
+use pingbb_proto::traceroute::{self as trace, HopProbe, TracerouteOptions, TracerouteResult};
 
 use crate::agent::AgentConfig;
 use crate::target::TargetPolicy;
@@ -35,6 +40,8 @@ enum Command {
     Run(RunArgs),
     /// Send ICMP echo requests to a target and report each reply
     Ping(PingArgs),
+    /// Show the routers on the path to a target
+    Traceroute(TracerouteArgs),
 }
 
 #[derive(Args)]
@@ -105,11 +112,55 @@ struct PingArgs {
     allow_private: bool,
 }
 
+#[derive(Args)]
+struct TracerouteArgs {
+    /// Hostname or IP address to trace the path to
+    target: String,
+
+    /// Stop at this TTL even if the target has not answered
+    #[arg(short, long, value_name = "HOPS", default_value_t = trace::MAX_HOPS)]
+    max_hops: u8,
+
+    /// Packets to send per hop
+    #[arg(short, long, default_value_t = trace::DEFAULT_QUERIES)]
+    queries: u8,
+
+    /// How long to wait for the answers of one hop
+    #[arg(short = 'W', long, value_name = "MS", default_value_t = trace::DEFAULT_TIMEOUT_MS)]
+    timeout: u64,
+
+    /// Use IPv4 only
+    #[arg(short = '4', long, conflicts_with = "ipv6")]
+    ipv4: bool,
+
+    /// Use IPv6 only
+    #[arg(short = '6', long)]
+    ipv6: bool,
+
+    /// Print the result as JSON
+    #[arg(long)]
+    json: bool,
+
+    /// Allow private and reserved targets, and name the private routers on
+    /// the path (local development only)
+    #[arg(long)]
+    allow_private: bool,
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
     match Cli::parse().command {
         Command::Run(args) => run_agent(args).await,
         Command::Ping(args) => run_ping(args).await,
+        Command::Traceroute(args) => run_traceroute(args).await,
+    }
+}
+
+fn ip_version(ipv4: bool, ipv6: bool) -> Option<IpVersion> {
+    match (ipv4, ipv6) {
+        (true, _) => Some(IpVersion::V4),
+        (_, true) => Some(IpVersion::V6),
+        _ => None,
     }
 }
 
@@ -176,11 +227,7 @@ async fn run_ping(args: PingArgs) -> ExitCode {
         timeout_ms: args.timeout,
         payload_size: args.size,
         ttl: args.ttl,
-        ip_version: match (args.ipv4, args.ipv6) {
-            (true, _) => Some(IpVersion::V4),
-            (_, true) => Some(IpVersion::V6),
-            _ => None,
-        },
+        ip_version: ip_version(args.ipv4, args.ipv6),
     };
     let policy = target_policy(args.allow_private);
 
@@ -222,9 +269,11 @@ fn print_report(result: &PingResult, options: &PingOptions) {
             }
             PacketOutcome::Timeout => println!("Request timeout for icmp_seq {seq}"),
             PacketOutcome::Unreachable { from, code } => {
+                let from = router_name(*from);
                 println!("From {from}: icmp_seq={seq} Destination unreachable (code {code})");
             }
             PacketOutcome::TimeExceeded { from } => {
+                let from = router_name(*from);
                 println!("From {from}: icmp_seq={seq} Time to live exceeded");
             }
         }
@@ -241,5 +290,78 @@ fn print_report(result: &PingResult, options: &PingOptions) {
             "round-trip min/avg/max/mdev = {:.3}/{:.3}/{:.3}/{:.3} ms",
             rtt.min_ms, rtt.avg_ms, rtt.max_ms, rtt.mdev_ms
         );
+    }
+}
+
+/// How a router is shown: by address, unless the probe withholds it.
+fn router_name(address: Option<IpAddr>) -> String {
+    address.map_or_else(|| "(private)".to_owned(), |address| address.to_string())
+}
+
+/// Exits with 0 if the target answered, 1 if the trace ended without
+/// reaching it, and 2 if the measurement could not run.
+async fn run_traceroute(args: TracerouteArgs) -> ExitCode {
+    let options = TracerouteOptions {
+        target: args.target,
+        max_hops: args.max_hops,
+        queries: args.queries,
+        timeout_ms: args.timeout,
+        ip_version: ip_version(args.ipv4, args.ipv6),
+    };
+    let policy = target_policy(args.allow_private);
+
+    let result = match traceroute::measure(&options, policy).await {
+        Ok(result) => result,
+        Err(error) => {
+            eprintln!("pingbb-probe: {error}");
+            return ExitCode::from(2);
+        }
+    };
+
+    if args.json {
+        let json =
+            serde_json::to_string_pretty(&result).expect("a traceroute result is valid JSON");
+        println!("{json}");
+    } else {
+        print_trace(&result, &options);
+    }
+
+    if result.reached {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    }
+}
+
+/// Prints one line per hop in the style of `traceroute`: the router's address
+/// is named once and again whenever a packet was answered by another one.
+fn print_trace(result: &TracerouteResult, options: &TracerouteOptions) {
+    println!(
+        "traceroute to {} ({}), {} hops max",
+        result.target, result.resolved_address, options.max_hops
+    );
+
+    for hop in &result.hops {
+        let mut line = format!("{:2} ", hop.ttl);
+        // `None` until a router was named; `Some(None)` after a private one.
+        let mut named: Option<Option<IpAddr>> = None;
+        for probe in &hop.probes {
+            let (from, rtt_ms, note) = match probe {
+                HopProbe::Timeout => {
+                    line.push_str(" *");
+                    continue;
+                }
+                HopProbe::Reply { from, rtt_ms } => (*from, *rtt_ms, String::new()),
+                HopProbe::Unreachable { from, rtt_ms, code } => {
+                    (*from, *rtt_ms, format!(" !{code}"))
+                }
+            };
+            if named != Some(from) {
+                line.push_str(&format!(" {}", router_name(from)));
+                named = Some(from);
+            }
+            line.push_str(&format!("  {rtt_ms:.3} ms{note}"));
+        }
+        println!("{line}");
     }
 }

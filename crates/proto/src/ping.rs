@@ -4,6 +4,10 @@ use std::net::IpAddr;
 
 use serde::{Deserialize, Serialize};
 
+use crate::target::{self, MAX_TARGET_LEN};
+
+pub use crate::target::IpVersion;
+
 pub const DEFAULT_PACKETS: u16 = 3;
 pub const MAX_PACKETS: u16 = 16;
 
@@ -21,16 +25,6 @@ pub const DEFAULT_PAYLOAD_SIZE: u16 = 56;
 pub const MAX_PAYLOAD_SIZE: u16 = 1_400;
 
 pub const DEFAULT_TTL: u8 = 64;
-
-/// Longest hostname DNS allows.
-const MAX_TARGET_LEN: usize = 253;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum IpVersion {
-    V4,
-    V6,
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -96,13 +90,7 @@ impl PingOptions {
     /// target. The API and the probe both call this: the probe must not trust
     /// that the API already did.
     pub fn validate(&self) -> Result<(), OptionsError> {
-        let target_ok = !self.target.is_empty()
-            && self.target.len() <= MAX_TARGET_LEN
-            && self
-                .target
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '_'));
-        if !target_ok {
+        if !target::is_valid(&self.target) {
             return Err(OptionsError::Target);
         }
         if !(1..=MAX_PACKETS).contains(&self.packets) {
@@ -155,13 +143,19 @@ pub enum PacketOutcome {
     },
     Timeout,
     /// A router or the target answered with "destination unreachable".
+    ///
+    /// Here and in `TimeExceeded`, `from` is who answered. It is left out
+    /// when that address is private: a probe does not reveal the layout of
+    /// the network it sits in.
     Unreachable {
-        from: IpAddr,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<IpAddr>,
         code: u8,
     },
-    /// The packet's TTL ran out at `from` before it reached the target.
+    /// The packet's TTL ran out at a router before it reached the target.
     TimeExceeded {
-        from: IpAddr,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<IpAddr>,
     },
 }
 
@@ -298,10 +292,25 @@ mod tests {
         let exceeded = PingPacket {
             seq: 2,
             outcome: PacketOutcome::TimeExceeded {
-                from: "192.0.2.1".parse().unwrap(),
+                from: Some("192.0.2.1".parse().unwrap()),
             },
         };
         let value = json!({ "seq": 2, "status": "timeExceeded", "from": "192.0.2.1" });
+        assert_eq!(serde_json::to_value(&exceeded).unwrap(), value);
+        assert_eq!(
+            serde_json::from_value::<PingPacket>(value).unwrap(),
+            exceeded
+        );
+    }
+
+    #[test]
+    fn a_hidden_router_address_is_left_out() {
+        let exceeded = PingPacket {
+            seq: 0,
+            outcome: PacketOutcome::TimeExceeded { from: None },
+        };
+        let value = json!({ "seq": 0, "status": "timeExceeded" });
+
         assert_eq!(serde_json::to_value(&exceeded).unwrap(), value);
         assert_eq!(
             serde_json::from_value::<PingPacket>(value).unwrap(),

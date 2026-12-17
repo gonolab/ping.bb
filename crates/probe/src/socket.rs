@@ -34,31 +34,58 @@ pub struct Received {
     pub hop_limit: Option<u8>,
 }
 
+/// Linux hands the ICMP errors for a datagram socket to its error queue
+/// instead of delivering them as datagrams, so there only a raw socket sees
+/// "time exceeded" and "destination unreachable".
+const DATAGRAM_SOCKETS_HIDE_ERRORS: bool = cfg!(any(target_os = "linux", target_os = "android"));
+
 impl IcmpSocket {
     /// Opens an ICMP socket, preferring the unprivileged datagram kind and
     /// falling back to a raw socket. Must be called inside a tokio runtime.
     pub fn open(family: Family) -> io::Result<Self> {
+        match Self::open_kind(family, SocketKind::Datagram) {
+            Ok(socket) => Ok(socket),
+            Err(datagram_error) => Self::open_kind(family, SocketKind::Raw).map_err(|raw_error| {
+                io::Error::new(
+                    raw_error.kind(),
+                    format!(
+                        "cannot open an ICMP socket (datagram: {datagram_error}; raw: \
+                             {raw_error}). Run as root, grant CAP_NET_RAW, or on Linux include \
+                             this user's group in net.ipv4.ping_group_range"
+                    ),
+                )
+            }),
+        }
+    }
+
+    /// Opens an ICMP socket that also receives the ICMP errors routers send
+    /// back, which is what a traceroute is made of. On Linux that takes a raw
+    /// socket; elsewhere any kind will do.
+    pub fn open_reporting_errors(family: Family) -> io::Result<Self> {
+        if !DATAGRAM_SOCKETS_HIDE_ERRORS {
+            return Self::open(family);
+        }
+        Self::open_kind(family, SocketKind::Raw).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!(
+                    "cannot open a raw ICMP socket ({error}). On Linux this measurement needs \
+                     one: run as root or grant CAP_NET_RAW"
+                ),
+            )
+        })
+    }
+
+    fn open_kind(family: Family, kind: SocketKind) -> io::Result<Self> {
         let (domain, protocol) = match family {
             Family::V4 => (Domain::IPV4, Protocol::ICMPV4),
             Family::V6 => (Domain::IPV6, Protocol::ICMPV6),
         };
-
-        let (socket, kind) = match Socket::new(domain, Type::DGRAM, Some(protocol)) {
-            Ok(socket) => (socket, SocketKind::Datagram),
-            Err(datagram_error) => match Socket::new(domain, Type::RAW, Some(protocol)) {
-                Ok(socket) => (socket, SocketKind::Raw),
-                Err(raw_error) => {
-                    return Err(io::Error::new(
-                        raw_error.kind(),
-                        format!(
-                            "cannot open an ICMP socket (datagram: {datagram_error}; raw: \
-                             {raw_error}). Run as root, grant CAP_NET_RAW, or on Linux include \
-                             this user's group in net.ipv4.ping_group_range"
-                        ),
-                    ));
-                }
-            },
+        let socket_type = match kind {
+            SocketKind::Datagram => Type::DGRAM,
+            SocketKind::Raw => Type::RAW,
         };
+        let socket = Socket::new(domain, socket_type, Some(protocol))?;
         socket.set_nonblocking(true)?;
 
         // Ask the kernel to report each reply's TTL. The reply is still usable

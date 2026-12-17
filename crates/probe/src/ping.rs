@@ -2,39 +2,25 @@
 
 use std::io;
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::Duration;
 
-use pingbb_proto::ping::{
-    OptionsError, PacketOutcome, PingOptions, PingPacket, PingResult, PingStats,
-};
+use pingbb_proto::measurement::OptionsError;
+use pingbb_proto::ping::{PacketOutcome, PingOptions, PingPacket, PingResult, PingStats};
 use tokio::time::{Instant, MissedTickBehavior};
 
 use crate::icmp::{self, Family, Kind};
+use crate::measure::{MeasureError, RECEIVE_BUFFER_LEN, millis, next_identifier};
 use crate::socket::IcmpSocket;
-use crate::target::{self, TargetError, TargetPolicy};
-
-/// Large enough for the biggest reply we can provoke plus its IP header.
-const RECEIVE_BUFFER_LEN: usize = 2048;
-
-#[derive(Debug, thiserror::Error)]
-pub enum MeasureError {
-    #[error("invalid options: {0}")]
-    Options(#[from] OptionsError),
-    #[error(transparent)]
-    Target(#[from] TargetError),
-    #[error("ICMP socket: {0}")]
-    Socket(#[from] io::Error),
-}
+use crate::target::{self, TargetPolicy};
 
 /// Runs a complete ping measurement: validate, resolve, ping, summarise.
 pub async fn measure(
     options: &PingOptions,
     policy: TargetPolicy,
 ) -> Result<PingResult, MeasureError> {
-    options.validate()?;
+    options.validate().map_err(OptionsError::from)?;
     let address = target::resolve(&options.target, options.ip_version, policy).await?;
-    let packets = ping(address, options).await?;
+    let packets = ping(address, options, policy).await?;
 
     Ok(PingResult {
         target: options.target.clone(),
@@ -46,7 +32,11 @@ pub async fn measure(
 
 /// Sends `options.packets` echo requests to `address` at a fixed interval and
 /// returns the outcome of each, ordered by sequence number.
-async fn ping(address: IpAddr, options: &PingOptions) -> io::Result<Vec<PingPacket>> {
+async fn ping(
+    address: IpAddr,
+    options: &PingOptions,
+    policy: TargetPolicy,
+) -> io::Result<Vec<PingPacket>> {
     let family = Family::of(address);
     let socket = IcmpSocket::open(family)?;
     socket.set_ttl(options.ttl)?;
@@ -103,9 +93,11 @@ async fn ping(address: IpAddr, options: &PingOptions) -> io::Result<Vec<PingPack
                 if outcomes[seq].is_some() {
                     continue;
                 }
-                // The kernel reports a sender for every ICMP datagram; the
-                // fallback only covers an address family we cannot parse.
-                let from = received.source.unwrap_or(address);
+                // With a low TTL the errors come from the routers nearest to
+                // the probe, and those inside its own network stay anonymous.
+                let from = received
+                    .source
+                    .filter(|&router| target::is_visible(router, policy));
                 outcomes[seq] = Some(match message.kind {
                     Kind::EchoReply => PacketOutcome::Reply {
                         rtt_ms: millis(now - sent),
@@ -140,34 +132,4 @@ async fn ping(address: IpAddr, options: &PingOptions) -> io::Result<Vec<PingPack
             outcome: outcome.expect("the loop ends only once every packet has an outcome"),
         })
         .collect())
-}
-
-/// Identifiers differ between concurrent measurements in this process and are
-/// offset by the process ID so separate probe processes rarely collide.
-fn next_identifier() -> u16 {
-    static NEXT: AtomicU16 = AtomicU16::new(0);
-    (std::process::id() as u16).wrapping_add(NEXT.fetch_add(1, Ordering::Relaxed))
-}
-
-/// Milliseconds with microsecond precision.
-fn millis(duration: Duration) -> f64 {
-    (duration.as_secs_f64() * 1_000_000.0).round() / 1_000.0
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn millis_keeps_microsecond_precision() {
-        assert_eq!(millis(Duration::from_micros(4_123)), 4.123);
-        assert_eq!(millis(Duration::from_nanos(1_499)), 0.001);
-        assert_eq!(millis(Duration::from_secs(2)), 2000.0);
-    }
-
-    #[test]
-    fn identifiers_are_handed_out_in_sequence() {
-        let first = next_identifier();
-        assert_eq!(next_identifier(), first.wrapping_add(1));
-    }
 }

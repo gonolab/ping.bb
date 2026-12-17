@@ -65,6 +65,13 @@ pub async fn resolve(
     Ok(address)
 }
 
+/// Whether a result may name `address`. Under the public-only policy a
+/// private address is withheld: it would describe the network the probe sits
+/// in, for example the routers a traceroute passes first.
+pub fn is_visible(address: IpAddr, policy: TargetPolicy) -> bool {
+    policy == TargetPolicy::AllowPrivate || is_public(address)
+}
+
 pub fn is_public(address: IpAddr) -> bool {
     match address {
         IpAddr::V4(address) => is_public_v4(address),

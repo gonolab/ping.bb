@@ -308,6 +308,8 @@ async fn invalid_requests_are_rejected_before_reaching_a_probe() {
         json!({ "type": "ping", "target": "ping.bb", "packets": 1000 }),
         json!({ "type": "ping", "target": "ping.bb", "limit": 0 }),
         json!({ "type": "ping", "target": "ping.bb", "limit": 51 }),
+        json!({ "type": "traceroute", "target": "ping.bb", "maxHops": 31 }),
+        json!({ "type": "traceroute", "target": "ping.bb", "queries": 0 }),
         json!("not an object"),
     ] {
         let (status, error) = api.create(body.clone()).await;
@@ -509,4 +511,49 @@ async fn a_reconnecting_probe_replaces_its_old_connection() {
         .await;
     assert_eq!(status, StatusCode::ACCEPTED);
     assert_eq!(new.receive().await["type"], "measure");
+}
+
+#[tokio::test]
+async fn a_traceroute_travels_to_a_probe_and_its_hops_back() {
+    let api = TestApi::start().await;
+    let mut probe = api.connect_probe().await;
+
+    let (status, created) = api
+        .create(json!({ "type": "traceroute", "target": "ping.bb", "maxHops": 5 }))
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let id = created["id"].as_str().unwrap();
+
+    // The probe is sent the options with the defaults filled in.
+    let measure = probe.receive().await;
+    assert_eq!(measure["request"]["type"], "traceroute");
+    assert_eq!(measure["request"]["maxHops"], 5);
+    assert_eq!(measure["request"]["queries"], 3);
+
+    let result = json!({
+        "type": "traceroute",
+        "target": "ping.bb",
+        "resolvedAddress": "192.0.2.1",
+        "reached": true,
+        "hops": [
+            { "ttl": 1, "probes": [{ "status": "reply", "rttMs": 0.4 }] },
+            { "ttl": 2, "probes": [{ "status": "timeout" }] },
+            { "ttl": 3, "probes": [{ "status": "reply", "from": "192.0.2.1", "rttMs": 9.5 }] },
+        ],
+    });
+    probe
+        .send(json!({
+            "type": "report",
+            "measurementId": id,
+            "state": { "status": "finished", "result": result },
+        }))
+        .await;
+
+    let finished = api
+        .eventually(&format!("/v1/measurements/{id}"), |measurement| {
+            measurement["status"] == "finished"
+        })
+        .await;
+    assert_eq!(finished["request"]["type"], "traceroute");
+    assert_eq!(finished["results"][0]["result"], result);
 }

@@ -20,8 +20,8 @@ use tokio_tungstenite::tungstenite::http::header::AUTHORIZATION;
 use tokio_tungstenite::tungstenite::http::{HeaderValue, StatusCode, Uri};
 use tokio_tungstenite::tungstenite::{self, Message};
 
-use crate::ping;
 use crate::target::TargetPolicy;
+use crate::{ping, traceroute};
 
 /// Tests beyond this many at once are refused rather than queued, so one
 /// probe's uplink is never saturated by measurements.
@@ -220,8 +220,12 @@ async fn session(config: &AgentConfig) -> Result<Infallible, SessionEnd> {
                         Ok(ApiMessage::Measure { measurement_id, request }) => {
                             spawn_test(measurement_id, request, config.policy, &slots, &reports);
                         }
-                        // A newer API may send messages this probe does not know.
-                        Err(error) => eprintln!("pingbb-probe: ignoring an API message: {error}"),
+                        // A newer API may ask for a measurement this probe
+                        // does not know. Saying so beats letting it time out.
+                        Err(error) => match unknown_measurement(text.as_str()) {
+                            Some(report) => send(&mut sink, &report).await?,
+                            None => eprintln!("pingbb-probe: ignoring an API message: {error}"),
+                        },
                     },
                     Message::Close(frame) => {
                         let reason = frame
@@ -275,11 +279,29 @@ fn spawn_test(
     });
 }
 
+/// Builds the report for a `measure` message that could not be understood,
+/// or `None` if the message is something else altogether.
+fn unknown_measurement(text: &str) -> Option<ProbeMessage> {
+    let message: serde_json::Value = serde_json::from_str(text).ok()?;
+    if message.get("type")?.as_str()? != "measure" {
+        return None;
+    }
+    Some(ProbeMessage::Report {
+        measurement_id: message.get("measurementId")?.as_str()?.to_owned(),
+        state: TestState::Failed {
+            error: "this probe does not support the requested measurement".to_owned(),
+        },
+    })
+}
+
 async fn run_test(request: &MeasurementRequest, policy: TargetPolicy) -> TestState {
     let outcome = match request {
         MeasurementRequest::Ping(options) => ping::measure(options, policy)
             .await
             .map(MeasurementResult::Ping),
+        MeasurementRequest::Traceroute(options) => traceroute::measure(options, policy)
+            .await
+            .map(MeasurementResult::Traceroute),
     };
     match outcome {
         Ok(result) => TestState::Finished { result },
@@ -523,6 +545,37 @@ mod tests {
             matches!(end, SessionEnd::Closed(_) | SessionEnd::WebSocket(_)),
             "{end}"
         );
+    }
+
+    #[test]
+    fn an_unknown_measurement_is_reported_as_unsupported() {
+        let measure = json!({
+            "type": "measure",
+            "measurementId": "m7",
+            "request": { "type": "teleport", "target": "ping.bb" },
+        });
+
+        assert_eq!(
+            unknown_measurement(&measure.to_string()),
+            Some(ProbeMessage::Report {
+                measurement_id: "m7".to_owned(),
+                state: TestState::Failed {
+                    error: "this probe does not support the requested measurement".to_owned(),
+                },
+            })
+        );
+    }
+
+    #[test]
+    fn other_unknown_messages_are_not_answered() {
+        for message in [
+            json!({ "type": "announce", "measurementId": "m7" }),
+            json!({ "type": "measure" }),
+            json!("measure"),
+        ] {
+            assert_eq!(unknown_measurement(&message.to_string()), None, "{message}");
+        }
+        assert_eq!(unknown_measurement("not json"), None);
     }
 
     #[tokio::test]

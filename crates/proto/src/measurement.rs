@@ -2,7 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::ping::{OptionsError, PingOptions, PingResult};
+use crate::ping::{self, PingOptions, PingResult};
+use crate::traceroute::{self, TracerouteOptions, TracerouteResult};
 
 pub const DEFAULT_PROBE_LIMIT: u16 = 1;
 pub const MAX_PROBE_LIMIT: u16 = 50;
@@ -13,12 +14,23 @@ pub const MAX_PROBE_LIMIT: u16 = 50;
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum MeasurementRequest {
     Ping(PingOptions),
+    Traceroute(TracerouteOptions),
+}
+
+/// Why a measurement's options were refused.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum OptionsError {
+    #[error(transparent)]
+    Ping(#[from] ping::OptionsError),
+    #[error(transparent)]
+    Traceroute(#[from] traceroute::OptionsError),
 }
 
 impl MeasurementRequest {
     pub fn validate(&self) -> Result<(), OptionsError> {
         match self {
-            Self::Ping(options) => options.validate(),
+            Self::Ping(options) => Ok(options.validate()?),
+            Self::Traceroute(options) => Ok(options.validate()?),
         }
     }
 }
@@ -27,6 +39,7 @@ impl MeasurementRequest {
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum MeasurementResult {
     Ping(PingResult),
+    Traceroute(TracerouteResult),
 }
 
 /// Where one probe stands with a measurement. A probe runs each measurement
@@ -114,10 +127,37 @@ mod tests {
 
         let create: CreateMeasurement = serde_json::from_value(body).unwrap();
 
-        let MeasurementRequest::Ping(options) = &create.request;
+        let MeasurementRequest::Ping(options) = &create.request else {
+            panic!("expected a ping request, got {:?}", create.request);
+        };
         assert_eq!(options.target, "ping.bb");
         assert_eq!(options.packets, 5);
         assert_eq!(create.limit, 3);
+    }
+
+    #[test]
+    fn the_type_selects_the_kind_of_measurement() {
+        let body = json!({ "type": "traceroute", "target": "ping.bb", "maxHops": 12 });
+
+        let create: CreateMeasurement = serde_json::from_value(body).unwrap();
+
+        let MeasurementRequest::Traceroute(options) = &create.request else {
+            panic!("expected a traceroute request, got {:?}", create.request);
+        };
+        assert_eq!(options.max_hops, 12);
+        assert_eq!(create.request.validate(), Ok(()));
+    }
+
+    #[test]
+    fn each_kind_enforces_its_own_limits() {
+        let body = json!({ "type": "traceroute", "target": "ping.bb", "maxHops": 99 });
+
+        let create: CreateMeasurement = serde_json::from_value(body).unwrap();
+
+        assert_eq!(
+            create.request.validate(),
+            Err(OptionsError::Traceroute(traceroute::OptionsError::MaxHops))
+        );
     }
 
     #[test]
