@@ -8,7 +8,7 @@ MTR, DNS and HTTP measurements on request.
 | Crate | What it is |
 |---|---|
 | `crates/proto` | Types shared by every component: measurement options, limits, results, and the probe protocol. This is the wire format. |
-| `crates/api` | The API. Clients create measurements over HTTP; probes connect over a WebSocket to run them. |
+| `crates/api` | The API. Clients create measurements over HTTP; probes connect over a WebSocket to run them. It also serves the web page, from `crates/api/web`. |
 | `crates/probe` | The probe. Implements measurements natively, with no external `ping` binary. |
 
 ## Try it locally
@@ -23,7 +23,8 @@ cargo run -p pingbb-api -- --no-auth
 cargo run -p pingbb-probe -- run
 ```
 
-Create a measurement and read its result:
+Open <http://127.0.0.1:8080/> for the web page, or create a measurement and
+read its result from the command line:
 
 ```bash
 curl -s -X POST http://127.0.0.1:8080/v1/measurements -H 'content-type: application/json' -d '{"type":"ping","target":"one.one.one.one"}'
@@ -41,6 +42,7 @@ curl -s http://127.0.0.1:8080/v1/measurements/<id>
 | `GET /v1/measurements/{id}` | client | The measurement and one result per probe. `status` is `inProgress` until every probe has answered. |
 | `GET /v1/probes` | client | The probes connected right now, with their location. |
 | `GET /v1/probes/ws` | probe | The WebSocket probes connect to. See `crates/proto/src/wire.rs` for the protocol. |
+| `GET /` | none | The web page (see "Web page"), with `/app.css`, `/app.js` and `/favicon.svg`. |
 
 Errors are JSON: `{"error":{"type":"…","message":"…"}}`.
 
@@ -170,6 +172,26 @@ A measurement gets fewer probes than it asked for when there are not enough,
 and is refused with `422` when there is none at all. The location of each
 probe is part of its result.
 
+### Web page
+
+The API serves a page at `/` that runs measurements from the browser: pick a
+type and a target, choose how many probes and where they should be, and read
+each probe's result as it arrives. A measurement keeps its address
+(`/#m=<id>`), so a result can be shared as a link for as long as the API
+remembers it.
+
+- The page is four static files compiled into the API binary. There is no
+  build step and nothing is loaded from another site.
+- It uses the same endpoints as any other client, so it needs a client token
+  unless the API runs with `--no-auth`. The page asks for the token and keeps
+  it in the browser's local storage; "Token" in the header replaces or
+  forgets it. The page itself is public; only the API calls are not.
+- The location choices come from the probes connected at that moment.
+- What probes report, such as router names, DNS records and HTTP headers and
+  bodies, comes from the network and is shown as text only. A
+  `Content-Security-Policy` header also forbids inline scripts and anything
+  from another origin.
+
 ### TLS
 
 The API itself speaks plain HTTP. To expose it, keep it on `127.0.0.1` and
@@ -185,7 +207,8 @@ api.example.com {
 ### Current limits
 
 - **No rate limiting.** A client token can create measurements without
-  bound, so hand them out only to callers you trust.
+  bound, so hand them out only to callers you trust. This is also why the
+  web page cannot be used without a token yet.
 - **No TLS in the API itself.** It relies on a reverse proxy for that.
 - **In-memory state.** Measurements are kept for an hour and lost on restart,
   and only a single API instance is supported.

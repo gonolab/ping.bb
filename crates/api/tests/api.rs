@@ -971,3 +971,66 @@ async fn a_measurement_for_a_place_without_probes_cannot_be_created() {
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(error["error"]["type"], "no_probes");
 }
+
+#[tokio::test]
+async fn the_web_page_is_served_without_a_token() {
+    // Even an API that asks for tokens hands out the page: it holds no data.
+    let api = TestApi::start_with_tokens().await;
+
+    for (path, content_type, marker) in [
+        ("/", "text/html; charset=utf-8", "<title>ping.bb"),
+        ("/app.css", "text/css; charset=utf-8", "--accent"),
+        ("/app.js", "text/javascript; charset=utf-8", "'use strict'"),
+        ("/favicon.svg", "image/svg+xml", "<svg"),
+    ] {
+        let request = Request::builder().uri(path).body(Body::empty()).unwrap();
+        let response = api.app.clone().oneshot(request).await.unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        let header = |name: header::HeaderName| {
+            response
+                .headers()
+                .get(&name)
+                .unwrap_or_else(|| panic!("{path} has no {name} header"))
+                .to_str()
+                .unwrap()
+                .to_owned()
+        };
+        assert_eq!(header(header::CONTENT_TYPE), content_type, "{path}");
+        assert_eq!(header(header::X_CONTENT_TYPE_OPTIONS), "nosniff", "{path}");
+        assert_eq!(header(header::CACHE_CONTROL), "no-cache", "{path}");
+        let policy = header(header::CONTENT_SECURITY_POLICY);
+        assert!(policy.contains("default-src 'none'"), "{policy}");
+        assert!(policy.contains("script-src 'self'"), "{policy}");
+        assert!(!policy.contains("unsafe"), "{policy}");
+
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body = String::from_utf8(body.to_vec()).unwrap();
+        assert!(body.contains(marker), "{path} does not contain {marker}");
+    }
+}
+
+#[tokio::test]
+async fn the_web_page_loads_nothing_from_elsewhere_and_has_nothing_inline() {
+    let api = TestApi::start().await;
+    let request = Request::builder().uri("/").body(Body::empty()).unwrap();
+    let response = api.app.clone().oneshot(request).await.unwrap();
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let page = String::from_utf8(body.to_vec()).unwrap();
+
+    // The content security policy would block all of these; the page must
+    // not rely on any.
+    for forbidden in [
+        "http://",
+        "https://ex",
+        "//cdn",
+        "<style",
+        "style=\"",
+        "onclick",
+        "javascript:",
+    ] {
+        assert!(!page.contains(forbidden), "the page contains {forbidden:?}");
+    }
+    assert_eq!(page.matches("<script").count(), 1);
+    assert!(page.contains(r#"<script src="/app.js" defer></script>"#));
+}

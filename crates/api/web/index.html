@@ -1,0 +1,144 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ping.bb – network measurements from around the world</title>
+  <meta name="description" content="Run ping, traceroute, MTR, DNS and HTTP measurements from probes around the world.">
+  <meta name="color-scheme" content="light dark">
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/app.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header class="top">
+    <a class="brand" href="/">
+      <img src="/favicon.svg" alt="" width="28" height="28">
+      <span>ping.bb</span>
+    </a>
+    <p class="tagline">Network measurements from probes around the world</p>
+    <nav class="top-actions">
+      <button type="button" id="probes-button" class="quiet" aria-expanded="false" aria-controls="probes">Probes</button>
+      <button type="button" id="token-button" class="quiet" hidden>Token</button>
+    </nav>
+  </header>
+
+  <main>
+    <section id="probes" class="card" hidden>
+      <h2>Connected probes</h2>
+      <div id="probes-list" class="scroll"></div>
+    </section>
+
+    <form id="measure-form" class="card" novalidate>
+      <div class="types" role="radiogroup" aria-label="Measurement type">
+        <label><input type="radio" name="type" value="ping" checked><span>Ping</span></label>
+        <label><input type="radio" name="type" value="traceroute"><span>Traceroute</span></label>
+        <label><input type="radio" name="type" value="mtr"><span>MTR</span></label>
+        <label><input type="radio" name="type" value="dns"><span>DNS</span></label>
+        <label><input type="radio" name="type" value="http"><span>HTTP</span></label>
+      </div>
+
+      <div class="row">
+        <label class="field grow">
+          <span id="target-label">Target</span>
+          <input id="target" type="text" required autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="hostname or IP address">
+        </label>
+        <label class="field narrow">
+          <span>Probes</span>
+          <input id="limit" type="number" min="1" max="50" value="1" inputmode="numeric">
+        </label>
+        <button type="submit" id="run" class="primary">Run</button>
+      </div>
+
+      <div class="row options">
+        <label class="field narrow" data-for="ping mtr">
+          <span>Packets</span>
+          <input id="packets" type="number" min="1" max="16" value="3" inputmode="numeric">
+        </label>
+        <label class="field" data-for="dns">
+          <span>Record type</span>
+          <select id="query-type">
+            <option>A</option><option>AAAA</option><option>CAA</option><option>CNAME</option>
+            <option>HTTPS</option><option>MX</option><option>NS</option><option>PTR</option>
+            <option>SOA</option><option>SRV</option><option>SVCB</option><option>TXT</option>
+          </select>
+        </label>
+        <label class="field grow" data-for="dns">
+          <span>Resolver</span>
+          <input id="resolver" type="text" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="each probe's own resolver">
+        </label>
+        <label class="field" data-for="dns">
+          <span>Transport</span>
+          <select id="dns-protocol">
+            <option value="udp">UDP</option>
+            <option value="tcp">TCP</option>
+          </select>
+        </label>
+        <label class="field" data-for="http">
+          <span>Method</span>
+          <select id="method">
+            <option>HEAD</option><option>GET</option><option>OPTIONS</option>
+          </select>
+        </label>
+        <label class="field grow" data-for="http">
+          <span>Host header and TLS name</span>
+          <input id="host" type="text" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="the host in the URL">
+        </label>
+        <label class="field" data-for="ping traceroute mtr http">
+          <span>IP version</span>
+          <select id="ip-version">
+            <option value="">Automatic</option>
+            <option value="v4">IPv4</option>
+            <option value="v6">IPv6</option>
+          </select>
+        </label>
+      </div>
+
+      <div class="row locations">
+        <span class="field-label">From</span>
+        <ul id="chips" class="chips" aria-label="Locations to measure from"></ul>
+        <select id="add-location" aria-label="Add a location" hidden>
+          <option value="">Add a location…</option>
+        </select>
+      </div>
+
+      <p id="form-error" class="error" role="alert" hidden></p>
+    </form>
+
+    <section id="result" hidden>
+      <div class="result-head">
+        <h2 id="result-title"></h2>
+        <span id="result-status" class="badge" role="status"></span>
+        <span class="spacer"></span>
+        <a id="permalink" class="quiet" href="#">Link</a>
+        <button type="button" id="toggle-json" class="quiet" aria-expanded="false" aria-controls="raw">JSON</button>
+      </div>
+      <p id="result-error" class="error" role="alert" hidden></p>
+      <div id="cards" class="cards"></div>
+      <pre id="raw" class="raw scroll" hidden></pre>
+    </section>
+  </main>
+
+  <footer>
+    <p>Probes answer for themselves: a hop that shows loss which the hops after it do not share is usually a router limiting its own replies.</p>
+  </footer>
+
+  <dialog id="token-dialog">
+    <form id="token-form">
+      <h2>Client token</h2>
+      <p>This API asks for a client token. It is kept in this browser only and sent with every request to the API.</p>
+      <label class="field">
+        <span>Token</span>
+        <input id="token" type="password" autocomplete="off" spellcheck="false" required>
+      </label>
+      <p id="token-error" class="error" role="alert" hidden></p>
+      <div class="dialog-actions">
+        <button type="button" id="token-forget" class="quiet">Forget token</button>
+        <span class="spacer"></span>
+        <button type="button" id="token-cancel">Cancel</button>
+        <button type="submit" class="primary">Save</button>
+      </div>
+    </form>
+  </dialog>
+</body>
+</html>
