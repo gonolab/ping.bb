@@ -462,3 +462,7 @@ scripts/smoke.sh
 This starts an API and a probe from `target/debug`, or from the directory
 you name, and runs a ping, a traceroute, an MTR and an HTTP measurement
 against `127.0.0.1`. CI runs both on Linux and macOS.
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md).
