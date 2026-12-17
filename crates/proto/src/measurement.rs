@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::dns::{self, DnsOptions, DnsResult};
 use crate::ping::{self, PingOptions, PingResult};
 use crate::traceroute::{self, TracerouteOptions, TracerouteResult};
 
@@ -15,6 +16,7 @@ pub const MAX_PROBE_LIMIT: u16 = 50;
 pub enum MeasurementRequest {
     Ping(PingOptions),
     Traceroute(TracerouteOptions),
+    Dns(DnsOptions),
 }
 
 /// Why a measurement's options were refused.
@@ -24,6 +26,8 @@ pub enum OptionsError {
     Ping(#[from] ping::OptionsError),
     #[error(transparent)]
     Traceroute(#[from] traceroute::OptionsError),
+    #[error(transparent)]
+    Dns(#[from] dns::OptionsError),
 }
 
 impl MeasurementRequest {
@@ -31,6 +35,7 @@ impl MeasurementRequest {
         match self {
             Self::Ping(options) => Ok(options.validate()?),
             Self::Traceroute(options) => Ok(options.validate()?),
+            Self::Dns(options) => Ok(options.validate()?),
         }
     }
 }
@@ -40,6 +45,7 @@ impl MeasurementRequest {
 pub enum MeasurementResult {
     Ping(PingResult),
     Traceroute(TracerouteResult),
+    Dns(DnsResult),
 }
 
 /// Where one probe stands with a measurement. A probe runs each measurement

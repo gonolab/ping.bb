@@ -1,7 +1,7 @@
 # ping.bb
 
-A network measurement platform: probes around the world run ping and
-traceroute (and later DNS and HTTP) measurements on request.
+A network measurement platform: probes around the world run ping, traceroute
+and DNS (and later HTTP) measurements on request.
 
 ## Layout
 
@@ -50,10 +50,20 @@ Errors are JSON: `{"error":{"type":"…","message":"…"}}`.
 |---|---|---|
 | `ping` | `packets` (3, at most 16), `intervalMs` (500), `timeoutMs` (2000), `payloadSize` (56), `ttl` (64), `ipVersion` (`v4` or `v6`) | One entry per packet, and loss and round-trip statistics. |
 | `traceroute` | `maxHops` (30, the maximum), `queries` per hop (3, at most 5), `timeoutMs` per hop (1000, at most 1500), `ipVersion` | One entry per hop with who answered each packet and how fast, and `reached`: whether the target itself answered. |
+| `dns` | `queryType` (`A`; also `AAAA`, `CAA`, `CNAME`, `HTTPS`, `MX`, `NS`, `PTR`, `SOA`, `SRV`, `SVCB`, `TXT`), `resolver` (hostname or IP; the probe's system resolver if left out), `protocol` (`udp` or `tcp`), `timeoutMs` (3000, at most 5000), `ipVersion` | The response code, header flags, the answer and authority records, and how long the resolver took. |
 
-Traceroute uses ICMP echo requests. A hop's `from` address is left out when it
-is private: results never describe the network a probe sits in. The same goes
-for the routers named in ping results.
+Traceroute uses ICMP echo requests. For a DNS `PTR` query the target may be
+an IP address, which is turned into its reverse-lookup name. A DNS query is
+sent once to port 53; a truncated UDP answer is reported as such rather than
+retried over TCP.
+
+Results never describe the network a probe sits in:
+
+- A router's `from` address is left out of traceroute and ping results when
+  it is private.
+- The address of a probe's system resolver is never reported, and an answer
+  from it that contains a private address fails the measurement.
+- Reverse lookups of private addresses are refused.
 
 ### Authentication
 
@@ -118,6 +128,8 @@ api.example.com {
   and only a single API instance is supported.
 - **Traceroute is ICMP only** and reports hops by address, without reverse
   DNS names.
+- **DNS has no DNSSEC record types** (`DNSKEY`, `DS`, `RRSIG`), no custom
+  port and no trace from the root servers.
 - **Random probe selection.** Probes have no location yet, so a measurement
   cannot ask for a country or network.
 
@@ -138,8 +150,8 @@ pingbb-probe run --api wss://api.example.com --token-file /etc/pingbb/token
   a network you trust.
 - When the connection drops, the probe reconnects with exponential backoff.
 
-`ping` and `traceroute` run one measurement from the command line and need no
-API:
+`ping`, `traceroute` and `dns` run one measurement from the command line and
+need no API:
 
 ```bash
 cargo run -p pingbb-probe -- ping one.one.one.one
@@ -153,7 +165,11 @@ cargo run -p pingbb-probe -- ping 2606:4700:4700::1111 -c 5 --json
 cargo run -p pingbb-probe -- traceroute one.one.one.one
 ```
 
-Run either with `--help` for all options.
+```bash
+cargo run -p pingbb-probe -- dns one.one.one.one -t AAAA -r 1.1.1.1
+```
+
+Run any of them with `--help` for all options.
 
 ### Permissions
 
@@ -174,8 +190,10 @@ all: on Linux it needs the raw socket, so grant `CAP_NET_RAW`.
 
 Private, loopback and otherwise reserved addresses are refused, including
 hostnames that resolve to one, so a probe cannot be used to scan the network
-it sits in. For the same reason private router addresses are left out of
-results. `--allow-private` lifts both for local development.
+it sits in. This covers the resolver a DNS measurement names, too. For the
+same reason results leave out what would describe the probe's own network
+(see "Measurement types"). `--allow-private` lifts all of it for local
+development.
 
 ## Tests
 

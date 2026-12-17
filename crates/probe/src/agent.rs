@@ -21,7 +21,7 @@ use tokio_tungstenite::tungstenite::http::{HeaderValue, StatusCode, Uri};
 use tokio_tungstenite::tungstenite::{self, Message};
 
 use crate::target::TargetPolicy;
-use crate::{ping, traceroute};
+use crate::{dns, ping, traceroute};
 
 /// Tests beyond this many at once are refused rather than queued, so one
 /// probe's uplink is never saturated by measurements.
@@ -302,6 +302,9 @@ async fn run_test(request: &MeasurementRequest, policy: TargetPolicy) -> TestSta
         MeasurementRequest::Traceroute(options) => traceroute::measure(options, policy)
             .await
             .map(MeasurementResult::Traceroute),
+        MeasurementRequest::Dns(options) => dns::measure(options, policy)
+            .await
+            .map(MeasurementResult::Dns),
     };
     match outcome {
         Ok(result) => TestState::Finished { result },

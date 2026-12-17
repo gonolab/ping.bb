@@ -15,6 +15,7 @@ clap = { version = "4", features = ["derive"] }
 fastrand = "2"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 getrandom = "0.4"
+hickory-proto = "0.26"
 libc = "0.2"
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 # aws-lc-rs is the provider rustls recommends; its ring provider is deprecated

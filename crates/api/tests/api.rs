@@ -310,6 +310,9 @@ async fn invalid_requests_are_rejected_before_reaching_a_probe() {
         json!({ "type": "ping", "target": "ping.bb", "limit": 51 }),
         json!({ "type": "traceroute", "target": "ping.bb", "maxHops": 31 }),
         json!({ "type": "traceroute", "target": "ping.bb", "queries": 0 }),
+        json!({ "type": "dns", "target": "ping.bb", "queryType": "ANY" }),
+        json!({ "type": "dns", "target": "ping.bb", "resolver": "1.1.1.1/53" }),
+        json!({ "type": "dns", "target": "ping.bb", "timeoutMs": 60000 }),
         json!("not an object"),
     ] {
         let (status, error) = api.create(body.clone()).await;
@@ -555,5 +558,60 @@ async fn a_traceroute_travels_to_a_probe_and_its_hops_back() {
         })
         .await;
     assert_eq!(finished["request"]["type"], "traceroute");
+    assert_eq!(finished["results"][0]["result"], result);
+}
+
+#[tokio::test]
+async fn a_dns_query_travels_to_a_probe_and_its_answer_back() {
+    let api = TestApi::start().await;
+    let mut probe = api.connect_probe().await;
+
+    let (status, created) = api
+        .create(
+            json!({ "type": "dns", "target": "ping.bb", "queryType": "MX", "resolver": "1.1.1.1" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let id = created["id"].as_str().unwrap();
+
+    // The probe is sent the options with the defaults filled in.
+    let measure = probe.receive().await;
+    assert_eq!(measure["request"]["type"], "dns");
+    assert_eq!(measure["request"]["queryType"], "MX");
+    assert_eq!(measure["request"]["resolver"], "1.1.1.1");
+    assert_eq!(measure["request"]["protocol"], "udp");
+
+    let result = json!({
+        "type": "dns",
+        "target": "ping.bb",
+        "queryName": "ping.bb.",
+        "queryType": "MX",
+        "resolver": "1.1.1.1",
+        "protocol": "udp",
+        "rttMs": 12.5,
+        "rcode": "NOERROR",
+        "flags": {
+            "authoritative": false,
+            "truncated": false,
+            "recursionAvailable": true,
+            "authenticData": false,
+        },
+        "answers": [{ "name": "ping.bb.", "type": "MX", "ttl": 300, "value": "10 mail.ping.bb." }],
+        "authority": [],
+    });
+    probe
+        .send(json!({
+            "type": "report",
+            "measurementId": id,
+            "state": { "status": "finished", "result": result },
+        }))
+        .await;
+
+    let finished = api
+        .eventually(&format!("/v1/measurements/{id}"), |measurement| {
+            measurement["status"] == "finished"
+        })
+        .await;
+    assert_eq!(finished["request"]["queryType"], "MX");
     assert_eq!(finished["results"][0]["result"], result);
 }

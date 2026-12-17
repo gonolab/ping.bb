@@ -1,4 +1,4 @@
-//! Pieces every ICMP measurement shares.
+//! Pieces the measurements share.
 
 use std::io;
 use std::sync::atomic::{AtomicU16, Ordering};
@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use pingbb_proto::measurement::OptionsError;
 
+use crate::dns::DnsError;
 use crate::target::TargetError;
 
 /// Large enough for the biggest reply we can provoke plus its IP header.
@@ -19,6 +20,8 @@ pub enum MeasureError {
     Target(#[from] TargetError),
     #[error("ICMP socket: {0}")]
     Socket(#[from] io::Error),
+    #[error(transparent)]
+    Dns(#[from] DnsError),
 }
 
 /// Identifiers differ between concurrent measurements in this process and are

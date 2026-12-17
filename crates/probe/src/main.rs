@@ -1,13 +1,14 @@
 //! The ping.bb probe.
 //!
-//! `run` connects to the API and runs the measurements it hands out. `ping`
-//! and `traceroute` run a single measurement from the command line, without
-//! an API.
+//! `run` connects to the API and runs the measurements it hands out. `ping`,
+//! `traceroute` and `dns` run a single measurement from the command line,
+//! without an API.
 
 #[cfg(not(unix))]
 compile_error!("pingbb-probe currently supports Unix-like systems only");
 
 mod agent;
+mod dns;
 mod icmp;
 mod measure;
 mod ping;
@@ -21,6 +22,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
+use pingbb_proto::dns::{DnsOptions, DnsProtocol, DnsRecord, DnsResult, QueryType};
 use pingbb_proto::ping::{self as proto, IpVersion, PacketOutcome, PingOptions, PingResult};
 use pingbb_proto::traceroute::{self as trace, HopProbe, TracerouteOptions, TracerouteResult};
 
@@ -42,6 +44,8 @@ enum Command {
     Ping(PingArgs),
     /// Show the routers on the path to a target
     Traceroute(TracerouteArgs),
+    /// Ask a resolver for the DNS records of a name
+    Dns(DnsArgs),
 }
 
 #[derive(Args)]
@@ -147,12 +151,58 @@ struct TracerouteArgs {
     allow_private: bool,
 }
 
+#[derive(Args)]
+struct DnsArgs {
+    /// Name to look up; with '-t PTR' also an IP address
+    target: String,
+
+    /// Record type to ask for: A, AAAA, CAA, CNAME, HTTPS, MX, NS, PTR, SOA,
+    /// SRV, SVCB or TXT
+    #[arg(short = 't', long = "type", value_name = "TYPE", default_value_t = QueryType::A)]
+    query_type: QueryType,
+
+    /// Hostname or IP address of the resolver to ask instead of the system's
+    #[arg(short, long, value_name = "HOST")]
+    resolver: Option<String>,
+
+    /// Ask over TCP instead of UDP
+    #[arg(long)]
+    tcp: bool,
+
+    /// How long to wait for the answer
+    #[arg(
+        short = 'W',
+        long,
+        value_name = "MS",
+        default_value_t = pingbb_proto::dns::DEFAULT_TIMEOUT_MS
+    )]
+    timeout: u64,
+
+    /// Reach a resolver given by hostname over IPv4 only
+    #[arg(short = '4', long, conflicts_with = "ipv6")]
+    ipv4: bool,
+
+    /// Reach a resolver given by hostname over IPv6 only
+    #[arg(short = '6', long)]
+    ipv6: bool,
+
+    /// Print the result as JSON
+    #[arg(long)]
+    json: bool,
+
+    /// Allow private resolvers, reverse lookups of private addresses and
+    /// private addresses in answers (local development only)
+    #[arg(long)]
+    allow_private: bool,
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
     match Cli::parse().command {
         Command::Run(args) => run_agent(args).await,
         Command::Ping(args) => run_ping(args).await,
         Command::Traceroute(args) => run_traceroute(args).await,
+        Command::Dns(args) => run_dns(args).await,
     }
 }
 
@@ -363,5 +413,79 @@ fn print_trace(result: &TracerouteResult, options: &TracerouteOptions) {
             line.push_str(&format!("  {rtt_ms:.3} ms{note}"));
         }
         println!("{line}");
+    }
+}
+
+/// Exits with 0 if the resolver answered with at least one record, 1 if it
+/// answered without any (or with an error code), and 2 if the measurement
+/// could not run.
+async fn run_dns(args: DnsArgs) -> ExitCode {
+    let options = DnsOptions {
+        target: args.target,
+        query_type: args.query_type,
+        resolver: args.resolver,
+        protocol: if args.tcp {
+            DnsProtocol::Tcp
+        } else {
+            DnsProtocol::Udp
+        },
+        timeout_ms: args.timeout,
+        ip_version: ip_version(args.ipv4, args.ipv6),
+    };
+    let policy = target_policy(args.allow_private);
+
+    let result = match dns::measure(&options, policy).await {
+        Ok(result) => result,
+        Err(error) => {
+            eprintln!("pingbb-probe: {error}");
+            return ExitCode::from(2);
+        }
+    };
+
+    if args.json {
+        let json = serde_json::to_string_pretty(&result).expect("a DNS result is valid JSON");
+        println!("{json}");
+    } else {
+        print_answer(&result);
+    }
+
+    if result.rcode == "NOERROR" && !result.answers.is_empty() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    }
+}
+
+fn print_answer(result: &DnsResult) {
+    let resolver = result.resolver.map_or_else(
+        || "the system resolver".to_owned(),
+        |address| address.to_string(),
+    );
+    println!(
+        "{} {} from {resolver} over {}: {} in {:.3} ms",
+        result.query_name,
+        result.query_type,
+        result.protocol.as_str(),
+        result.rcode,
+        result.rtt_ms
+    );
+    if result.flags.truncated {
+        println!("The answer was truncated; ask again with --tcp for all of it.");
+    }
+
+    print_records("ANSWER", &result.answers);
+    print_records("AUTHORITY", &result.authority);
+}
+
+fn print_records(section: &str, records: &[DnsRecord]) {
+    if records.is_empty() {
+        return;
+    }
+    println!("\n{section}");
+    for record in records {
+        println!(
+            "{}\t{}\t{}\t{}",
+            record.name, record.ttl, record.record_type, record.value
+        );
     }
 }
