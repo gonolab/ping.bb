@@ -1,8 +1,8 @@
 //! The ping.bb probe.
 //!
 //! `run` connects to the API and runs the measurements it hands out. `ping`,
-//! `traceroute`, `dns` and `http` run a single measurement from the command
-//! line, without an API.
+//! `traceroute`, `mtr`, `dns` and `http` run a single measurement from the
+//! command line, without an API.
 
 #[cfg(not(unix))]
 compile_error!("pingbb-probe currently supports Unix-like systems only");
@@ -12,6 +12,7 @@ mod dns;
 mod http;
 mod icmp;
 mod measure;
+mod mtr;
 mod ping;
 mod socket;
 mod target;
@@ -25,6 +26,7 @@ use std::process::ExitCode;
 use clap::{Args, Parser, Subcommand};
 use pingbb_proto::dns::{DnsOptions, DnsProtocol, DnsRecord, DnsResult, QueryType};
 use pingbb_proto::http::{HttpMethod, HttpOptions, HttpProtocol, HttpResult};
+use pingbb_proto::mtr::{self as mtr_proto, MtrHop, MtrOptions, MtrResult};
 use pingbb_proto::ping::{self as proto, IpVersion, PacketOutcome, PingOptions, PingResult};
 use pingbb_proto::traceroute::{self as trace, HopProbe, TracerouteOptions, TracerouteResult};
 
@@ -46,6 +48,9 @@ enum Command {
     Ping(PingArgs),
     /// Show the routers on the path to a target
     Traceroute(TracerouteArgs),
+    /// Probe the path to a target several times and report loss and delay
+    /// at every hop
+    Mtr(MtrArgs),
     /// Ask a resolver for the DNS records of a name
     Dns(DnsArgs),
     /// Make an HTTP request and report the response and its timings
@@ -135,6 +140,46 @@ struct TracerouteArgs {
 
     /// How long to wait for the answers of one hop
     #[arg(short = 'W', long, value_name = "MS", default_value_t = trace::DEFAULT_TIMEOUT_MS)]
+    timeout: u64,
+
+    /// Use IPv4 only
+    #[arg(short = '4', long, conflicts_with = "ipv6")]
+    ipv4: bool,
+
+    /// Use IPv6 only
+    #[arg(short = '6', long)]
+    ipv6: bool,
+
+    /// Print the result as JSON
+    #[arg(long)]
+    json: bool,
+
+    /// Allow private and reserved targets, and name the private routers on
+    /// the path (local development only)
+    #[arg(long)]
+    allow_private: bool,
+}
+
+#[derive(Args)]
+struct MtrArgs {
+    /// Hostname or IP address to probe the path to
+    target: String,
+
+    /// Packets to send to every hop, one per second
+    #[arg(short = 'c', long, default_value_t = mtr_proto::DEFAULT_PACKETS)]
+    packets: u8,
+
+    /// Do not probe hops beyond this TTL even if the target has not answered
+    #[arg(short, long, value_name = "HOPS", default_value_t = trace::MAX_HOPS)]
+    max_hops: u8,
+
+    /// How long to wait for the answers of one round
+    #[arg(
+        short = 'W',
+        long,
+        value_name = "MS",
+        default_value_t = mtr_proto::DEFAULT_TIMEOUT_MS
+    )]
     timeout: u64,
 
     /// Use IPv4 only
@@ -254,6 +299,7 @@ async fn main() -> ExitCode {
         Command::Run(args) => run_agent(args).await,
         Command::Ping(args) => run_ping(args).await,
         Command::Traceroute(args) => run_traceroute(args).await,
+        Command::Mtr(args) => run_mtr(args).await,
         Command::Dns(args) => run_dns(args).await,
         Command::Http(args) => run_http(args).await,
     }
@@ -479,6 +525,102 @@ fn print_trace(result: &TracerouteResult, options: &TracerouteOptions) {
         }
         println!("{line}");
     }
+}
+
+/// Exits with 0 if the target answered, 1 if it did not, and 2 if the
+/// measurement could not run.
+async fn run_mtr(args: MtrArgs) -> ExitCode {
+    let options = MtrOptions {
+        target: args.target,
+        packets: args.packets,
+        max_hops: args.max_hops,
+        timeout_ms: args.timeout,
+        ip_version: ip_version(args.ipv4, args.ipv6),
+    };
+    let policy = target_policy(args.allow_private);
+
+    let result = match mtr::measure(&options, policy).await {
+        Ok(result) => result,
+        Err(error) => {
+            eprintln!("pingbb-probe: {error}");
+            return ExitCode::from(2);
+        }
+    };
+
+    if args.json {
+        let json = serde_json::to_string_pretty(&result).expect("an MTR result is valid JSON");
+        println!("{json}");
+    } else {
+        print_mtr_report(&result, &options);
+    }
+
+    if result.reached {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    }
+}
+
+/// Prints one line per hop in the style of `mtr --report`, and one more for
+/// every further router that answered at the same hop.
+fn print_mtr_report(result: &MtrResult, options: &MtrOptions) {
+    println!(
+        "mtr to {} ({}), {} packets per hop",
+        result.target, result.resolved_address, options.packets
+    );
+
+    let labels: Vec<Vec<String>> = result.hops.iter().map(host_labels).collect();
+    let width = labels
+        .iter()
+        .flatten()
+        .map(|label| label.chars().count())
+        .max()
+        .unwrap_or(0)
+        .max("Host".len());
+
+    println!(
+        "    {:width$}  {:>6}  {:>3}  {:>8}  {:>8}  {:>8}  {:>8}  {:>7}",
+        "Host", "Loss%", "Snt", "Last", "Avg", "Best", "Wrst", "StDev"
+    );
+    for (hop, labels) in result.hops.iter().zip(&labels) {
+        let stats = &hop.stats;
+        let mut line = format!(
+            "{:2}. {:width$}  {:5.1}%  {:3}",
+            hop.ttl, labels[0], stats.loss_percent, stats.sent
+        );
+        if let Some(rtt) = &stats.rtt {
+            let last = hop.rtts_ms.iter().rev().flatten().next().copied();
+            line.push_str(&format!(
+                "  {:8.1}  {:8.1}  {:8.1}  {:8.1}  {:7.1}",
+                last.unwrap_or(rtt.avg_ms),
+                rtt.avg_ms,
+                rtt.min_ms,
+                rtt.max_ms,
+                rtt.mdev_ms
+            ));
+        }
+        println!("{}", line.trim_end());
+        for label in &labels[1..] {
+            println!("    {label}");
+        }
+    }
+}
+
+/// How the routers of a hop are named in a report; always at least one line.
+fn host_labels(hop: &MtrHop) -> Vec<String> {
+    if hop.stats.received == 0 {
+        return vec!["???".to_owned()];
+    }
+    if hop.hosts.is_empty() {
+        return vec![router_name(None)];
+    }
+    hop.hosts
+        .iter()
+        .map(|host| match &host.hostname {
+            Some(hostname) => format!("{hostname} ({})", host.address),
+            None => host.address.to_string(),
+        })
+        .collect()
 }
 
 /// Exits with 0 if the resolver answered with at least one record, 1 if it

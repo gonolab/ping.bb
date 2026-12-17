@@ -17,13 +17,13 @@ use crate::target::{self, TargetPolicy};
 
 /// Enough to tell the packets apart on the wire; routers only quote the
 /// first bytes of a packet anyway.
-const PAYLOAD: [u8; 24] = [0; 24];
+pub(crate) const PAYLOAD: [u8; 24] = [0; 24];
 
-/// Time between the packets of one hop. Sent back to back, all but the first
+/// Time between two packets. Sent back to back, all but the first
 /// come back measurably late (about 2 ms on the network this was tried on),
 /// which would skew the round-trip times; a short gap avoids that and is
 /// gentler on routers that rate-limit their ICMP answers.
-const QUERY_GAP: Duration = Duration::from_millis(20);
+pub(crate) const QUERY_GAP: Duration = Duration::from_millis(20);
 
 /// Runs a complete traceroute measurement: validate, resolve, trace.
 pub async fn measure(
@@ -145,50 +145,78 @@ fn name_hops(hops: &mut [Hop], names: &HashMap<IpAddr, String>) {
 
 /// Why a trace stops before `max_hops`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum End {
+pub(crate) enum End {
     /// The target answered.
     Reached,
     /// A router or the target reported the target unreachable.
     Unreachable,
 }
 
-/// The packets sent with one TTL and what came back for each.
-struct Round {
+/// A run of packets that are waited for together, and what came back for
+/// each: for a traceroute the packets sent with one TTL, for MTR one packet
+/// for each TTL.
+pub(crate) struct Round {
     /// Sequence number of the round's first packet; the others follow it.
     first_seq: u16,
     target: IpAddr,
     policy: TargetPolicy,
     sent_at: Vec<Instant>,
     outcomes: Vec<Option<HopProbe>>,
-    end: Option<End>,
+    /// For each packet, whether its answer showed the end of the path.
+    ends: Vec<Option<End>>,
 }
 
 impl Round {
-    fn new(first_seq: u16, target: IpAddr, policy: TargetPolicy) -> Self {
+    pub(crate) fn new(first_seq: u16, target: IpAddr, policy: TargetPolicy) -> Self {
         Self {
             first_seq,
             target,
             policy,
             sent_at: Vec::new(),
             outcomes: Vec::new(),
-            end: None,
+            ends: Vec::new(),
         }
     }
 
     /// Notes that the round's next packet went out at `at`.
-    fn sent(&mut self, at: Instant) {
+    pub(crate) fn sent(&mut self, at: Instant) {
         self.sent_at.push(at);
         self.outcomes.push(None);
+        self.ends.push(None);
+    }
+
+    /// How many packets have been sent.
+    pub(crate) fn len(&self) -> usize {
+        self.outcomes.len()
     }
 
     fn is_complete(&self) -> bool {
-        self.outcomes.iter().all(Option::is_some)
+        self.is_complete_up_to(self.len())
+    }
+
+    /// Whether the first `count` packets have all been answered.
+    pub(crate) fn is_complete_up_to(&self, count: usize) -> bool {
+        self.outcomes.iter().take(count).all(Option::is_some)
+    }
+
+    /// Why the path ends with this round, if it does. The target answering
+    /// any packet counts as reached, whatever was reported for the others.
+    pub(crate) fn end(&self) -> Option<End> {
+        self.end_index().and_then(|index| self.ends[index])
+    }
+
+    /// The position of the first packet whose answer showed the end of the
+    /// path: the first one the target answered or, if it answered none, the
+    /// first one for which it was reported unreachable.
+    pub(crate) fn end_index(&self) -> Option<usize> {
+        let first = |end| self.ends.iter().position(|&mark| mark == Some(end));
+        first(End::Reached).or_else(|| first(End::Unreachable))
     }
 
     /// Files an ICMP message that arrived at `now` from `source`. Answers to
     /// other rounds, which arrive after their round gave up on them, and
     /// duplicates are dropped.
-    fn record(&mut self, message: &Message, source: Option<IpAddr>, now: Instant) {
+    pub(crate) fn record(&mut self, message: &Message, source: Option<IpAddr>, now: Instant) {
         let index = usize::from(message.seq.wrapping_sub(self.first_seq));
         let Some(outcome) = self.outcomes.get_mut(index) else {
             return;
@@ -207,7 +235,7 @@ impl Round {
                 rtt_ms,
             },
             Kind::EchoReply => {
-                self.end = Some(End::Reached);
+                self.ends[index] = Some(End::Reached);
                 HopProbe::Reply {
                     // The target passed the policy when it was resolved.
                     from: Some(self.target),
@@ -216,8 +244,7 @@ impl Round {
                 }
             }
             Kind::Unreachable { code } => {
-                // An echo reply in the same round still counts as reached.
-                self.end.get_or_insert(End::Unreachable);
+                self.ends[index] = Some(End::Unreachable);
                 HopProbe::Unreachable {
                     from: router,
                     hostname: None,
@@ -229,13 +256,18 @@ impl Round {
     }
 
     /// Closes the round: whatever has not been answered timed out.
-    fn finish(self, ttl: u8) -> (Hop, Option<End>) {
-        let probes = self
-            .outcomes
+    pub(crate) fn into_probes(self) -> Vec<HopProbe> {
+        self.outcomes
             .into_iter()
             .map(|outcome| outcome.unwrap_or(HopProbe::Timeout))
-            .collect();
-        (Hop { ttl, probes }, self.end)
+            .collect()
+    }
+
+    /// Closes a round whose packets were all sent with `ttl`.
+    fn finish(self, ttl: u8) -> (Hop, Option<End>) {
+        let end = self.end();
+        let probes = self.into_probes();
+        (Hop { ttl, probes }, end)
     }
 }
 
@@ -500,5 +532,43 @@ mod tests {
             .collect();
         let named = Some("router.example");
         assert_eq!(hostnames, [None, None, named, named, None, named]);
+    }
+
+    #[test]
+    fn the_end_of_a_round_is_at_the_first_packet_the_target_answered() {
+        let (mut round, start) = round(0, TargetPolicy::PublicOnly);
+        let router = Some(ip(PUBLIC_ROUTER));
+        let later = start + Duration::from_millis(5);
+        assert_eq!(round.end_index(), None);
+        assert_eq!(round.end(), None);
+
+        round.record(&message(Kind::Unreachable { code: 1 }, 0), router, later);
+        assert_eq!(round.end_index(), Some(0));
+        assert_eq!(round.end(), Some(End::Unreachable));
+
+        // The target answering counts over a report that it is unreachable,
+        // and the earliest answer of its own is where the path ends.
+        round.record(&message(Kind::EchoReply, 2), None, later);
+        assert_eq!(round.end_index(), Some(2));
+        round.record(&message(Kind::EchoReply, 1), None, later);
+        assert_eq!(round.end_index(), Some(1));
+        assert_eq!(round.end(), Some(End::Reached));
+
+        assert!(round.is_complete_up_to(3));
+        assert_eq!(round.len(), 3);
+    }
+
+    #[test]
+    fn a_round_can_be_complete_up_to_a_packet() {
+        let (mut round, start) = round(0, TargetPolicy::PublicOnly);
+        let router = Some(ip(PUBLIC_ROUTER));
+
+        round.record(&message(Kind::TimeExceeded, 0), router, start);
+        round.record(&message(Kind::TimeExceeded, 1), router, start);
+
+        assert!(round.is_complete_up_to(0));
+        assert!(round.is_complete_up_to(2));
+        assert!(!round.is_complete_up_to(3));
+        assert!(!round.is_complete());
     }
 }

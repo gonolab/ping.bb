@@ -189,7 +189,12 @@ impl PingStats {
             })
             .collect();
 
-        let sent = packets.len();
+        Self::from_rtts(packets.len(), &rtts)
+    }
+
+    /// Summarises `sent` packets of which those with the round-trip times
+    /// `rtts`, in milliseconds, were answered.
+    pub fn from_rtts(sent: usize, rtts: &[f64]) -> Self {
         let received = rtts.len();
         let loss_percent = if sent == 0 {
             0.0

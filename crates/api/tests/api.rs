@@ -313,6 +313,9 @@ async fn invalid_requests_are_rejected_before_reaching_a_probe() {
         json!({ "type": "dns", "target": "ping.bb", "queryType": "ANY" }),
         json!({ "type": "dns", "target": "ping.bb", "resolver": "1.1.1.1/53" }),
         json!({ "type": "dns", "target": "ping.bb", "timeoutMs": 60000 }),
+        json!({ "type": "mtr", "target": "ping.bb", "packets": 17 }),
+        json!({ "type": "mtr", "target": "ping.bb", "maxHops": 0 }),
+        json!({ "type": "mtr", "target": "ping.bb", "timeoutMs": 5000 }),
         json!({ "type": "http", "target": "https://ping.bb/" }),
         json!({ "type": "http", "target": "ping.bb", "method": "POST" }),
         json!({ "type": "http", "target": "ping.bb", "protocol": "ftp" }),
@@ -691,5 +694,65 @@ async fn an_http_request_travels_to_a_probe_and_its_response_back() {
         })
         .await;
     assert_eq!(finished["request"]["type"], "http");
+    assert_eq!(finished["results"][0]["result"], result);
+}
+
+#[tokio::test]
+async fn an_mtr_request_travels_to_a_probe_and_its_report_back() {
+    let api = TestApi::start().await;
+    let mut probe = api.connect_probe().await;
+
+    let (status, created) = api
+        .create(json!({ "type": "mtr", "target": "ping.bb", "packets": 2 }))
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let id = created["id"].as_str().unwrap();
+
+    // The probe is sent the options with the defaults filled in.
+    let measure = probe.receive().await;
+    assert_eq!(measure["request"]["type"], "mtr");
+    assert_eq!(measure["request"]["packets"], 2);
+    assert_eq!(measure["request"]["maxHops"], 30);
+    assert_eq!(measure["request"]["timeoutMs"], 1000);
+
+    let result = json!({
+        "type": "mtr",
+        "target": "ping.bb",
+        "resolvedAddress": "192.0.2.9",
+        "reached": true,
+        "hops": [
+            {
+                "ttl": 1,
+                "hosts": [],
+                "stats": { "sent": 2, "received": 0, "lossPercent": 100.0, "rtt": null },
+                "rttsMs": [null, null],
+            },
+            {
+                "ttl": 2,
+                "hosts": [{ "address": "192.0.2.9", "hostname": "ping.bb" }],
+                "stats": {
+                    "sent": 2,
+                    "received": 1,
+                    "lossPercent": 50.0,
+                    "rtt": { "minMs": 4.5, "avgMs": 4.5, "maxMs": 4.5, "mdevMs": 0.0 },
+                },
+                "rttsMs": [4.5, null],
+            },
+        ],
+    });
+    probe
+        .send(json!({
+            "type": "report",
+            "measurementId": id,
+            "state": { "status": "finished", "result": result },
+        }))
+        .await;
+
+    let finished = api
+        .eventually(&format!("/v1/measurements/{id}"), |measurement| {
+            measurement["status"] == "finished"
+        })
+        .await;
+    assert_eq!(finished["request"]["type"], "mtr");
     assert_eq!(finished["results"][0]["result"], result);
 }

@@ -1,7 +1,7 @@
 # ping.bb
 
 A network measurement platform: probes around the world run ping, traceroute,
-DNS and HTTP measurements on request.
+MTR, DNS and HTTP measurements on request.
 
 ## Layout
 
@@ -50,10 +50,17 @@ Errors are JSON: `{"error":{"type":"…","message":"…"}}`.
 |---|---|---|
 | `ping` | `packets` (3, at most 16), `intervalMs` (500), `timeoutMs` (2000), `payloadSize` (56), `ttl` (64), `ipVersion` (`v4` or `v6`) | One entry per packet, and loss and round-trip statistics. |
 | `traceroute` | `maxHops` (30, the maximum), `queries` per hop (3, at most 5), `timeoutMs` per hop (1000, at most 1500), `ipVersion` | One entry per hop with who answered each packet (address and, where a reverse lookup finds one, hostname) and how fast, and `reached`: whether the target itself answered. |
+| `mtr` | `packets` per hop (3, at most 16), `maxHops` (30, the maximum), `timeoutMs` per round (1000, at most 1500), `ipVersion` | One entry per hop with who answered, loss and round-trip statistics, and the round-trip time of every packet, and `reached`. |
 | `dns` | `queryType` (`A`; also `AAAA`, `CAA`, `CNAME`, `HTTPS`, `MX`, `NS`, `PTR`, `SOA`, `SRV`, `SVCB`, `TXT`), `resolver` (hostname or IP; the probe's system resolver if left out), `protocol` (`udp` or `tcp`), `timeoutMs` (3000, at most 5000), `ipVersion` | The response code, header flags, the answer and authority records, and how long the resolver took. |
 | `http` | `protocol` (`https` or `http`), `port` (the protocol's own), `method` (`HEAD`; also `GET`, `OPTIONS`), `path` (`/`, may carry a query), `host` (the name to ask the server for, if not the target), `timeoutMs` (10000, at most 15000), `ipVersion` | The status, headers, the start of the body, the TLS version, cipher suite and certificate, and how long resolving, connecting, the TLS handshake, the first byte and the download took. |
 
-Traceroute uses ICMP echo requests. For a DNS `PTR` query the target may be
+Traceroute and MTR use ICMP echo requests. MTR sends one packet to every
+hop per round and one round per second. Loss at a hop in the middle of a path
+that the hops after it do not share is usually that router limiting its own
+ICMP answers, not packets being dropped. When the target does not answer, the
+hops end three silent ones after the last that did.
+
+For a DNS `PTR` query the target may be
 an IP address, which is turned into its reverse-lookup name. A DNS query is
 sent once to port 53; a truncated UDP answer is reported as such rather than
 retried over TCP.
@@ -67,8 +74,8 @@ which shows what one particular server of a site answers.
 
 Results never describe the network a probe sits in:
 
-- A router's `from` address is left out of traceroute and ping results when
-  it is private.
+- A router's address is left out of traceroute, MTR and ping results when it
+  is private.
 - The address of a probe's system resolver is never reported, and an answer
   from it that contains a private address fails the measurement.
 - Reverse lookups of private addresses are refused.
@@ -137,7 +144,7 @@ api.example.com {
 - **No TLS in the API itself.** It relies on a reverse proxy for that.
 - **In-memory state.** Measurements are kept for an hour and lost on restart,
   and only a single API instance is supported.
-- **Traceroute is ICMP only.**
+- **Traceroute and MTR are ICMP only.**
 - **DNS has no DNSSEC record types** (`DNSKEY`, `DS`, `RRSIG`), no custom
   port and no trace from the root servers.
 - **HTTP is HTTP/1.1 only**, without HTTP/2 or HTTP/3, custom request
@@ -162,8 +169,8 @@ pingbb-probe run --api wss://api.example.com --token-file /etc/pingbb/token
   a network you trust.
 - When the connection drops, the probe reconnects with exponential backoff.
 
-`ping`, `traceroute`, `dns` and `http` run one measurement from the command
-line and need no API:
+`ping`, `traceroute`, `mtr`, `dns` and `http` run one measurement from the
+command line and need no API:
 
 ```bash
 cargo run -p pingbb-probe -- ping one.one.one.one
@@ -175,6 +182,10 @@ cargo run -p pingbb-probe -- ping 2606:4700:4700::1111 -c 5 --json
 
 ```bash
 cargo run -p pingbb-probe -- traceroute one.one.one.one
+```
+
+```bash
+cargo run -p pingbb-probe -- mtr one.one.one.one -c 10
 ```
 
 ```bash
@@ -199,8 +210,8 @@ raw socket.
 
 On Linux datagram sockets, ICMP errors (destination unreachable, time
 exceeded) are not delivered to the probe. Ping reports those packets as
-timeouts, and traceroute, which is built on these errors, does not work at
-all: on Linux it needs the raw socket, so grant `CAP_NET_RAW`.
+timeouts, and traceroute and MTR, which are built on these errors, do not
+work at all: on Linux they need the raw socket, so grant `CAP_NET_RAW`.
 
 ### Target policy
 

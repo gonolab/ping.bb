@@ -6,6 +6,7 @@
 pub mod dns;
 pub mod http;
 pub mod measurement;
+pub mod mtr;
 pub mod ping;
 pub mod target;
 pub mod traceroute;
