@@ -1,5 +1,6 @@
 //! The DNS measurement: one query to one resolver.
 
+use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
@@ -20,6 +21,9 @@ const DNS_PORT: u16 = 53;
 /// Internet without being fragmented; larger ones come back truncated.
 const UDP_PAYLOAD_SIZE: u16 = 1232;
 const RESOLV_CONF: &str = "/etc/resolv.conf";
+/// How long a reverse lookup for a result may take. Names are a courtesy, so
+/// they must not hold a measurement up for long.
+const REVERSE_LOOKUP_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[derive(Debug, thiserror::Error)]
 pub enum DnsError {
@@ -105,6 +109,46 @@ async fn ask(
         answers: response.answers.iter().map(record).collect(),
         authority: response.authorities.iter().map(record).collect(),
     })
+}
+
+/// Looks up the hostnames of `addresses` with the system resolver, all at
+/// once. Addresses without a name, or whose lookup fails, are left out.
+pub async fn reverse_names(addresses: &[IpAddr]) -> HashMap<IpAddr, String> {
+    match system_resolver() {
+        Ok(resolver) => {
+            let server = SocketAddr::new(resolver, DNS_PORT);
+            reverse_names_from(server, addresses, REVERSE_LOOKUP_TIMEOUT).await
+        }
+        Err(_) => HashMap::new(),
+    }
+}
+
+async fn reverse_names_from(
+    server: SocketAddr,
+    addresses: &[IpAddr],
+    timeout: Duration,
+) -> HashMap<IpAddr, String> {
+    let lookups = addresses.iter().map(|&address| async move {
+        let query = build_query(Name::from(address), QueryType::Ptr);
+        let (response, _rtt) = exchange(&query, server, DnsProtocol::Udp, timeout)
+            .await
+            .ok()?;
+        let name = response
+            .answers
+            .iter()
+            .find_map(|record| match &record.data {
+                RData::PTR(name) => Some(name.to_string()),
+                _ => None,
+            })?;
+        // Hostnames are written without the root's trailing dot.
+        let name = name.trim_end_matches('.');
+        (!name.is_empty()).then(|| (address, name.to_owned()))
+    });
+    futures_util::future::join_all(lookups)
+        .await
+        .into_iter()
+        .flatten()
+        .collect()
 }
 
 /// Turns the target into the fully qualified name to ask for. For a `PTR`
@@ -289,7 +333,7 @@ fn has_private_address(response: &Message) -> bool {
 #[cfg(test)]
 mod tests {
     use hickory_proto::op::ResponseCode;
-    use hickory_proto::rr::rdata::{A, AAAA, CNAME, SOA};
+    use hickory_proto::rr::rdata::{A, AAAA, CNAME, PTR, SOA};
     use tokio::net::TcpListener;
 
     use super::*;
@@ -649,6 +693,41 @@ nameserver not-an-address
         // And local development sees everything.
         let development = ask("nas.lan", Resolver::System, TargetPolicy::AllowPrivate).await;
         assert_eq!(development.unwrap().resolver, Some(server.ip()));
+    }
+
+    #[tokio::test]
+    async fn reverse_names_are_looked_up_where_they_exist() {
+        let named: IpAddr = "1.1.1.1".parse().unwrap();
+        let unnamed: IpAddr = "9.9.9.9".parse().unwrap();
+        let silent: IpAddr = "8.8.8.8".parse().unwrap();
+        let server = udp_resolver(|query| {
+            let asked = query.queries[0].name().clone();
+            match asked.to_string().as_str() {
+                "1.1.1.1.in-addr.arpa." => {
+                    let ptr = RData::PTR(PTR(name("one.one.one.one.")));
+                    vec![response_to(query, vec![Record::from_rdata(asked, 60, ptr)])]
+                }
+                "9.9.9.9.in-addr.arpa." => {
+                    let mut response = response_to(query, Vec::new());
+                    response.metadata.response_code = ResponseCode::NXDomain;
+                    vec![response]
+                }
+                _ => Vec::new(),
+            }
+        })
+        .await;
+
+        let names = reverse_names_from(
+            server,
+            &[named, unnamed, silent],
+            Duration::from_millis(200),
+        )
+        .await;
+
+        assert_eq!(
+            names,
+            HashMap::from([(named, "one.one.one.one".to_owned())])
+        );
     }
 
     #[tokio::test]

@@ -49,7 +49,7 @@ Errors are JSON: `{"error":{"type":"…","message":"…"}}`.
 | `type` | Options | Result |
 |---|---|---|
 | `ping` | `packets` (3, at most 16), `intervalMs` (500), `timeoutMs` (2000), `payloadSize` (56), `ttl` (64), `ipVersion` (`v4` or `v6`) | One entry per packet, and loss and round-trip statistics. |
-| `traceroute` | `maxHops` (30, the maximum), `queries` per hop (3, at most 5), `timeoutMs` per hop (1000, at most 1500), `ipVersion` | One entry per hop with who answered each packet and how fast, and `reached`: whether the target itself answered. |
+| `traceroute` | `maxHops` (30, the maximum), `queries` per hop (3, at most 5), `timeoutMs` per hop (1000, at most 1500), `ipVersion` | One entry per hop with who answered each packet (address and, where a reverse lookup finds one, hostname) and how fast, and `reached`: whether the target itself answered. |
 | `dns` | `queryType` (`A`; also `AAAA`, `CAA`, `CNAME`, `HTTPS`, `MX`, `NS`, `PTR`, `SOA`, `SRV`, `SVCB`, `TXT`), `resolver` (hostname or IP; the probe's system resolver if left out), `protocol` (`udp` or `tcp`), `timeoutMs` (3000, at most 5000), `ipVersion` | The response code, header flags, the answer and authority records, and how long the resolver took. |
 
 Traceroute uses ICMP echo requests. For a DNS `PTR` query the target may be
@@ -126,8 +126,7 @@ api.example.com {
 - **No TLS in the API itself.** It relies on a reverse proxy for that.
 - **In-memory state.** Measurements are kept for an hour and lost on restart,
   and only a single API instance is supported.
-- **Traceroute is ICMP only** and reports hops by address, without reverse
-  DNS names.
+- **Traceroute is ICMP only.**
 - **DNS has no DNSSEC record types** (`DNSKEY`, `DS`, `RRSIG`), no custom
   port and no trace from the root servers.
 - **Random probe selection.** Probes have no location yet, so a measurement

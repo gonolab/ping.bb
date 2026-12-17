@@ -1,5 +1,6 @@
 //! The traceroute measurement: echo requests with a growing TTL.
 
+use std::collections::HashMap;
 use std::io;
 use std::net::IpAddr;
 use std::time::Duration;
@@ -8,6 +9,7 @@ use pingbb_proto::measurement::OptionsError;
 use pingbb_proto::traceroute::{Hop, HopProbe, TracerouteOptions, TracerouteResult};
 use tokio::time::Instant;
 
+use crate::dns;
 use crate::icmp::{self, Family, Kind, Message};
 use crate::measure::{MeasureError, RECEIVE_BUFFER_LEN, millis, next_identifier};
 use crate::socket::IcmpSocket;
@@ -30,7 +32,9 @@ pub async fn measure(
 ) -> Result<TracerouteResult, MeasureError> {
     options.validate().map_err(OptionsError::from)?;
     let address = target::resolve(&options.target, options.ip_version, policy).await?;
-    let (hops, reached) = trace(address, options, policy).await?;
+    let (mut hops, reached) = trace(address, options, policy).await?;
+    let names = dns::reverse_names(&named_addresses(&hops)).await;
+    name_hops(&mut hops, &names);
 
     Ok(TracerouteResult {
         target: options.target.clone(),
@@ -113,6 +117,32 @@ async fn trace(
     Ok((hops, false))
 }
 
+/// The distinct addresses the hops name.
+fn named_addresses(hops: &[Hop]) -> Vec<IpAddr> {
+    let mut addresses: Vec<IpAddr> = hops
+        .iter()
+        .flat_map(|hop| &hop.probes)
+        .filter_map(|probe| match probe {
+            HopProbe::Reply { from, .. } | HopProbe::Unreachable { from, .. } => *from,
+            HopProbe::Timeout => None,
+        })
+        .collect();
+    addresses.sort_unstable();
+    addresses.dedup();
+    addresses
+}
+
+/// Adds the hostname to every answer whose address has one in `names`.
+fn name_hops(hops: &mut [Hop], names: &HashMap<IpAddr, String>) {
+    for probe in hops.iter_mut().flat_map(|hop| &mut hop.probes) {
+        if let HopProbe::Reply { from, hostname, .. }
+        | HopProbe::Unreachable { from, hostname, .. } = probe
+        {
+            *hostname = from.and_then(|address| names.get(&address).cloned());
+        }
+    }
+}
+
 /// Why a trace stops before `max_hops`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum End {
@@ -173,6 +203,7 @@ impl Round {
         *outcome = Some(match message.kind {
             Kind::TimeExceeded => HopProbe::Reply {
                 from: router,
+                hostname: None,
                 rtt_ms,
             },
             Kind::EchoReply => {
@@ -180,6 +211,7 @@ impl Round {
                 HopProbe::Reply {
                     // The target passed the policy when it was resolved.
                     from: Some(self.target),
+                    hostname: None,
                     rtt_ms,
                 }
             }
@@ -188,6 +220,7 @@ impl Round {
                 self.end.get_or_insert(End::Unreachable);
                 HopProbe::Unreachable {
                     from: router,
+                    hostname: None,
                     rtt_ms,
                     code,
                 }
@@ -267,11 +300,13 @@ mod tests {
                 probes: vec![
                     HopProbe::Reply {
                         from: router,
+                        hostname: None,
                         rtt_ms: 10.0
                     },
                     HopProbe::Timeout,
                     HopProbe::Reply {
                         from: router,
+                        hostname: None,
                         rtt_ms: 30.0
                     },
                 ],
@@ -305,6 +340,7 @@ mod tests {
                 HopProbe::Timeout,
                 HopProbe::Reply {
                     from: router,
+                    hostname: None,
                     rtt_ms: 5.0
                 },
                 HopProbe::Timeout,
@@ -349,6 +385,7 @@ mod tests {
             hidden,
             HopProbe::Reply {
                 from: None,
+                hostname: None,
                 rtt_ms: 0.0
             }
         );
@@ -356,6 +393,7 @@ mod tests {
             shown,
             HopProbe::Reply {
                 from: Some(ip(PRIVATE_ROUTER)),
+                hostname: None,
                 rtt_ms: 0.0
             }
         );
@@ -374,6 +412,7 @@ mod tests {
             hop.probes[0],
             HopProbe::Reply {
                 from: Some(ip(TARGET)),
+                hostname: None,
                 rtt_ms: 0.0
             }
         );
@@ -392,6 +431,7 @@ mod tests {
             hop.probes[1],
             HopProbe::Unreachable {
                 from: router,
+                hostname: None,
                 rtt_ms: 0.0,
                 code: 1
             }
@@ -410,5 +450,55 @@ mod tests {
 
             assert_eq!(round.finish(2).1, Some(End::Reached), "order {order:?}");
         }
+    }
+
+    #[test]
+    fn hops_are_given_the_names_of_their_addresses() {
+        let reply = |from: Option<&str>| HopProbe::Reply {
+            from: from.map(ip),
+            hostname: None,
+            rtt_ms: 1.0,
+        };
+        let mut hops = vec![
+            Hop {
+                ttl: 1,
+                probes: vec![reply(None), HopProbe::Timeout],
+            },
+            Hop {
+                ttl: 2,
+                probes: vec![reply(Some(PUBLIC_ROUTER)), reply(Some(PUBLIC_ROUTER))],
+            },
+            Hop {
+                ttl: 3,
+                probes: vec![
+                    reply(Some(TARGET)),
+                    HopProbe::Unreachable {
+                        from: Some(ip(PUBLIC_ROUTER)),
+                        hostname: None,
+                        rtt_ms: 1.0,
+                        code: 1,
+                    },
+                ],
+            },
+        ];
+
+        // Each address is looked up once, and anonymous hops not at all.
+        assert_eq!(named_addresses(&hops), [ip(TARGET), ip(PUBLIC_ROUTER)]);
+
+        let names = HashMap::from([(ip(PUBLIC_ROUTER), "router.example".to_owned())]);
+        name_hops(&mut hops, &names);
+
+        let hostnames: Vec<Option<&str>> = hops
+            .iter()
+            .flat_map(|hop| &hop.probes)
+            .map(|probe| match probe {
+                HopProbe::Reply { hostname, .. } | HopProbe::Unreachable { hostname, .. } => {
+                    hostname.as_deref()
+                }
+                HopProbe::Timeout => None,
+            })
+            .collect();
+        let named = Some("router.example");
+        assert_eq!(hostnames, [None, None, named, named, None, named]);
     }
 }

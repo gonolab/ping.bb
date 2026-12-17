@@ -396,18 +396,30 @@ fn print_trace(result: &TracerouteResult, options: &TracerouteOptions) {
         // `None` until a router was named; `Some(None)` after a private one.
         let mut named: Option<Option<IpAddr>> = None;
         for probe in &hop.probes {
-            let (from, rtt_ms, note) = match probe {
+            let (from, hostname, rtt_ms, note) = match probe {
                 HopProbe::Timeout => {
                     line.push_str(" *");
                     continue;
                 }
-                HopProbe::Reply { from, rtt_ms } => (*from, *rtt_ms, String::new()),
-                HopProbe::Unreachable { from, rtt_ms, code } => {
-                    (*from, *rtt_ms, format!(" !{code}"))
-                }
+                HopProbe::Reply {
+                    from,
+                    hostname,
+                    rtt_ms,
+                } => (*from, hostname, *rtt_ms, String::new()),
+                HopProbe::Unreachable {
+                    from,
+                    hostname,
+                    rtt_ms,
+                    code,
+                } => (*from, hostname, *rtt_ms, format!(" !{code}")),
             };
             if named != Some(from) {
-                line.push_str(&format!(" {}", router_name(from)));
+                match hostname {
+                    Some(hostname) => {
+                        line.push_str(&format!(" {hostname} ({})", router_name(from)))
+                    }
+                    None => line.push_str(&format!(" {}", router_name(from))),
+                }
                 named = Some(from);
             }
             line.push_str(&format!("  {rtt_ms:.3} ms{note}"));

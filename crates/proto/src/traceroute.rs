@@ -117,7 +117,8 @@ pub struct Hop {
 /// What came back for one packet.
 ///
 /// `from` is who answered. It is left out when that address is private: a
-/// probe does not reveal the layout of the network it sits in.
+/// probe does not reveal the layout of the network it sits in. `hostname` is
+/// the name a reverse lookup gave for that address, if it gave one.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "camelCase")]
 pub enum HopProbe {
@@ -127,6 +128,8 @@ pub enum HopProbe {
     Reply {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         from: Option<IpAddr>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hostname: Option<String>,
         rtt_ms: f64,
     },
     /// A router or the target answered with "destination unreachable". The
@@ -135,6 +138,8 @@ pub enum HopProbe {
     Unreachable {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         from: Option<IpAddr>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hostname: Option<String>,
         rtt_ms: f64,
         code: u8,
     },
@@ -217,14 +222,17 @@ mod tests {
             probes: vec![
                 HopProbe::Reply {
                     from: Some("192.0.2.1".parse().unwrap()),
+                    hostname: Some("router.example".into()),
                     rtt_ms: 4.2,
                 },
                 HopProbe::Reply {
                     from: None,
+                    hostname: None,
                     rtt_ms: 1.5,
                 },
                 HopProbe::Unreachable {
                     from: Some("192.0.2.9".parse().unwrap()),
+                    hostname: None,
                     rtt_ms: 7.0,
                     code: 1,
                 },
@@ -234,7 +242,7 @@ mod tests {
         let value = json!({
             "ttl": 3,
             "probes": [
-                { "status": "reply", "from": "192.0.2.1", "rttMs": 4.2 },
+                { "status": "reply", "from": "192.0.2.1", "hostname": "router.example", "rttMs": 4.2 },
                 { "status": "reply", "rttMs": 1.5 },
                 { "status": "unreachable", "from": "192.0.2.9", "rttMs": 7.0, "code": 1 },
                 { "status": "timeout" },
