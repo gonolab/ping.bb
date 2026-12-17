@@ -1,0 +1,63 @@
+# systemd unit for a ping.bb probe. See deploy/README.md for how to install it.
+
+[Unit]
+Description=ping.bb probe
+Documentation=https://github.com/pingbb/ping
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# The API this probe works for. Set your own in a drop-in:
+#
+#     systemctl edit pingbb-probe
+#
+#     [Service]
+#     Environment=PINGBB_API=wss://api.example.com
+Environment=PINGBB_API=wss://api.example.com
+
+# The probe keeps nothing on disk, so it runs as a user that exists only
+# while it does. systemd hands it a private copy of the token, which lets the
+# file itself stay readable by root alone.
+DynamicUser=yes
+LoadCredential=token:/etc/pingbb/probe-token
+
+ExecStart=/usr/local/bin/pingbb-probe run --api ${PINGBB_API} --token-file %d/token
+
+# The probe reconnects by itself; this is for when the process is gone.
+Restart=always
+RestartSec=5
+# Exit status 2 is a mistake in the configuration, which a restart would only
+# repeat.
+RestartPreventExitStatus=2
+
+# Traceroute and MTR need a raw socket on Linux. This is the one privilege
+# the probe has.
+AmbientCapabilities=CAP_NET_RAW
+CapabilityBoundingSet=CAP_NET_RAW
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectClock=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectProc=invisible
+# AF_NETLINK is how the C library looks up which address families this
+# machine has when it resolves a name.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+
+[Install]
+WantedBy=multi-user.target

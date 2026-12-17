@@ -59,7 +59,7 @@ example a change to the probe's sockets that you only ran on macOS.
   requests.
 - A new dependency needs a reason in the pull request. The probe ships as
   one small binary and runs on other people's machines.
-- When behaviour that the README describes changes, change the README with
+- When behavior that the README describes changes, change the README with
   it, including "Current limits".
 
 ## Commit messages
@@ -76,9 +76,9 @@ fix: keep the reply box open after a failed post
 | `feat:` | Something the software could not do before. |
 | `fix:` | A bug. |
 | `docs:` | Documentation only. |
-| `refactor:` | A change of structure that changes no behaviour. |
+| `refactor:` | A change of structure that changes no behavior. |
 | `test:` | Tests and what runs them, CI included. |
-| `perf:` | The same behaviour, faster or smaller. |
+| `perf:` | The same behavior, faster or smaller. |
 | `style:` | Formatting only. |
 
 The body, if there is one, says why the change was needed and anything a

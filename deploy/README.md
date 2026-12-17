@@ -1,0 +1,189 @@
+# Running ping.bb on a Linux server
+
+This sets up the API and one probe on a machine with systemd, behind nginx.
+The files next to this one are what the steps install:
+
+| File | What it is |
+|---|---|
+| `pingbb-api.service` | The API, as its own user, listening on `127.0.0.1:8080`. |
+| `pingbb-probe.service` | A probe, with the one privilege it needs. |
+| `nginx-site.conf` | An nginx site that puts the API behind HTTPS. |
+
+The steps are run as root. The two services were set up this way on Debian
+13 (arm64) with systemd 257. The nginx site has passed `nginx -t` on nginx
+1.31 but has not carried traffic yet.
+
+## Build
+
+On the server, or on a machine with the same architecture and a C library
+that is not newer than the server's:
+
+```bash
+cargo build --release --locked
+```
+
+```bash
+install -m 0755 target/release/pingbb-api target/release/pingbb-probe /usr/local/bin/
+```
+
+To see that the probe can measure from this machine before anything is
+installed, build without `--release`, give `target/debug/pingbb-probe`
+`CAP_NET_RAW` and run `scripts/smoke.sh` (see "Tests" in the README).
+
+## The API
+
+The API runs as a user of its own, which owns nothing but the database:
+
+```bash
+useradd --system --no-create-home --shell /usr/sbin/nologin pingbb
+```
+
+Its configuration is in `/etc/pingbb`, written by root and read by that
+user:
+
+```bash
+install -d -m 0750 -o root -g pingbb /etc/pingbb
+```
+
+```bash
+install -m 0640 -o root -g pingbb /dev/null /etc/pingbb/tokens.txt
+```
+
+```bash
+install -m 0640 -o root -g pingbb /dev/null /etc/pingbb/blocklist.txt
+```
+
+```bash
+echo '{}' | install -m 0640 -o root -g pingbb /dev/stdin /etc/pingbb/locations.json
+```
+
+Create a token for the probe and one for yourself:
+
+```bash
+pingbb-api token probe sanjose-1
+```
+
+```bash
+pingbb-api token client me
+```
+
+Each prints the token, which is shown once, and a line to add to
+`/etc/pingbb/tokens.txt`. Say where the probe is in
+`/etc/pingbb/locations.json`, under the name of its token:
+
+```json
+{ "sanjose-1": { "country": "US", "city": "San Jose", "asn": 64500, "network": "Example Cloud" } }
+```
+
+Then install and start the service:
+
+```bash
+install -m 0644 deploy/pingbb-api.service /etc/systemd/system/
+```
+
+```bash
+systemctl daemon-reload && systemctl enable --now pingbb-api
+```
+
+```bash
+journalctl -u pingbb-api -n 20
+```
+
+The unit starts the API with tokens required. To open the web page to
+everyone, give it `--anonymous` in a drop-in and restart it; see "Rate
+limits" in the README for what callers without a token may do:
+
+```bash
+systemctl edit pingbb-api
+```
+
+```ini
+[Service]
+Environment=PINGBB_API_OPTIONS=--anonymous
+```
+
+The tokens and locations files are read at startup, so
+`systemctl restart pingbb-api` after changing them; the blocklist is picked
+up by itself.
+
+## nginx
+
+`nginx-site.conf` is a whole site: copy it to where your nginx keeps its
+sites, put in your name and certificate, test and reload:
+
+```bash
+nginx -t && nginx -s reload
+```
+
+If the site already exists, for example because a hosting panel made it, the
+`location /` block is the part to add. Where the site has locations of its
+own that match by regular expression, as panels like to add for `.js` and
+`.css` files, write `location ^~ /` instead: without the `^~` those would
+answer for the web page's own files.
+
+Check it from another machine:
+
+```bash
+curl -s https://api.example.com/v1/limits -H "Authorization: Bearer $PINGBB_TOKEN"
+```
+
+The API listens on `127.0.0.1` because it believes `X-Forwarded-For`. That
+is only as good as the machine: anything else on it that can connect to
+port 8080 can claim any address.
+
+## The probe
+
+The probe's token goes into a file only root can read; systemd passes the
+service a copy:
+
+```bash
+install -m 0600 /dev/null /etc/pingbb/probe-token
+```
+
+Put the token into it, then install the service and tell it where the API
+is:
+
+```bash
+install -m 0644 deploy/pingbb-probe.service /etc/systemd/system/
+```
+
+```bash
+systemctl edit pingbb-probe
+```
+
+```ini
+[Service]
+Environment=PINGBB_API=wss://api.example.com
+```
+
+```bash
+systemctl daemon-reload && systemctl enable --now pingbb-probe
+```
+
+```bash
+journalctl -u pingbb-probe -n 20
+```
+
+A probe on the API's own machine can use `ws://127.0.0.1:8080` instead and
+does not depend on nginx then. A probe on another machine needs only
+`/usr/local/bin/pingbb-probe`, its token and this unit.
+
+## Updating
+
+Build, install the binaries over the old ones, and restart:
+
+```bash
+systemctl restart pingbb-api pingbb-probe
+```
+
+Stopping the API fails the tests that are running at that moment; finished
+measurements and used allowances are kept (see "Storage" in the README).
+Probes reconnect by themselves.
+
+## Backup
+
+Everything worth keeping is `/etc/pingbb` and the database:
+
+```bash
+sqlite3 /var/lib/pingbb/api.db ".backup /root/pingbb-api.db"
+```

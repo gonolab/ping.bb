@@ -343,6 +343,9 @@ Caddy puts the client's address in `X-Forwarded-For`; start the API with
 `--client-ip-header X-Forwarded-For` so that callers without a token are
 told apart (see "Rate limits").
 
+[deploy/](deploy/README.md) has systemd units for the API and a probe and an
+nginx site, with the steps to set them up on a Linux server.
+
 ### Current limits
 
 - **Rate limits have gaps.** Reading is not limited, only creating
@@ -428,7 +431,8 @@ raw socket.
 - **macOS**: works without privileges.
 - **Linux**: either allow datagram ICMP sockets for the probe's group
   (`sysctl net.ipv4.ping_group_range="0 2147483647"`), or grant the binary
-  `CAP_NET_RAW` (`setcap cap_net_raw+ep pingbb-probe`).
+  `CAP_NET_RAW` (`setcap cap_net_raw+ep pingbb-probe`). The systemd unit in
+  [deploy/](deploy/README.md) grants it to the service instead.
 
 On Linux datagram sockets, ICMP errors (destination unreachable, time
 exceeded) are not delivered to the probe. Ping reports those packets as

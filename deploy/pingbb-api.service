@@ -1,0 +1,71 @@
+# systemd unit for the ping.bb API. See deploy/README.md for how to install it.
+
+[Unit]
+Description=ping.bb API
+Documentation=https://github.com/pingbb/ping
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=pingbb
+Group=pingbb
+
+# /var/lib/pingbb, made by systemd and owned by the service user. The
+# database holds the addresses of anonymous callers, so nobody else reads it.
+StateDirectory=pingbb
+StateDirectoryMode=0700
+UMask=0077
+
+# Options to add to the command below, for example to let callers in without
+# a token. Set your own in a drop-in:
+#
+#     systemctl edit pingbb-api
+#
+#     [Service]
+#     Environment=PINGBB_API_OPTIONS=--anonymous
+Environment=PINGBB_API_OPTIONS=
+
+# The API speaks plain HTTP and trusts X-Forwarded-For, so it listens on this
+# machine only, behind the reverse proxy that sets the header.
+ExecStart=/usr/local/bin/pingbb-api \
+    --listen 127.0.0.1:8080 \
+    --tokens /etc/pingbb/tokens.txt \
+    --locations /etc/pingbb/locations.json \
+    --blocklist /etc/pingbb/blocklist.txt \
+    --database /var/lib/pingbb/api.db \
+    --client-ip-header X-Forwarded-For \
+    $PINGBB_API_OPTIONS
+
+Restart=on-failure
+RestartSec=2
+# Exit status 2 is a mistake in the configuration, which a restart would only
+# repeat.
+RestartPreventExitStatus=2
+
+# The API needs the network, its configuration and its database, and nothing
+# else of the machine.
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectClock=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectProc=invisible
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+
+[Install]
+WantedBy=multi-user.target
