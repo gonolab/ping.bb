@@ -9,13 +9,14 @@ use std::time::Duration;
 
 use axum::http::HeaderName;
 
+use pingbb_proto::blocklist::Blocklist;
 use pingbb_proto::location::LocationFilter;
 use pingbb_proto::measurement::{
     Measurement, MeasurementCreated, MeasurementRequest, MeasurementStatus, ProbeInfo, ProbeReport,
     TestState,
 };
 use pingbb_proto::wire::ApiMessage;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 use uuid::Uuid;
 
@@ -72,6 +73,17 @@ pub enum CreateError {
     /// one.
     NoProbes,
     Refused(Refusal),
+    Blocked(BlockedTarget),
+}
+
+/// A name or address in a request that the blocklist keeps from being
+/// measured.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlockedTarget {
+    /// As the request spells it.
+    pub host: String,
+    /// The entry of the list that covers it.
+    pub entry: String,
 }
 
 #[derive(Clone)]
@@ -85,6 +97,8 @@ struct Inner {
     probes: Mutex<HashMap<String, ConnectedProbe>>,
     measurements: Mutex<Store>,
     limiter: Mutex<Limiter>,
+    /// A channel so that the probes' connections hear of a new list.
+    blocklist: watch::Sender<Arc<Blocklist>>,
 }
 
 struct ConnectedProbe {
@@ -155,7 +169,39 @@ impl AppState {
             probes: Mutex::default(),
             measurements: Mutex::default(),
             limiter,
+            blocklist: watch::Sender::default(),
         }))
+    }
+
+    /// Replaces the targets that must not be measured, here and at every
+    /// connected probe. Returns whether the list differs from the one before.
+    ///
+    /// Measurements already handed out are not called back.
+    pub fn set_blocklist(&self, blocklist: Blocklist) -> bool {
+        self.0.blocklist.send_if_modified(|current| {
+            let changed = **current != blocklist;
+            if changed {
+                *current = Arc::new(blocklist);
+            }
+            changed
+        })
+    }
+
+    /// The blocklist as it is now and, through the receiver, as it changes.
+    pub(crate) fn watch_blocklist(&self) -> watch::Receiver<Arc<Blocklist>> {
+        self.0.blocklist.subscribe()
+    }
+
+    /// The first name or address in `request` that must not be measured.
+    fn blocked(&self, request: &MeasurementRequest) -> Option<BlockedTarget> {
+        let blocklist = self.0.blocklist.borrow();
+        request.hosts().into_iter().find_map(|host| {
+            let entry = blocklist.blocking(host)?;
+            Some(BlockedTarget {
+                host: host.to_owned(),
+                entry,
+            })
+        })
     }
 
     pub(crate) fn auth(&self) -> &Auth {
@@ -266,6 +312,9 @@ impl AppState {
     /// The measurement costs `caller` one test per chosen probe and is
     /// refused as a whole if that breaks a limit; see [`crate::limits`]. On
     /// success, returns what the caller has left as well.
+    ///
+    /// A measurement that names a target on the blocklist is refused before
+    /// anything else, and costs nothing.
     pub fn create_measurement(
         &self,
         caller: &Caller,
@@ -273,6 +322,10 @@ impl AppState {
         limit: Option<u16>,
         locations: &[LocationFilter],
     ) -> Result<(MeasurementCreated, Quota), CreateError> {
+        if let Some(blocked) = self.blocked(&request) {
+            return Err(CreateError::Blocked(blocked));
+        }
+
         let chosen: Vec<(ProbeInfo, mpsc::Sender<ApiMessage>)> = {
             let probes = self.probes();
             let connected: Vec<&ConnectedProbe> = probes.values().collect();

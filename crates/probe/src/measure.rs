@@ -6,10 +6,10 @@ use std::time::Duration;
 
 use pingbb_proto::measurement::OptionsError;
 
+use crate::admission::Refused;
 use crate::dns::DnsError;
 use crate::http::HttpError;
 use crate::target::TargetError;
-use crate::throttle::Throttled;
 
 /// Large enough for the biggest reply we can provoke plus its IP header.
 pub const RECEIVE_BUFFER_LEN: usize = 2048;
@@ -21,7 +21,7 @@ pub enum MeasureError {
     #[error(transparent)]
     Target(#[from] TargetError),
     #[error(transparent)]
-    Throttled(#[from] Throttled),
+    Refused(#[from] Refused),
     #[error("ICMP socket: {0}")]
     Socket(#[from] io::Error),
     #[error(transparent)]

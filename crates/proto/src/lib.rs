@@ -3,6 +3,7 @@
 //! Everything here is part of the wire format, so field names and limits are
 //! a compatibility contract between components.
 
+pub mod blocklist;
 pub mod dns;
 pub mod http;
 pub mod location;

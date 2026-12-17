@@ -12,6 +12,7 @@ use pingbb_api::auth::{NewToken, TokenSet};
 use pingbb_api::limits::Limits;
 use pingbb_api::locations::ProbeLocations;
 use pingbb_api::{AppState, Auth, Config, router};
+use pingbb_proto::blocklist::Blocklist;
 use pingbb_proto::rate::Rate;
 use serde_json::{Value, json};
 use tokio::net::{TcpListener, TcpStream};
@@ -22,6 +23,8 @@ use tower::ServiceExt;
 
 struct TestApi {
     app: Router,
+    /// For what an operator changes while the API runs.
+    state: AppState,
     address: SocketAddr,
     /// Sent with every request and probe connection unless a test says
     /// otherwise. `None` when the API runs without authentication.
@@ -89,9 +92,7 @@ impl TestApi {
         let mut probes = Vec::new();
         for token in &tokens {
             let mut probe = api.open_socket_as(Some(&token.secret)).await.unwrap();
-            probe
-                .send(json!({ "type": "hello", "protocol": 1, "version": "0.0.0-test" }))
-                .await;
+            probe.say_hello().await;
             probes.push(probe);
         }
         api.wait_for_probes(names.len()).await;
@@ -108,7 +109,7 @@ impl TestApi {
         client_token: Option<String>,
         probe_token: Option<String>,
     ) -> Self {
-        let app = router(state);
+        let app = router(state.clone());
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let served = app
@@ -117,6 +118,7 @@ impl TestApi {
         tokio::spawn(async move { axum::serve(listener, served).await.unwrap() });
         Self {
             app,
+            state,
             address,
             client_token,
             probe_token,
@@ -196,9 +198,7 @@ impl TestApi {
     /// Connects a stand-in probe and waits until the API lists it.
     async fn connect_probe(&self) -> FakeProbe {
         let mut probe = self.open_socket().await;
-        probe
-            .send(json!({ "type": "hello", "protocol": 1, "version": "0.0.0-test" }))
-            .await;
+        probe.say_hello().await;
         self.wait_for_probes(1).await;
         probe
     }
@@ -254,6 +254,16 @@ impl FakeProbe {
             .unwrap();
     }
 
+    /// Opens the session and returns the API's answer: the addresses that
+    /// must not be measured.
+    async fn say_hello(&mut self) -> Value {
+        self.send(json!({ "type": "hello", "protocol": 1, "version": "0.0.0-test" }))
+            .await;
+        let blocklist = self.receive().await;
+        assert_eq!(blocklist["type"], "blocklist", "{blocklist}");
+        blocklist
+    }
+
     /// The next JSON message from the API, skipping its heartbeat pings.
     async fn receive(&mut self) -> Value {
         loop {
@@ -265,13 +275,23 @@ impl FakeProbe {
         }
     }
 
-    /// The close reason the API gives, skipping anything sent before it.
-    /// Asserts that the API sends nothing for a moment.
+    /// Asserts that the API sends nothing for a moment, heartbeat pings
+    /// aside.
     async fn expect_silence(&mut self) {
-        let waited = tokio::time::timeout(Duration::from_millis(100), self.socket.next()).await;
-        assert!(waited.is_err(), "the probe was sent {waited:?}");
+        let quiet = tokio::time::sleep(Duration::from_millis(100));
+        tokio::pin!(quiet);
+        loop {
+            tokio::select! {
+                () = &mut quiet => return,
+                message = self.socket.next() => match message {
+                    Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                    other => panic!("the probe was sent {other:?}"),
+                },
+            }
+        }
     }
 
+    /// The close reason the API gives, skipping anything sent before it.
     async fn close_reason(&mut self) -> String {
         loop {
             match self.socket.next().await {
@@ -607,8 +627,7 @@ async fn a_reconnecting_probe_replaces_its_old_connection() {
     // The same token connects again, as after a network change the API has
     // not noticed yet.
     let mut new = api.open_socket().await;
-    new.send(json!({ "type": "hello", "protocol": 1, "version": "0.0.0-test" }))
-        .await;
+    new.say_hello().await;
 
     assert_eq!(
         old.close_reason().await,
@@ -1381,4 +1400,135 @@ async fn a_request_body_larger_than_any_measurement_is_refused() {
 
     assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
     assert_eq!(body["error"]["type"], "too_large");
+}
+
+fn blocklist(text: &str) -> Blocklist {
+    Blocklist::parse(text).unwrap()
+}
+
+#[tokio::test]
+async fn a_measurement_that_names_a_blocked_target_is_refused() {
+    let api = TestApi::start_with_tokens().await;
+    let mut probe = api.connect_probe().await;
+    api.state
+        .set_blocklist(blocklist("example.com\n192.0.2.0/24\n"));
+    // The probe hears of the list; see the test of that below.
+    probe.receive().await;
+
+    for (request, named) in [
+        (
+            json!({ "type": "ping", "target": "example.com" }),
+            "example.com",
+        ),
+        (
+            json!({ "type": "traceroute", "target": "WWW.Example.com." }),
+            "WWW.Example.com.",
+        ),
+        (json!({ "type": "mtr", "target": "192.0.2.9" }), "192.0.2.9"),
+        (
+            json!({ "type": "http", "target": "::ffff:192.0.2.9" }),
+            "::ffff:192.0.2.9",
+        ),
+        // A site asked for by name at an address that is not listed.
+        (
+            json!({ "type": "http", "target": "198.51.100.1", "host": "example.com" }),
+            "example.com",
+        ),
+        // The name a DNS measurement asks about, and the resolver it asks.
+        (
+            json!({ "type": "dns", "target": "mail.example.com" }),
+            "mail.example.com",
+        ),
+        (
+            json!({ "type": "dns", "target": "ping.bb", "resolver": "192.0.2.53" }),
+            "192.0.2.53",
+        ),
+    ] {
+        let (status, body) = api.create(request.clone()).await;
+
+        assert_eq!(status, StatusCode::FORBIDDEN, "for {request}");
+        assert_eq!(body["error"]["type"], "target_blocked", "for {request}");
+        assert_eq!(
+            body["error"]["message"],
+            format!("{named} is on the list of targets this service does not measure"),
+        );
+    }
+    probe.expect_silence().await;
+
+    // None of it was charged for, and other targets are measured as before.
+    let (_status, limits) = api.get("/v1/limits").await;
+    assert_eq!(limits["remaining"], 1000);
+    for target in ["example.org", "notexample.com", "192.0.3.9"] {
+        let (status, _created) = api
+            .create(json!({ "type": "ping", "target": target }))
+            .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "for {target}");
+        assert_eq!(probe.receive().await["request"]["target"], target);
+    }
+}
+
+#[tokio::test]
+async fn a_blocked_target_is_refused_as_such_even_without_probes() {
+    let api = TestApi::start().await;
+    api.state.set_blocklist(blocklist("example.com\n"));
+
+    let (status, body) = api
+        .create(json!({ "type": "ping", "target": "example.com" }))
+        .await;
+
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["error"]["type"], "target_blocked");
+}
+
+#[tokio::test]
+async fn a_probe_is_told_the_blocked_addresses_when_it_connects_and_when_they_change() {
+    let api = TestApi::start().await;
+    api.state
+        .set_blocklist(blocklist("example.com\n192.0.2.0/24\n"));
+
+    // Only the addresses: the names never reach a probe in a request.
+    let mut probe = api.open_socket().await;
+    assert_eq!(
+        probe.say_hello().await,
+        json!({ "type": "blocklist", "networks": ["192.0.2.0/24"] })
+    );
+    api.wait_for_probes(1).await;
+
+    let changed = api
+        .state
+        .set_blocklist(blocklist("192.0.2.0/24\n2001:db8:1::/48\n198.51.100.7\n"));
+    assert!(changed);
+    assert_eq!(
+        probe.receive().await,
+        json!({
+            "type": "blocklist",
+            "networks": ["192.0.2.0/24", "2001:db8:1::/48", "198.51.100.7"],
+        })
+    );
+
+    // The same list again is no news, however the file words it.
+    let changed = api.state.set_blocklist(blocklist(
+        "# Asked in May.\n192.0.2.0/24\n2001:DB8:1::/48\n\n198.51.100.7 # a single host\n",
+    ));
+    assert!(!changed);
+    probe.expect_silence().await;
+
+    // An emptied list is: the probe must stop refusing.
+    api.state.set_blocklist(Blocklist::default());
+    assert_eq!(
+        probe.receive().await,
+        json!({ "type": "blocklist", "networks": [] })
+    );
+}
+
+#[tokio::test]
+async fn a_probe_is_told_of_an_empty_blocklist_too() {
+    let api = TestApi::start().await;
+    let mut probe = api.open_socket().await;
+
+    // So that a probe that reconnects drops what an earlier session told it.
+    assert_eq!(
+        probe.say_hello().await,
+        json!({ "type": "blocklist", "networks": [] })
+    );
 }

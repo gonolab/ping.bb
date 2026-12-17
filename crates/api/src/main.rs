@@ -6,6 +6,7 @@ use std::process::ExitCode;
 use axum::http::HeaderName;
 use clap::{Args, Parser, Subcommand};
 use pingbb_api::auth::{NewToken, Role, TokenSet, validate_name};
+use pingbb_api::blocklist::BlocklistFile;
 use pingbb_api::limits::Limits;
 use pingbb_api::locations::ProbeLocations;
 use pingbb_api::{AppState, Auth, Config, router};
@@ -50,6 +51,12 @@ struct ServeArgs {
     /// only ask for probes by location if their location is listed here
     #[arg(long, value_name = "FILE")]
     locations: Option<PathBuf>,
+
+    /// File listing the targets that must not be measured, one hostname, IP
+    /// address or network ('192.0.2.0/24') per line. A hostname covers every
+    /// name under it. The file is read again whenever it changes
+    #[arg(long, value_name = "FILE")]
+    blocklist: Option<PathBuf>,
 
     /// Let clients create measurements without a token, each address at the
     /// --anonymous-limit. This is what opens the web page to everyone
@@ -132,6 +139,21 @@ async fn main() -> ExitCode {
         None => ProbeLocations::default(),
     };
 
+    let blocklist = match &cli.serve.blocklist {
+        Some(path) => match BlocklistFile::open(path) {
+            Ok((file, list)) => {
+                let (names, networks) = (list.domain_count(), list.networks().len());
+                info!(names, networks, "blocklist loaded");
+                Some((file, list))
+            }
+            Err(problem) => {
+                eprintln!("pingbb-api: {}: {problem}", path.display());
+                return ExitCode::from(2);
+            }
+        },
+        None => None,
+    };
+
     let serve_args = &cli.serve;
     let config = Config {
         limits: Limits {
@@ -146,7 +168,13 @@ async fn main() -> ExitCode {
     };
     describe_limits(&config, serve_args);
 
-    match serve(cli.serve.listen, config, auth, locations).await {
+    let state = AppState::with_locations(config, auth, locations);
+    if let Some((file, list)) = blocklist {
+        state.set_blocklist(list);
+        file.follow(state.clone());
+    }
+
+    match serve(cli.serve.listen, state).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("pingbb-api: {error}");
@@ -241,13 +269,7 @@ fn describe_limits(config: &Config, args: &ServeArgs) {
     }
 }
 
-async fn serve(
-    listen: SocketAddr,
-    config: Config,
-    auth: Auth,
-    locations: ProbeLocations,
-) -> io::Result<()> {
-    let state = AppState::with_locations(config, auth, locations);
+async fn serve(listen: SocketAddr, state: AppState) -> io::Result<()> {
     state.spawn_sweeper();
 
     let listener = TcpListener::bind(listen).await?;

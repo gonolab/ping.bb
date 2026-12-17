@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::{Sink, SinkExt, StreamExt};
+use pingbb_proto::blocklist::Blocklist;
 use pingbb_proto::measurement::{MeasurementRequest, MeasurementResult, TestState};
 use pingbb_proto::wire::{
     ApiMessage, HEARTBEAT_INTERVAL, HEARTBEAT_TIMEOUT, PROBE_WS_PATH, PROTOCOL_VERSION,
@@ -20,6 +21,7 @@ use tokio_tungstenite::tungstenite::http::header::AUTHORIZATION;
 use tokio_tungstenite::tungstenite::http::{HeaderValue, StatusCode, Uri};
 use tokio_tungstenite::tungstenite::{self, Message};
 
+use crate::admission::Admission;
 use crate::target::TargetPolicy;
 use crate::throttle::Throttle;
 use crate::{dns, http, mtr, ping, traceroute};
@@ -48,7 +50,7 @@ pub struct AgentConfig {
     policy: TargetPolicy,
     /// Kept across reconnects, so that dropping the connection does not
     /// reset the counts.
-    throttle: Arc<Throttle>,
+    admission: Arc<Admission>,
 }
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
@@ -119,7 +121,9 @@ impl AgentConfig {
             authorization,
             tls,
             policy,
-            throttle: Arc::new(Throttle::per_minute(TESTS_PER_ADDRESS_PER_MINUTE)),
+            admission: Arc::new(Admission::new(Throttle::per_minute(
+                TESTS_PER_ADDRESS_PER_MINUTE,
+            ))),
         })
     }
 }
@@ -228,8 +232,17 @@ async fn session(config: &AgentConfig) -> Result<Infallible, SessionEnd> {
                 match message {
                     Message::Text(text) => match serde_json::from_str(text.as_str()) {
                         Ok(ApiMessage::Measure { measurement_id, request }) => {
-                            let throttle = Arc::clone(&config.throttle);
-                            spawn_test(measurement_id, request, config.policy, throttle, &slots, &reports);
+                            let admission = Arc::clone(&config.admission);
+                            spawn_test(measurement_id, request, config.policy, admission, &slots, &reports);
+                        }
+                        Ok(ApiMessage::Blocklist { networks }) => {
+                            let count = networks.len();
+                            if config.admission.set_blocklist(Blocklist::from_networks(networks)) {
+                                eprintln!(
+                                    "pingbb-probe: addresses and networks the API says not to \
+                                     measure: {count}"
+                                );
+                            }
                         }
                         // A newer API may ask for a measurement this probe
                         // does not know. Saying so beats letting it time out.
@@ -267,7 +280,7 @@ fn spawn_test(
     measurement_id: String,
     request: MeasurementRequest,
     policy: TargetPolicy,
-    throttle: Arc<Throttle>,
+    admission: Arc<Admission>,
     slots: &Arc<Semaphore>,
     reports: &mpsc::Sender<ProbeMessage>,
 ) {
@@ -276,7 +289,7 @@ fn spawn_test(
     tokio::spawn(async move {
         let state = match slot {
             // The slot is held until the test is over.
-            Ok(_slot) => run_test(&request, policy, &throttle).await,
+            Ok(_slot) => run_test(&request, policy, &admission).await,
             Err(_) => TestState::Failed {
                 error: "the probe is busy".to_owned(),
             },
@@ -309,22 +322,22 @@ fn unknown_measurement(text: &str) -> Option<ProbeMessage> {
 async fn run_test(
     request: &MeasurementRequest,
     policy: TargetPolicy,
-    throttle: &Throttle,
+    admission: &Admission,
 ) -> TestState {
     let outcome = match request {
-        MeasurementRequest::Ping(options) => ping::measure(options, policy, throttle)
+        MeasurementRequest::Ping(options) => ping::measure(options, policy, admission)
             .await
             .map(MeasurementResult::Ping),
-        MeasurementRequest::Traceroute(options) => traceroute::measure(options, policy, throttle)
+        MeasurementRequest::Traceroute(options) => traceroute::measure(options, policy, admission)
             .await
             .map(MeasurementResult::Traceroute),
-        MeasurementRequest::Dns(options) => dns::measure(options, policy, throttle)
+        MeasurementRequest::Dns(options) => dns::measure(options, policy, admission)
             .await
             .map(MeasurementResult::Dns),
-        MeasurementRequest::Http(options) => http::measure(options, policy, throttle)
+        MeasurementRequest::Http(options) => http::measure(options, policy, admission)
             .await
             .map(|result| MeasurementResult::Http(Box::new(result))),
-        MeasurementRequest::Mtr(options) => mtr::measure(options, policy, throttle)
+        MeasurementRequest::Mtr(options) => mtr::measure(options, policy, admission)
             .await
             .map(MeasurementResult::Mtr),
     };
@@ -560,7 +573,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_address_measured_too_often_is_refused_whatever_it_is_called() {
-        let throttle = Throttle::per_minute(1);
+        let admission = Admission::new(Throttle::per_minute(1));
         let ping = |target: &str| {
             let request =
                 json!({ "type": "ping", "target": target, "packets": 1, "timeoutMs": 500 });
@@ -569,10 +582,10 @@ mod tests {
 
         // Whether this ping works depends on the machine's ICMP permissions;
         // it counts either way.
-        run_test(&ping("127.0.0.1"), TargetPolicy::AllowPrivate, &throttle).await;
+        run_test(&ping("127.0.0.1"), TargetPolicy::AllowPrivate, &admission).await;
 
         // The same address under another name.
-        let again = run_test(&ping("localhost"), TargetPolicy::AllowPrivate, &throttle).await;
+        let again = run_test(&ping("localhost"), TargetPolicy::AllowPrivate, &admission).await;
         let TestState::Failed { error } = again else {
             panic!("expected a refusal, got {again:?}");
         };
@@ -583,14 +596,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_api_says_which_addresses_a_session_must_not_measure() {
+        let server = TlsServer::start().await;
+        let config = server.agent_config(server.roots.clone());
+
+        // Plays an API that blocks this machine's own addresses, then asks
+        // for them by name: only the probe can tell where the name leads.
+        let api = async {
+            let (tcp, _peer) = server.listener.accept().await.unwrap();
+            let tls = server.acceptor.accept(tcp).await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(tls).await.unwrap();
+            assert_eq!(next_json(&mut socket).await["type"], "hello");
+
+            let mut ask = async |message: Value| {
+                socket
+                    .send(Message::text(message.to_string()))
+                    .await
+                    .unwrap();
+            };
+            ask(json!({ "type": "blocklist", "networks": ["127.0.0.0/8", "::1"] })).await;
+            ask(json!({
+                "type": "measure",
+                "measurementId": "m1",
+                "request": { "type": "ping", "target": "localhost", "packets": 1, "timeoutMs": 500 },
+            }))
+            .await;
+
+            let report = next_json(&mut socket).await;
+            assert_eq!(report["measurementId"], "m1");
+            assert_eq!(report["state"]["status"], "failed", "{report}");
+            let error = report["state"]["error"].as_str().unwrap();
+            assert!(
+                error.ends_with(" is on the list of addresses this service does not measure"),
+                "{error}"
+            );
+        };
+
+        let (_, session) = tokio::time::timeout(Duration::from_secs(20), async {
+            tokio::join!(api, session(&config))
+        })
+        .await
+        .expect("the session should end once the server hangs up");
+        let Err(_end) = session;
+
+        // The list outlives the session, as the counts do.
+        let address: IpAddr = "127.0.0.1".parse().unwrap();
+        assert!(config.admission.admit(address).is_err());
+    }
+
+    #[tokio::test]
     async fn a_refused_target_does_not_use_up_the_allowance_of_its_address() {
-        let throttle = Throttle::per_minute(1);
+        let admission = Admission::new(Throttle::per_minute(1));
         let request =
             json!({ "type": "ping", "target": "127.0.0.1", "packets": 1, "timeoutMs": 500 });
         let request: MeasurementRequest = serde_json::from_value(request).unwrap();
 
         for _ in 0..3 {
-            let refused = run_test(&request, TargetPolicy::PublicOnly, &throttle).await;
+            let refused = run_test(&request, TargetPolicy::PublicOnly, &admission).await;
             let TestState::Failed { error } = refused else {
                 panic!("expected a refusal, got {refused:?}");
             };

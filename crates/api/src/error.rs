@@ -25,6 +25,8 @@ pub enum ApiError {
     NoProbes,
     /// The measurement breaks a rate limit.
     RateLimited(Refusal),
+    /// The measurement names this target, which is on the blocklist.
+    TargetBlocked(String),
 }
 
 /// Headers that tell a caller where it stands with its allowance, named as
@@ -128,6 +130,11 @@ impl IntoResponse for ApiError {
                 StatusCode::FORBIDDEN,
                 "forbidden",
                 "this token is not allowed to do that".to_owned(),
+            ),
+            Self::TargetBlocked(host) => (
+                StatusCode::FORBIDDEN,
+                "target_blocked",
+                format!("{host} is on the list of targets this service does not measure"),
             ),
             Self::TooLarge => (
                 StatusCode::PAYLOAD_TOO_LARGE,

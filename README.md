@@ -188,6 +188,41 @@ Every measurement is logged with who created it, its type, its target and
 the number of probes, so that a complaint about traffic from a probe can be
 traced. For callers without a token, "who" is their address.
 
+### Blocklist
+
+Whoever asks not to be measured goes into the blocklist, a text file with
+one hostname, IP address or network per line:
+
+```text
+# Asked on 2026-12-01 not to be measured.
+example.com        # the name and every name under it
+192.0.2.0/24
+2001:db8:1::/48
+198.51.100.7
+```
+
+```bash
+cargo run -p pingbb-api -- --tokens tokens.txt --blocklist blocklist.txt
+```
+
+- A measurement that names a listed target is answered `403` with the error
+  type `target_blocked`, whoever asks, and costs nothing. Every name and
+  address in the request counts: the target, the `resolver` and the queried
+  name of a DNS measurement, and the `host` of an HTTP measurement.
+- A hostname covers every name under it, so `example.com` also blocks
+  `www.example.com`. It does not cover the addresses behind it: list those
+  as well if they must not be measured under another name.
+- Listed addresses are also refused by the probes. A name that is not
+  listed can lead to an address that is, and only the probe sees the
+  address behind a name. The API sends the addresses and networks to every
+  probe when it connects and whenever the list changes; the test of a probe
+  that resolves a target to one of them fails with a message saying so.
+  The names stay with the API.
+- The file is read again within five seconds of a change, with no restart.
+  If it then holds a mistake, or is gone, the API logs that and keeps the
+  list it had. At startup a file that cannot be used stops the API instead.
+- Measurements already handed to the probes are not called back.
+
 ### Probe locations
 
 The API learns where a probe is from a locations file, a JSON object with one
@@ -277,8 +312,12 @@ told apart (see "Rate limits").
   measurements; a reverse proxy can limit requests as such. Every test costs
   the same, whether it is one ping or an MTR of 16 rounds. The API counts a
   target by the name it is given, so many names for one address are only
-  caught by the probes' own cap. And there is no list of targets that must
-  not be measured, for those who ask to be left alone.
+  caught by the probes' own cap.
+- **The blocklist only knows what it is told.** Listing a name does not
+  list the addresses behind it. A traceroute to somewhere else still names
+  the routers of a listed network it passes through. And whoever runs a
+  probe sees the listed addresses and networks, which will include
+  strangers once probes are open to the public.
 - **Limits are lost on restart**, like everything else the API remembers,
   and every client token has the same allowance.
 - **No TLS in the API itself.** It relies on a reverse proxy for that.
@@ -313,6 +352,8 @@ pingbb-probe run --api wss://api.example.com --token-file /etc/pingbb/token
 - The probe runs at most 8 tests at once and measures one address at most 30
   times a minute, whatever the API asks. The traffic leaves from the network
   of whoever hosts the probe, so these caps do not depend on the API.
+- The probe does not measure the addresses on the API's blocklist (see
+  "Blocklist"). The one-off commands below do not know that list.
 
 `ping`, `traceroute`, `mtr`, `dns` and `http` run one measurement from the
 command line and need no API:

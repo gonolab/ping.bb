@@ -35,9 +35,9 @@ use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 use x509_parser::extensions::GeneralName;
 
+use crate::admission::Admission;
 use crate::measure::{MeasureError, millis};
 use crate::target::{self, TargetPolicy};
-use crate::throttle::Throttle;
 
 const USER_AGENT_VALUE: &str = concat!("pingbb-probe/", env!("CARGO_PKG_VERSION"));
 /// A response whose status line and headers are larger than this is refused.
@@ -102,7 +102,7 @@ impl Deadline {
 pub async fn measure(
     options: &HttpOptions,
     policy: TargetPolicy,
-    throttle: &Throttle,
+    admission: &Admission,
 ) -> Result<HttpResult, MeasureError> {
     options.validate().map_err(OptionsError::from)?;
     let started = Instant::now();
@@ -114,7 +114,7 @@ pub async fn measure(
         .await
         .map_err(MeasureError::from)??;
     let dns = started.elapsed();
-    throttle.admit(address)?;
+    admission.admit(address)?;
 
     // The request goes to the address that passed the policy, whatever the
     // name would resolve to a moment later.

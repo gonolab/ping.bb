@@ -63,6 +63,25 @@ impl MeasurementRequest {
         }
     }
 
+    /// Every name and address the request mentions, as it spells them: all
+    /// that the blocklist has to be asked about.
+    ///
+    /// The name a DNS measurement asks for counts as well. The probe sends
+    /// nothing there itself, but the resolver it asks does, on its behalf.
+    pub fn hosts(&self) -> Vec<&str> {
+        let (target, other) = match self {
+            Self::Ping(options) => (&options.target, None),
+            Self::Traceroute(options) => (&options.target, None),
+            Self::Dns(options) => (&options.target, options.resolver.as_ref()),
+            Self::Http(options) => (&options.target, options.host.as_ref()),
+            Self::Mtr(options) => (&options.target, None),
+        };
+        std::iter::once(target)
+            .chain(other)
+            .map(String::as_str)
+            .collect()
+    }
+
     /// Who the measurement sends traffic to, in the one spelling every
     /// request for the same host shares. The API counts measurements per
     /// target by this.
@@ -226,6 +245,35 @@ mod tests {
         assert_eq!(
             aim(json!({ "type": "dns", "target": "ping.bb" })),
             "ping.bb"
+        );
+    }
+
+    #[test]
+    fn a_request_mentions_its_target_and_whatever_else_it_names() {
+        let hosts = |body: serde_json::Value| -> Vec<String> {
+            let request: MeasurementRequest = serde_json::from_value(body).unwrap();
+            request.hosts().into_iter().map(str::to_owned).collect()
+        };
+
+        assert_eq!(
+            hosts(json!({ "type": "ping", "target": "ping.bb" })),
+            ["ping.bb"]
+        );
+        assert_eq!(
+            hosts(json!({ "type": "mtr", "target": "192.0.2.1" })),
+            ["192.0.2.1"]
+        );
+        assert_eq!(
+            hosts(json!({ "type": "dns", "target": "ping.bb" })),
+            ["ping.bb"]
+        );
+        assert_eq!(
+            hosts(json!({ "type": "dns", "target": "ping.bb", "resolver": "1.1.1.1" })),
+            ["ping.bb", "1.1.1.1"]
+        );
+        assert_eq!(
+            hosts(json!({ "type": "http", "target": "192.0.2.1", "host": "ping.bb" })),
+            ["192.0.2.1", "ping.bb"]
         );
     }
 

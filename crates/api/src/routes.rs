@@ -38,6 +38,11 @@ pub async fn create_measurement(
         .create_measurement(&caller, create.request, create.limit, &create.locations)
         .map_err(|error| match error {
             CreateError::NoProbes => ApiError::NoProbes,
+            CreateError::Blocked(blocked) => {
+                let (host, entry) = (&blocked.host, &blocked.entry);
+                info!(%caller, kind, %target, blocked = %host, entry, "measurement refused");
+                ApiError::TargetBlocked(blocked.host)
+            }
             CreateError::Refused(refusal) => {
                 let limit = match &refusal {
                     Refusal::Caller { .. } => "caller",

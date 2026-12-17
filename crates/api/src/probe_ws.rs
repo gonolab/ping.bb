@@ -1,14 +1,17 @@
 //! The WebSocket endpoint probes connect to.
 
+use std::sync::Arc;
+
 use axum::body::Bytes;
 use axum::extract::State;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade, close_code};
 use axum::response::Response;
+use pingbb_proto::blocklist::Blocklist;
 use pingbb_proto::measurement::ProbeInfo;
 use pingbb_proto::wire::{
     ApiMessage, HEARTBEAT_INTERVAL, HEARTBEAT_TIMEOUT, PROTOCOL_VERSION, ProbeMessage,
 };
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::time::{Duration, Instant, MissedTickBehavior};
 use tracing::{info, warn};
 
@@ -47,11 +50,22 @@ async fn serve_probe(mut socket: WebSocket, state: AppState, name: Option<String
         }
     };
 
+    // The probe is told what not to measure before it is registered, and so
+    // before any measurement can be on its way to it.
+    let mut blocklist = state.watch_blocklist();
+    let current = blocklist.borrow_and_update().clone();
+    if send(&mut socket, &blocklist_message(&current))
+        .await
+        .is_err()
+    {
+        return;
+    }
+
     let (probe, mut outbox) = state.register_probe(name, version);
     let name = probe.name.as_deref().unwrap_or("-");
     info!(probe = %probe.id, name, version = %probe.version, "probe connected");
 
-    let reason = run_session(&mut socket, &state, &probe, &mut outbox).await;
+    let reason = run_session(&mut socket, &state, &probe, &mut outbox, &mut blocklist).await;
 
     state.unregister_probe(&probe.id);
     info!(probe = %probe.id, name, reason, "probe disconnected");
@@ -84,6 +98,19 @@ async fn read_hello(socket: &mut WebSocket) -> Result<String, &'static str> {
     }
 }
 
+/// Only the addresses: the API has compared the names in a request with the
+/// list before a probe hears of it.
+fn blocklist_message(blocklist: &Blocklist) -> ApiMessage {
+    ApiMessage::Blocklist {
+        networks: blocklist.networks().to_vec(),
+    }
+}
+
+async fn send(socket: &mut WebSocket, message: &ApiMessage) -> Result<(), axum::Error> {
+    let json = serde_json::to_string(message).expect("API messages are valid JSON");
+    socket.send(Message::text(json)).await
+}
+
 async fn close(socket: &mut WebSocket, code: u16, reason: &'static str) {
     let frame = CloseFrame {
         code,
@@ -100,6 +127,7 @@ async fn run_session(
     state: &AppState,
     probe: &ProbeInfo,
     outbox: &mut mpsc::Receiver<ApiMessage>,
+    blocklist: &mut watch::Receiver<Arc<Blocklist>>,
 ) -> &'static str {
     let mut heartbeat = tokio::time::interval(HEARTBEAT_INTERVAL);
     heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -113,8 +141,19 @@ async fn run_session(
                 let Some(message) = message else {
                     return "replaced by a newer connection with the same token";
                 };
-                let json = serde_json::to_string(&message).expect("API messages are valid JSON");
-                if socket.send(Message::text(json)).await.is_err() {
+                if send(socket, &message).await.is_err() {
+                    return "sending to the probe failed";
+                }
+            }
+
+            changed = blocklist.changed() => {
+                // The sending half lives in the state, which this session
+                // holds on to, so this cannot fail while it runs.
+                if changed.is_err() {
+                    return "the API is shutting down";
+                }
+                let current = blocklist.borrow_and_update().clone();
+                if send(socket, &blocklist_message(&current)).await.is_err() {
                     return "sending to the probe failed";
                 }
             }

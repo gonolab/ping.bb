@@ -7,6 +7,7 @@
 #[cfg(not(unix))]
 compile_error!("pingbb-probe currently supports Unix-like systems only");
 
+mod admission;
 mod agent;
 mod dns;
 mod http;
@@ -31,9 +32,9 @@ use pingbb_proto::mtr::{self as mtr_proto, MtrHop, MtrOptions, MtrResult};
 use pingbb_proto::ping::{self as proto, IpVersion, PacketOutcome, PingOptions, PingResult};
 use pingbb_proto::traceroute::{self as trace, HopProbe, TracerouteOptions, TracerouteResult};
 
+use crate::admission::Admission;
 use crate::agent::AgentConfig;
 use crate::target::TargetPolicy;
-use crate::throttle::Throttle;
 
 #[derive(Parser)]
 #[command(name = "pingbb-probe", version, about)]
@@ -382,7 +383,7 @@ async fn run_ping(args: PingArgs) -> ExitCode {
     };
     let policy = target_policy(args.allow_private);
 
-    let result = match ping::measure(&options, policy, &Throttle::unlimited()).await {
+    let result = match ping::measure(&options, policy, &Admission::unrestricted()).await {
         Ok(result) => result,
         Err(error) => {
             eprintln!("pingbb-probe: {error}");
@@ -461,7 +462,7 @@ async fn run_traceroute(args: TracerouteArgs) -> ExitCode {
     };
     let policy = target_policy(args.allow_private);
 
-    let result = match traceroute::measure(&options, policy, &Throttle::unlimited()).await {
+    let result = match traceroute::measure(&options, policy, &Admission::unrestricted()).await {
         Ok(result) => result,
         Err(error) => {
             eprintln!("pingbb-probe: {error}");
@@ -541,7 +542,7 @@ async fn run_mtr(args: MtrArgs) -> ExitCode {
     };
     let policy = target_policy(args.allow_private);
 
-    let result = match mtr::measure(&options, policy, &Throttle::unlimited()).await {
+    let result = match mtr::measure(&options, policy, &Admission::unrestricted()).await {
         Ok(result) => result,
         Err(error) => {
             eprintln!("pingbb-probe: {error}");
@@ -643,7 +644,7 @@ async fn run_dns(args: DnsArgs) -> ExitCode {
     };
     let policy = target_policy(args.allow_private);
 
-    let result = match dns::measure(&options, policy, &Throttle::unlimited()).await {
+    let result = match dns::measure(&options, policy, &Admission::unrestricted()).await {
         Ok(result) => result,
         Err(error) => {
             eprintln!("pingbb-probe: {error}");
@@ -770,7 +771,7 @@ async fn run_http(args: HttpArgs) -> ExitCode {
     options.ip_version = ip_version(args.ipv4, args.ipv6);
     let policy = target_policy(args.allow_private);
 
-    let result = match http::measure(&options, policy, &Throttle::unlimited()).await {
+    let result = match http::measure(&options, policy, &Admission::unrestricted()).await {
         Ok(result) => result,
         Err(error) => {
             eprintln!("pingbb-probe: {error}");

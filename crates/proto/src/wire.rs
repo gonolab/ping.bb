@@ -3,13 +3,15 @@
 //! A probe opens a WebSocket to [`PROBE_WS_PATH`], presenting its token in the
 //! `Authorization` header of the handshake, and sends
 //! [`ProbeMessage::Hello`]. From then on both sides exchange JSON text frames:
-//! the API asks for measurements, the probe reports on them. Liveness is
-//! checked with WebSocket ping frames rather than with messages of our own.
+//! the API says what must not be measured and asks for measurements, the
+//! probe reports on them. Liveness is checked with WebSocket ping frames
+//! rather than with messages of our own.
 
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use crate::blocklist::Network;
 use crate::measurement::{MeasurementRequest, TestState};
 
 /// Bumped on changes an older peer cannot ignore. The API refuses probes that
@@ -46,6 +48,10 @@ pub enum ApiMessage {
         measurement_id: String,
         request: MeasurementRequest,
     },
+    /// The addresses the probe must not measure, in place of those it was
+    /// told before. Sent before anything else and again whenever the list
+    /// changes; see [`crate::blocklist`].
+    Blocklist { networks: Vec<Network> },
 }
 
 #[cfg(test)]
@@ -84,6 +90,20 @@ mod tests {
         assert_eq!(
             serde_json::from_value::<ApiMessage>(value).unwrap(),
             measure
+        );
+    }
+
+    #[test]
+    fn a_blocklist_names_its_networks_as_text() {
+        let blocklist = ApiMessage::Blocklist {
+            networks: vec!["192.0.2.0/24".parse().unwrap()],
+        };
+        let value = json!({ "type": "blocklist", "networks": ["192.0.2.0/24"] });
+
+        assert_eq!(serde_json::to_value(&blocklist).unwrap(), value);
+        assert_eq!(
+            serde_json::from_value::<ApiMessage>(value).unwrap(),
+            blocklist
         );
     }
 

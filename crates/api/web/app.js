@@ -94,7 +94,9 @@ async function api(method, path, body) {
   return data;
 }
 
-const needsToken = (error) => error.status === 401 || error.status === 403;
+// A 403 can also mean that the target is not to be measured, which no token
+// changes.
+const needsToken = (error) => error.status === 401 || error.kind === 'forbidden';
 
 // --- The allowance ---------------------------------------------------------
 
@@ -743,7 +745,7 @@ function askForToken(error) {
     ? 'Without a token, measurements count against the allowance of your address. A client token has its own.'
     : 'This API asks for a client token.';
   $('token-error').textContent =
-    error?.status === 403 ? 'That token is not a client token.' : storedToken() ? 'The API did not accept that token.' : '';
+    error?.kind === 'forbidden' ? 'That token is not a client token.' : storedToken() ? 'The API did not accept that token.' : '';
   $('token-error').hidden = !$('token-error').textContent;
   $('token-forget').hidden = !storedToken();
   if (!dialog.open) {

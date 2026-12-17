@@ -6,6 +6,7 @@
 //! page that is such a client.
 
 pub mod auth;
+pub mod blocklist;
 mod error;
 pub mod limits;
 pub mod locations;

@@ -9,12 +9,12 @@ use pingbb_proto::measurement::OptionsError;
 use pingbb_proto::traceroute::{Hop, HopProbe, TracerouteOptions, TracerouteResult};
 use tokio::time::Instant;
 
+use crate::admission::Admission;
 use crate::dns;
 use crate::icmp::{self, Family, Kind, Message};
 use crate::measure::{MeasureError, RECEIVE_BUFFER_LEN, millis, next_identifier};
 use crate::socket::IcmpSocket;
 use crate::target::{self, TargetPolicy};
-use crate::throttle::Throttle;
 
 /// Enough to tell the packets apart on the wire; routers only quote the
 /// first bytes of a packet anyway.
@@ -30,11 +30,11 @@ pub(crate) const QUERY_GAP: Duration = Duration::from_millis(20);
 pub async fn measure(
     options: &TracerouteOptions,
     policy: TargetPolicy,
-    throttle: &Throttle,
+    admission: &Admission,
 ) -> Result<TracerouteResult, MeasureError> {
     options.validate().map_err(OptionsError::from)?;
     let address = target::resolve(&options.target, options.ip_version, policy).await?;
-    throttle.admit(address)?;
+    admission.admit(address)?;
     let (mut hops, reached) = trace(address, options, policy).await?;
     let names = dns::reverse_names(&named_addresses(&hops)).await;
     name_hops(&mut hops, &names);
