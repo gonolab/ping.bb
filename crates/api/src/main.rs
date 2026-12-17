@@ -1,4 +1,5 @@
-use std::io;
+use std::env;
+use std::io::{self, IsTerminal};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -129,7 +130,11 @@ async fn main() -> ExitCode {
         return new_token(role, &name);
     }
 
+    // Color is for someone reading a terminal. A service manager's journal
+    // or a log file would keep the escape codes as text.
+    let color = io::stdout().is_terminal() && env::var_os("NO_COLOR").is_none();
     tracing_subscriber::fmt()
+        .with_ansi(color)
         .with_max_level(tracing::Level::INFO)
         .init();
 
