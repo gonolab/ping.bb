@@ -59,6 +59,50 @@ pub(crate) fn with_roots(roots: RootCertStore) -> Result<Arc<ClientConfig>, rust
     Ok(Arc::new(config))
 }
 
+/// TLS servers for tests.
+#[cfg(test)]
+pub(crate) mod testing {
+    use std::sync::Arc;
+
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+    use rustls::{RootCertStore, ServerConfig};
+    use tokio_rustls::TlsAcceptor;
+
+    /// A fresh self-signed certificate and what both ends need to use it.
+    pub(crate) struct TestIdentity {
+        pub certificate: CertificateDer<'static>,
+        /// Accepts connections with the certificate.
+        pub acceptor: TlsAcceptor,
+        /// Trusts exactly this certificate.
+        pub roots: RootCertStore,
+    }
+
+    /// Generates a certificate that is valid for `names`.
+    pub(crate) fn self_signed(names: &[&str]) -> TestIdentity {
+        let names: Vec<String> = names.iter().map(|&name| name.to_owned()).collect();
+        let generated =
+            rcgen::generate_simple_self_signed(names).expect("a self-signed certificate");
+        let certificate = generated.cert.der().clone();
+        let key = PrivatePkcs8KeyDer::from(generated.signing_key.serialize_der());
+
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let server_config = ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![certificate.clone()], PrivateKeyDer::Pkcs8(key))
+            .unwrap();
+        let mut roots = RootCertStore::empty();
+        roots.add(certificate.clone()).unwrap();
+
+        TestIdentity {
+            certificate,
+            acceptor: TlsAcceptor::from(Arc::new(server_config)),
+            roots,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;

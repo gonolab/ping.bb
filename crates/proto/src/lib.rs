@@ -4,6 +4,7 @@
 //! a compatibility contract between components.
 
 pub mod dns;
+pub mod http;
 pub mod measurement;
 pub mod ping;
 pub mod target;

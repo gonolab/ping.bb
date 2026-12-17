@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::dns::{self, DnsOptions, DnsResult};
+use crate::http::{self, HttpOptions, HttpResult};
 use crate::ping::{self, PingOptions, PingResult};
 use crate::traceroute::{self, TracerouteOptions, TracerouteResult};
 
@@ -17,6 +18,7 @@ pub enum MeasurementRequest {
     Ping(PingOptions),
     Traceroute(TracerouteOptions),
     Dns(DnsOptions),
+    Http(HttpOptions),
 }
 
 /// Why a measurement's options were refused.
@@ -28,6 +30,8 @@ pub enum OptionsError {
     Traceroute(#[from] traceroute::OptionsError),
     #[error(transparent)]
     Dns(#[from] dns::OptionsError),
+    #[error(transparent)]
+    Http(#[from] http::OptionsError),
 }
 
 impl MeasurementRequest {
@@ -36,6 +40,7 @@ impl MeasurementRequest {
             Self::Ping(options) => Ok(options.validate()?),
             Self::Traceroute(options) => Ok(options.validate()?),
             Self::Dns(options) => Ok(options.validate()?),
+            Self::Http(options) => Ok(options.validate()?),
         }
     }
 }
@@ -46,6 +51,8 @@ pub enum MeasurementResult {
     Ping(PingResult),
     Traceroute(TracerouteResult),
     Dns(DnsResult),
+    /// Boxed because it is several times the size of the other results.
+    Http(Box<HttpResult>),
 }
 
 /// Where one probe stands with a measurement. A probe runs each measurement

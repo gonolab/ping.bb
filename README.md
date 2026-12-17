@@ -1,7 +1,7 @@
 # ping.bb
 
-A network measurement platform: probes around the world run ping, traceroute
-and DNS (and later HTTP) measurements on request.
+A network measurement platform: probes around the world run ping, traceroute,
+DNS and HTTP measurements on request.
 
 ## Layout
 
@@ -51,11 +51,19 @@ Errors are JSON: `{"error":{"type":"…","message":"…"}}`.
 | `ping` | `packets` (3, at most 16), `intervalMs` (500), `timeoutMs` (2000), `payloadSize` (56), `ttl` (64), `ipVersion` (`v4` or `v6`) | One entry per packet, and loss and round-trip statistics. |
 | `traceroute` | `maxHops` (30, the maximum), `queries` per hop (3, at most 5), `timeoutMs` per hop (1000, at most 1500), `ipVersion` | One entry per hop with who answered each packet (address and, where a reverse lookup finds one, hostname) and how fast, and `reached`: whether the target itself answered. |
 | `dns` | `queryType` (`A`; also `AAAA`, `CAA`, `CNAME`, `HTTPS`, `MX`, `NS`, `PTR`, `SOA`, `SRV`, `SVCB`, `TXT`), `resolver` (hostname or IP; the probe's system resolver if left out), `protocol` (`udp` or `tcp`), `timeoutMs` (3000, at most 5000), `ipVersion` | The response code, header flags, the answer and authority records, and how long the resolver took. |
+| `http` | `protocol` (`https` or `http`), `port` (the protocol's own), `method` (`HEAD`; also `GET`, `OPTIONS`), `path` (`/`, may carry a query), `host` (the name to ask the server for, if not the target), `timeoutMs` (10000, at most 15000), `ipVersion` | The status, headers, the start of the body, the TLS version, cipher suite and certificate, and how long resolving, connecting, the TLS handshake, the first byte and the download took. |
 
 Traceroute uses ICMP echo requests. For a DNS `PTR` query the target may be
 an IP address, which is turned into its reverse-lookup name. A DNS query is
 sent once to port 53; a truncated UDP answer is reported as such rather than
 retried over TCP.
+
+An HTTP measurement makes one HTTP/1.1 request without a body. Redirects are
+reported, not followed, and at most 8 KiB of the response body is downloaded.
+A certificate that does not verify does not fail the measurement: the request
+is still made, and `tls.verified` and `tls.error` say what was wrong. With
+`host`, the request goes to the target's address but asks for another name,
+which shows what one particular server of a site answers.
 
 Results never describe the network a probe sits in:
 
@@ -64,6 +72,9 @@ Results never describe the network a probe sits in:
 - The address of a probe's system resolver is never reported, and an answer
   from it that contains a private address fails the measurement.
 - Reverse lookups of private addresses are refused.
+
+The probe's public address is not hidden, and cannot be: any server a probe
+sends an HTTP request to sees it, and may put it into its response.
 
 ### Authentication
 
@@ -129,6 +140,8 @@ api.example.com {
 - **Traceroute is ICMP only.**
 - **DNS has no DNSSEC record types** (`DNSKEY`, `DS`, `RRSIG`), no custom
   port and no trace from the root servers.
+- **HTTP is HTTP/1.1 only**, without HTTP/2 or HTTP/3, custom request
+  headers or compressed responses.
 - **Random probe selection.** Probes have no location yet, so a measurement
   cannot ask for a country or network.
 
@@ -149,8 +162,8 @@ pingbb-probe run --api wss://api.example.com --token-file /etc/pingbb/token
   a network you trust.
 - When the connection drops, the probe reconnects with exponential backoff.
 
-`ping`, `traceroute` and `dns` run one measurement from the command line and
-need no API:
+`ping`, `traceroute`, `dns` and `http` run one measurement from the command
+line and need no API:
 
 ```bash
 cargo run -p pingbb-probe -- ping one.one.one.one
@@ -166,6 +179,10 @@ cargo run -p pingbb-probe -- traceroute one.one.one.one
 
 ```bash
 cargo run -p pingbb-probe -- dns one.one.one.one -t AAAA -r 1.1.1.1
+```
+
+```bash
+cargo run -p pingbb-probe -- http https://one.one.one.one/ -X GET
 ```
 
 Run any of them with `--help` for all options.
@@ -189,7 +206,8 @@ all: on Linux it needs the raw socket, so grant `CAP_NET_RAW`.
 
 Private, loopback and otherwise reserved addresses are refused, including
 hostnames that resolve to one, so a probe cannot be used to scan the network
-it sits in. This covers the resolver a DNS measurement names, too. For the
+it sits in. This covers the resolver a DNS measurement names, too, and an
+HTTP request goes to exactly the address that was checked. For the
 same reason results leave out what would describe the probe's own network
 (see "Measurement types"). `--allow-private` lifts all of it for local
 development.

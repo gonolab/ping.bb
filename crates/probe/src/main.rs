@@ -1,14 +1,15 @@
 //! The ping.bb probe.
 //!
 //! `run` connects to the API and runs the measurements it hands out. `ping`,
-//! `traceroute` and `dns` run a single measurement from the command line,
-//! without an API.
+//! `traceroute`, `dns` and `http` run a single measurement from the command
+//! line, without an API.
 
 #[cfg(not(unix))]
 compile_error!("pingbb-probe currently supports Unix-like systems only");
 
 mod agent;
 mod dns;
+mod http;
 mod icmp;
 mod measure;
 mod ping;
@@ -23,6 +24,7 @@ use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
 use pingbb_proto::dns::{DnsOptions, DnsProtocol, DnsRecord, DnsResult, QueryType};
+use pingbb_proto::http::{HttpMethod, HttpOptions, HttpProtocol, HttpResult};
 use pingbb_proto::ping::{self as proto, IpVersion, PacketOutcome, PingOptions, PingResult};
 use pingbb_proto::traceroute::{self as trace, HopProbe, TracerouteOptions, TracerouteResult};
 
@@ -46,6 +48,8 @@ enum Command {
     Traceroute(TracerouteArgs),
     /// Ask a resolver for the DNS records of a name
     Dns(DnsArgs),
+    /// Make an HTTP request and report the response and its timings
+    Http(HttpArgs),
 }
 
 #[derive(Args)]
@@ -196,6 +200,54 @@ struct DnsArgs {
     allow_private: bool,
 }
 
+#[derive(Args)]
+struct HttpArgs {
+    /// URL to request, such as https://ping.bb/status, or just a hostname or
+    /// IP address, which is asked for '/' over https
+    url: String,
+
+    /// Request method: HEAD, GET or OPTIONS
+    #[arg(short = 'X', long, value_name = "METHOD", default_value = "HEAD", value_parser = parse_method)]
+    method: HttpMethod,
+
+    /// Name to ask the server for, in the Host header and the TLS handshake,
+    /// instead of the one in the URL
+    #[arg(long, value_name = "NAME")]
+    host: Option<String>,
+
+    /// How long the whole request may take
+    #[arg(
+        short = 'W',
+        long,
+        value_name = "MS",
+        default_value_t = pingbb_proto::http::DEFAULT_TIMEOUT_MS
+    )]
+    timeout: u64,
+
+    /// Use IPv4 only
+    #[arg(short = '4', long, conflicts_with = "ipv6")]
+    ipv4: bool,
+
+    /// Use IPv6 only
+    #[arg(short = '6', long)]
+    ipv6: bool,
+
+    /// Print the result as JSON
+    #[arg(long)]
+    json: bool,
+
+    /// Allow private and reserved targets (local development only)
+    #[arg(long)]
+    allow_private: bool,
+}
+
+fn parse_method(method: &str) -> Result<HttpMethod, String> {
+    [HttpMethod::Head, HttpMethod::Get, HttpMethod::Options]
+        .into_iter()
+        .find(|known| known.as_str().eq_ignore_ascii_case(method))
+        .ok_or_else(|| "expected HEAD, GET or OPTIONS".to_owned())
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
     match Cli::parse().command {
@@ -203,6 +255,7 @@ async fn main() -> ExitCode {
         Command::Ping(args) => run_ping(args).await,
         Command::Traceroute(args) => run_traceroute(args).await,
         Command::Dns(args) => run_dns(args).await,
+        Command::Http(args) => run_http(args).await,
     }
 }
 
@@ -498,6 +551,248 @@ fn print_records(section: &str, records: &[DnsRecord]) {
         println!(
             "{}\t{}\t{}\t{}",
             record.name, record.ttl, record.record_type, record.value
+        );
+    }
+}
+
+/// Splits what was given on the command line into the options of an HTTP
+/// measurement: `[http://|https://]host[:port][/path]`. The scheme defaults
+/// to https and the path to `/`. An IPv6 address needs brackets to carry a
+/// port; a fragment is not sent to servers and is dropped.
+fn http_options_from_url(url: &str) -> Result<HttpOptions, String> {
+    let (protocol, rest) = if let Some(rest) = url.strip_prefix("https://") {
+        (HttpProtocol::Https, rest)
+    } else if let Some(rest) = url.strip_prefix("http://") {
+        (HttpProtocol::Http, rest)
+    } else if url.contains("://") {
+        return Err("only http:// and https:// URLs are supported".to_owned());
+    } else {
+        (HttpProtocol::Https, url)
+    };
+
+    let rest = rest.split('#').next().unwrap_or_default();
+    let (authority, path) = match rest.find(['/', '?']) {
+        Some(at) if rest[at..].starts_with('?') => (&rest[..at], format!("/{}", &rest[at..])),
+        Some(at) => (&rest[..at], rest[at..].to_owned()),
+        None => (rest, "/".to_owned()),
+    };
+    if authority.contains('@') {
+        return Err("a URL with a user name or password is not supported".to_owned());
+    }
+
+    let bad_port = || "the port must be a number between 1 and 65535".to_owned();
+    let (host, port) = if let Some(bracketed) = authority.strip_prefix('[') {
+        let (host, after) = bracketed
+            .split_once(']')
+            .ok_or("the IPv6 address is missing its closing bracket")?;
+        match after.strip_prefix(':') {
+            Some(port) => (host, Some(port.parse::<u16>().map_err(|_| bad_port())?)),
+            None if after.is_empty() => (host, None),
+            None => return Err("unexpected text after the IPv6 address".to_owned()),
+        }
+    } else if authority.parse::<std::net::Ipv6Addr>().is_ok() {
+        // A bare IPv6 address: its colons are not a port separator.
+        (authority, None)
+    } else {
+        match authority.rsplit_once(':') {
+            Some((host, port)) => (host, Some(port.parse::<u16>().map_err(|_| bad_port())?)),
+            None => (authority, None),
+        }
+    };
+
+    Ok(HttpOptions {
+        target: host.to_owned(),
+        protocol,
+        port,
+        path,
+        ..HttpOptions::default()
+    })
+}
+
+/// Exits with 0 if the server answered with a status below 400, 1 if it
+/// answered with an error status or its certificate did not verify, and 2 if
+/// the measurement could not run.
+async fn run_http(args: HttpArgs) -> ExitCode {
+    let mut options = match http_options_from_url(&args.url) {
+        Ok(options) => options,
+        Err(problem) => {
+            eprintln!("pingbb-probe: {problem}");
+            return ExitCode::from(2);
+        }
+    };
+    options.method = args.method;
+    options.host = args.host;
+    options.timeout_ms = args.timeout;
+    options.ip_version = ip_version(args.ipv4, args.ipv6);
+    let policy = target_policy(args.allow_private);
+
+    let result = match http::measure(&options, policy).await {
+        Ok(result) => result,
+        Err(error) => {
+            eprintln!("pingbb-probe: {error}");
+            return ExitCode::from(2);
+        }
+    };
+
+    if args.json {
+        let json = serde_json::to_string_pretty(&result).expect("an HTTP result is valid JSON");
+        println!("{json}");
+    } else {
+        print_response(options.method, &result);
+    }
+
+    let trusted = result.tls.as_ref().is_none_or(|tls| tls.verified);
+    if result.status < 400 && trusted {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    }
+}
+
+fn print_response(method: HttpMethod, result: &HttpResult) {
+    println!(
+        "{} {} ({})",
+        method.as_str(),
+        result.url,
+        result.resolved_address
+    );
+
+    if let Some(tls) = &result.tls {
+        let verdict = match &tls.error {
+            None => "certificate verified".to_owned(),
+            Some(error) => format!("certificate NOT verified: {}", printable(error)),
+        };
+        println!("{} {}, {verdict}", tls.version, tls.cipher_suite);
+        if let Some(certificate) = &tls.certificate {
+            println!(
+                "certificate: {}, issued by {}, valid {} to {}",
+                printable(&certificate.subject),
+                printable(&certificate.issuer),
+                certificate.not_before,
+                certificate.not_after
+            );
+        }
+    }
+
+    println!("\nHTTP/{} {}", result.http_version, result.status);
+    for header in &result.headers {
+        println!("{}: {}", header.name, printable(&header.value));
+    }
+    if result.headers_truncated {
+        println!("(more headers were left out)");
+    }
+
+    if !result.body.is_empty() {
+        println!("\n{}", printable(&result.body).trim_end());
+        if result.body_truncated {
+            println!("(the body continues; only its start is downloaded)");
+        }
+    }
+
+    let timings = &result.timings;
+    let tls = timings
+        .tls_ms
+        .map(|tls_ms| format!("  tls {tls_ms:.1} ms"))
+        .unwrap_or_default();
+    println!(
+        "\ndns {:.1} ms  tcp {:.1} ms{tls}  first byte {:.1} ms  download {:.1} ms  total {:.1} ms",
+        timings.dns_ms,
+        timings.tcp_ms,
+        timings.first_byte_ms,
+        timings.download_ms,
+        timings.total_ms
+    );
+}
+
+/// Text from a server, made safe to print: control characters other than
+/// line breaks and tabs could otherwise rewrite the terminal.
+fn printable(text: &str) -> String {
+    text.chars()
+        .map(|c| match c {
+            '\n' | '\t' => c,
+            c if c.is_control() => '\u{fffd}',
+            c => c,
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_url_is_split_into_http_options() {
+        let options = http_options_from_url("https://ping.bb").unwrap();
+        assert_eq!(options, HttpOptions::new("ping.bb"));
+
+        let options = http_options_from_url("ping.bb").unwrap();
+        assert_eq!(options, HttpOptions::new("ping.bb"));
+
+        let options = http_options_from_url("http://ping.bb:8080/a/b?c=d#top").unwrap();
+        assert_eq!(options.protocol, HttpProtocol::Http);
+        assert_eq!(options.target, "ping.bb");
+        assert_eq!(options.port, Some(8080));
+        assert_eq!(options.path, "/a/b?c=d");
+
+        let options = http_options_from_url("https://ping.bb?c=d").unwrap();
+        assert_eq!(options.target, "ping.bb");
+        assert_eq!(options.path, "/?c=d");
+
+        let options = http_options_from_url("1.1.1.1:8443/x").unwrap();
+        assert_eq!(options.target, "1.1.1.1");
+        assert_eq!(options.port, Some(8443));
+        assert_eq!(options.path, "/x");
+    }
+
+    #[test]
+    fn ipv6_addresses_in_urls_are_understood() {
+        let options = http_options_from_url("http://[2606:4700:4700::1111]:8080/").unwrap();
+        assert_eq!(options.target, "2606:4700:4700::1111");
+        assert_eq!(options.port, Some(8080));
+
+        let options = http_options_from_url("https://[2606:4700:4700::1111]/x").unwrap();
+        assert_eq!(options.target, "2606:4700:4700::1111");
+        assert_eq!(options.port, None);
+        assert_eq!(options.path, "/x");
+
+        let options = http_options_from_url("2606:4700:4700::1111").unwrap();
+        assert_eq!(options.target, "2606:4700:4700::1111");
+        assert_eq!(options.port, None);
+    }
+
+    #[test]
+    fn urls_that_cannot_be_requested_are_refused() {
+        for url in [
+            "ftp://ping.bb/",
+            "https://user:secret@ping.bb/",
+            "https://ping.bb:0x50/",
+            "https://ping.bb:99999/",
+            "https://[::1/",
+            "https://[::1]x/",
+        ] {
+            assert!(http_options_from_url(url).is_err(), "{url}");
+        }
+        // Left for the options' own validation to refuse.
+        assert!(
+            http_options_from_url("https:///path")
+                .unwrap()
+                .validate()
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn methods_are_read_without_regard_to_case() {
+        assert_eq!(parse_method("get"), Ok(HttpMethod::Get));
+        assert_eq!(parse_method("HEAD"), Ok(HttpMethod::Head));
+        assert!(parse_method("POST").is_err());
+    }
+
+    #[test]
+    fn control_characters_from_a_server_are_not_printed() {
+        assert_eq!(
+            printable("a\u{1b}[2Jb\r\n\tc"),
+            "a\u{fffd}[2Jb\u{fffd}\n\tc"
         );
     }
 }

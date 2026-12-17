@@ -16,6 +16,9 @@ fastrand = "2"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 getrandom = "0.4"
 hickory-proto = "0.26"
+http-body-util = "0.1"
+hyper = { version = "1", default-features = false, features = ["client", "http1"] }
+hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
 libc = "0.2"
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 # aws-lc-rs is the provider rustls recommends; its ring provider is deprecated
@@ -34,6 +37,7 @@ tracing = "0.1"
 tracing-subscriber = "0.3"
 uuid = { version = "1", features = ["v4"] }
 webpki-roots = "1"
+x509-parser = "0.18"
 
 # The probe ships as one small static binary, so favour size.
 [profile.release]

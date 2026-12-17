@@ -1,0 +1,1063 @@
+//! The HTTP measurement: one HTTP/1.1 request, timed stage by stage.
+//!
+//! The connection is made by hand rather than through a ready-made client,
+//! so that each stage can be timed, the request goes to exactly the address
+//! that passed the target policy, and nothing is followed or retried.
+
+use std::future::Future;
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::time::Duration;
+
+use http_body_util::{BodyExt, Empty};
+use hyper::body::Bytes;
+use hyper::header::{ACCEPT, CONNECTION, HOST, USER_AGENT};
+use hyper::{Request, Version};
+use hyper_util::rt::TokioIo;
+use pingbb_proto::http::{
+    CertificateInfo, HttpHeader, HttpMethod, HttpOptions, HttpProtocol, HttpResult, HttpTimings,
+    MAX_BODY_BYTES, MAX_HEADER_BYTES, TlsInfo,
+};
+use pingbb_proto::measurement::OptionsError;
+use rustls::client::WebPkiServerVerifier;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::CryptoProvider;
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{
+    ClientConfig, DigitallySignedStruct, ProtocolVersion, RootCertStore, SignatureScheme,
+};
+use sha2::{Digest, Sha256};
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::TcpStream;
+use tokio::time::Instant;
+use tokio_rustls::TlsConnector;
+use tokio_rustls::client::TlsStream;
+use x509_parser::extensions::GeneralName;
+
+use crate::measure::{MeasureError, millis};
+use crate::target::{self, TargetPolicy};
+
+const USER_AGENT_VALUE: &str = concat!("pingbb-probe/", env!("CARGO_PKG_VERSION"));
+/// A response whose status line and headers are larger than this is refused.
+const MAX_RESPONSE_HEAD_BYTES: usize = 64 * 1024;
+/// Certificates for large sites can list hundreds of names.
+const MAX_REPORTED_ALT_NAMES: usize = 50;
+/// Distinguished names are free-form and come from the server.
+const MAX_NAME_CHARS: usize = 512;
+
+#[derive(Debug, thiserror::Error)]
+pub enum HttpError {
+    #[error("timed out after {timeout_ms} ms while {stage}")]
+    Timeout {
+        timeout_ms: u64,
+        stage: &'static str,
+    },
+    #[error("cannot connect: {0}")]
+    Connect(#[source] io::Error),
+    #[error("{0} cannot be used as a TLS server name")]
+    ServerName(String),
+    #[error("TLS setup: {0}")]
+    TlsSetup(String),
+    #[error("TLS handshake failed: {0}")]
+    Handshake(#[source] io::Error),
+    #[error("the request could not be built: {0}")]
+    Request(#[from] hyper::http::Error),
+    #[error("the HTTP exchange failed: {0}")]
+    Exchange(#[from] hyper::Error),
+}
+
+/// The point in time by which the whole measurement must be done.
+#[derive(Debug, Clone, Copy)]
+struct Deadline {
+    at: Instant,
+    timeout_ms: u64,
+}
+
+impl Deadline {
+    fn after(start: Instant, timeout_ms: u64) -> Self {
+        Self {
+            at: start + Duration::from_millis(timeout_ms),
+            timeout_ms,
+        }
+    }
+
+    /// Runs one stage of the measurement, giving up when time is out.
+    async fn stage<T>(
+        self,
+        stage: &'static str,
+        work: impl Future<Output = T>,
+    ) -> Result<T, HttpError> {
+        tokio::time::timeout_at(self.at, work)
+            .await
+            .map_err(|_elapsed| HttpError::Timeout {
+                timeout_ms: self.timeout_ms,
+                stage,
+            })
+    }
+}
+
+/// Runs a complete HTTP measurement: validate, resolve, request, report.
+pub async fn measure(
+    options: &HttpOptions,
+    policy: TargetPolicy,
+) -> Result<HttpResult, MeasureError> {
+    options.validate().map_err(OptionsError::from)?;
+    let started = Instant::now();
+    let deadline = Deadline::after(started, options.timeout_ms);
+
+    let resolving = target::resolve(&options.target, options.ip_version, policy);
+    let address = deadline
+        .stage("resolving the target", resolving)
+        .await
+        .map_err(MeasureError::from)??;
+    let dns = started.elapsed();
+
+    // The request goes to the address that passed the policy, whatever the
+    // name would resolve to a moment later.
+    let server = SocketAddr::new(address, options.effective_port());
+    let fetch = Fetch {
+        options,
+        server,
+        roots: public_roots(),
+        started,
+        dns,
+        deadline,
+    };
+    Ok(fetch.run().await?)
+}
+
+/// The Mozilla root certificates compiled into the probe.
+fn public_roots() -> Arc<RootCertStore> {
+    static ROOTS: OnceLock<Arc<RootCertStore>> = OnceLock::new();
+    Arc::clone(ROOTS.get_or_init(|| {
+        let mut roots = RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        Arc::new(roots)
+    }))
+}
+
+/// Everything one request needs once the target is resolved.
+struct Fetch<'a> {
+    options: &'a HttpOptions,
+    server: SocketAddr,
+    /// The roots a server certificate is verified against.
+    roots: Arc<RootCertStore>,
+    started: Instant,
+    dns: Duration,
+    deadline: Deadline,
+}
+
+/// What came back over the connection, before it is put into a result.
+struct Exchanged {
+    status: u16,
+    version: Version,
+    headers: Vec<HttpHeader>,
+    headers_truncated: bool,
+    body: Vec<u8>,
+    body_truncated: bool,
+    first_byte: Duration,
+    download: Duration,
+}
+
+impl Fetch<'_> {
+    async fn run(self) -> Result<HttpResult, HttpError> {
+        let options = self.options;
+        let deadline = self.deadline;
+
+        let connecting = Instant::now();
+        let tcp = deadline
+            .stage("connecting", TcpStream::connect(self.server))
+            .await?
+            .map_err(HttpError::Connect)?;
+        // A lone small request should leave at once.
+        let _ = tcp.set_nodelay(true);
+        let tcp_time = connecting.elapsed();
+
+        let request = build_request(options)?;
+        let (exchanged, tls, tls_time) = match options.protocol {
+            HttpProtocol::Http => {
+                let exchanged = exchange(tcp, request, options.method, deadline).await?;
+                (exchanged, None, None)
+            }
+            HttpProtocol::Https => {
+                let handshaking = Instant::now();
+                let (stream, info) = self.handshake(tcp).await?;
+                let tls_time = handshaking.elapsed();
+                let exchanged = exchange(stream, request, options.method, deadline).await?;
+                (exchanged, Some(info), Some(tls_time))
+            }
+        };
+
+        Ok(HttpResult {
+            target: options.target.clone(),
+            resolved_address: self.server.ip(),
+            url: url(options),
+            status: exchanged.status,
+            http_version: version_name(exchanged.version),
+            headers: exchanged.headers,
+            headers_truncated: exchanged.headers_truncated,
+            body: String::from_utf8_lossy(&exchanged.body).into_owned(),
+            body_truncated: exchanged.body_truncated,
+            tls,
+            timings: HttpTimings {
+                dns_ms: millis(self.dns),
+                tcp_ms: millis(tcp_time),
+                tls_ms: tls_time.map(millis),
+                first_byte_ms: millis(exchanged.first_byte),
+                download_ms: millis(exchanged.download),
+                total_ms: millis(self.started.elapsed()),
+            },
+        })
+    }
+
+    /// Does the TLS handshake and describes what it settled on. A certificate
+    /// that does not verify is noted, not refused: the request carries
+    /// nothing secret, and what such a server answers is worth reporting.
+    async fn handshake(
+        &self,
+        tcp: TcpStream,
+    ) -> Result<(TlsStream<TcpStream>, TlsInfo), HttpError> {
+        let host = self.options.effective_host();
+        let name = ServerName::try_from(host.to_owned())
+            .map_err(|_| HttpError::ServerName(host.to_owned()))?;
+
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let verifier = Arc::new(RecordingVerifier::new(
+            Arc::clone(&self.roots),
+            Arc::clone(&provider),
+        )?);
+        let mut config = ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|error| HttpError::TlsSetup(error.to_string()))?
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::clone(&verifier) as Arc<dyn ServerCertVerifier>)
+            .with_no_client_auth();
+        config.alpn_protocols = vec![b"http/1.1".to_vec()];
+
+        let connecting = TlsConnector::from(Arc::new(config)).connect(name, tcp);
+        let stream = self
+            .deadline
+            .stage("in the TLS handshake", connecting)
+            .await?
+            .map_err(HttpError::Handshake)?;
+
+        let (_tcp, session) = stream.get_ref();
+        let failure = verifier.failure();
+        let info = TlsInfo {
+            version: session
+                .protocol_version()
+                .map(tls_version_name)
+                .unwrap_or_default(),
+            cipher_suite: session
+                .negotiated_cipher_suite()
+                .map(|suite| format!("{:?}", suite.suite()))
+                .unwrap_or_default(),
+            verified: failure.is_none(),
+            error: failure,
+            certificate: session
+                .peer_certificates()
+                .and_then(|chain| chain.first())
+                .and_then(|certificate| certificate_info(certificate)),
+        };
+        Ok((stream, info))
+    }
+}
+
+fn build_request(options: &HttpOptions) -> Result<Request<Empty<Bytes>>, hyper::http::Error> {
+    Request::builder()
+        .method(options.method.as_str())
+        .uri(options.path.as_str())
+        .header(HOST, host_header(options))
+        .header(USER_AGENT, USER_AGENT_VALUE)
+        .header(ACCEPT, "*/*")
+        // One request per connection: nothing is kept alive.
+        .header(CONNECTION, "close")
+        .body(Empty::new())
+}
+
+/// The value of the `Host` header: the name the server is asked for, with the
+/// port unless it is the protocol's usual one.
+fn host_header(options: &HttpOptions) -> String {
+    let host = options.effective_host();
+    // An IPv6 address needs brackets to be told apart from the port.
+    let host = match host.parse::<Ipv6Addr>() {
+        Ok(_) => format!("[{host}]"),
+        Err(_) => host.to_owned(),
+    };
+    let port = options.effective_port();
+    if port == options.protocol.default_port() {
+        host
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+fn url(options: &HttpOptions) -> String {
+    format!(
+        "{}://{}{}",
+        options.protocol.as_str(),
+        host_header(options),
+        options.path
+    )
+}
+
+/// Sends the request over an established connection and reads the response,
+/// the body only as far as it is reported.
+async fn exchange<S>(
+    stream: S,
+    request: Request<Empty<Bytes>>,
+    method: HttpMethod,
+    deadline: Deadline,
+) -> Result<Exchanged, HttpError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let requesting = Instant::now();
+    let (mut sender, connection) = deadline
+        .stage(
+            "sending the request",
+            hyper::client::conn::http1::Builder::new()
+                .max_buf_size(MAX_RESPONSE_HEAD_BYTES)
+                .handshake(TokioIo::new(stream)),
+        )
+        .await??;
+    // hyper drives the connection from a task of its own. It is stopped when
+    // this function returns, however it returns.
+    let driver = AbortOnDrop(tokio::spawn(connection));
+
+    let response = deadline
+        .stage("waiting for the response", sender.send_request(request))
+        .await??;
+    let first_byte = requesting.elapsed();
+
+    let (headers, headers_truncated) = reported_headers(response.headers());
+    let status = response.status().as_u16();
+    let version = response.version();
+
+    let downloading = Instant::now();
+    let mut body = Vec::new();
+    let mut body_truncated = false;
+    // A server may send a body in answer to HEAD against the rules; it is
+    // never read.
+    if method != HttpMethod::Head {
+        let mut incoming = response.into_body();
+        while let Some(frame) = deadline
+            .stage("reading the response body", incoming.frame())
+            .await?
+        {
+            if let Ok(data) = frame?.into_data() {
+                body.extend_from_slice(&data);
+            }
+            // Reading one byte past the limit is what tells a body of exactly
+            // that size from a longer one.
+            if body.len() > MAX_BODY_BYTES {
+                body.truncate(MAX_BODY_BYTES);
+                trim_partial_char(&mut body);
+                body_truncated = true;
+                break;
+            }
+        }
+    }
+    let download = downloading.elapsed();
+    drop(driver);
+
+    Ok(Exchanged {
+        status,
+        version,
+        headers,
+        headers_truncated,
+        body,
+        body_truncated,
+        first_byte,
+        download,
+    })
+}
+
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// The headers to report, in order, stopping before [`MAX_HEADER_BYTES`]
+/// would be exceeded. Returns whether any were left out.
+fn reported_headers(headers: &hyper::HeaderMap) -> (Vec<HttpHeader>, bool) {
+    let mut reported = Vec::new();
+    let mut bytes = 0;
+    for (name, value) in headers {
+        bytes += name.as_str().len() + value.len();
+        if bytes > MAX_HEADER_BYTES {
+            return (reported, true);
+        }
+        reported.push(HttpHeader {
+            name: name.as_str().to_owned(),
+            value: String::from_utf8_lossy(value.as_bytes()).into_owned(),
+        });
+    }
+    (reported, false)
+}
+
+/// Removes a UTF-8 character that was cut in half at the end of `bytes`, so
+/// that truncating a body does not add a replacement character to it.
+fn trim_partial_char(bytes: &mut Vec<u8>) {
+    // The last character starts at most three continuation bytes back.
+    let Some(start) = bytes
+        .iter()
+        .rposition(|&byte| byte & 0b1100_0000 != 0b1000_0000)
+        .filter(|&start| bytes.len() - start <= 4)
+    else {
+        return;
+    };
+    let expected = match bytes[start] {
+        lead if lead >= 0b1111_0000 => 4,
+        lead if lead >= 0b1110_0000 => 3,
+        lead if lead >= 0b1100_0000 => 2,
+        _ => 1,
+    };
+    if bytes.len() - start < expected {
+        bytes.truncate(start);
+    }
+}
+
+fn version_name(version: Version) -> String {
+    match version {
+        Version::HTTP_10 => "1.0".to_owned(),
+        Version::HTTP_11 => "1.1".to_owned(),
+        other => format!("{other:?}"),
+    }
+}
+
+fn tls_version_name(version: ProtocolVersion) -> String {
+    match version {
+        ProtocolVersion::TLSv1_2 => "TLSv1.2".to_owned(),
+        ProtocolVersion::TLSv1_3 => "TLSv1.3".to_owned(),
+        other => format!("{other:?}"),
+    }
+}
+
+/// Verifies a server certificate like any client would, but remembers a
+/// failure instead of ending the handshake over it.
+#[derive(Debug)]
+struct RecordingVerifier {
+    inner: Arc<WebPkiServerVerifier>,
+    failure: Mutex<Option<String>>,
+}
+
+impl RecordingVerifier {
+    fn new(roots: Arc<RootCertStore>, provider: Arc<CryptoProvider>) -> Result<Self, HttpError> {
+        let inner = WebPkiServerVerifier::builder_with_provider(roots, provider)
+            .build()
+            .map_err(|error| HttpError::TlsSetup(error.to_string()))?;
+        Ok(Self {
+            inner,
+            failure: Mutex::default(),
+        })
+    }
+
+    /// Why the certificate did not verify, if it did not.
+    fn failure(&self) -> Option<String> {
+        self.failure
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
+impl ServerCertVerifier for RecordingVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        let verdict = self.inner.verify_server_cert(
+            end_entity,
+            intermediates,
+            server_name,
+            ocsp_response,
+            now,
+        );
+        if let Err(error) = verdict {
+            *self.failure.lock().unwrap_or_else(PoisonError::into_inner) = Some(error.to_string());
+        }
+        Ok(ServerCertVerified::assertion())
+    }
+
+    // The handshake signatures are still checked for real: they prove that
+    // the server holds the key of the certificate that is reported.
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.inner.supported_verify_schemes()
+    }
+}
+
+/// Describes a certificate, or returns `None` if it cannot be parsed.
+fn certificate_info(der: &[u8]) -> Option<CertificateInfo> {
+    let (_rest, certificate) = x509_parser::parse_x509_certificate(der).ok()?;
+
+    let subject_alt_names = certificate
+        .subject_alternative_name()
+        .ok()
+        .flatten()
+        .map(|extension| {
+            extension
+                .value
+                .general_names
+                .iter()
+                .filter_map(alt_name)
+                .take(MAX_REPORTED_ALT_NAMES)
+                .collect()
+        })
+        .unwrap_or_default();
+    let validity = certificate.validity();
+
+    Some(CertificateInfo {
+        subject: shortened(certificate.subject().to_string()),
+        issuer: shortened(certificate.issuer().to_string()),
+        subject_alt_names,
+        not_before: rfc3339(validity.not_before.timestamp()),
+        not_after: rfc3339(validity.not_after.timestamp()),
+        fingerprint_sha256: hex(&Sha256::digest(der)),
+    })
+}
+
+/// The DNS names and IP addresses among a certificate's alternative names.
+fn alt_name(name: &GeneralName<'_>) -> Option<String> {
+    match name {
+        GeneralName::DNSName(name) => Some((*name).to_owned()),
+        GeneralName::IPAddress(bytes) => {
+            if let Ok(v4) = <[u8; 4]>::try_from(*bytes) {
+                Some(IpAddr::from(Ipv4Addr::from(v4)).to_string())
+            } else {
+                let v6 = <[u8; 16]>::try_from(*bytes).ok()?;
+                Some(IpAddr::from(Ipv6Addr::from(v6)).to_string())
+            }
+        }
+        _ => None,
+    }
+}
+
+fn shortened(name: String) -> String {
+    match name.char_indices().nth(MAX_NAME_CHARS) {
+        Some((end, _)) => name[..end].to_owned(),
+        None => name,
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Formats seconds since the Unix epoch as a UTC timestamp.
+fn rfc3339(timestamp: i64) -> String {
+    let days = timestamp.div_euclid(86_400);
+    let seconds = timestamp.rem_euclid(86_400);
+
+    // Days to a calendar date, after Howard Hinnant's `civil_from_days`. The
+    // era-based arithmetic counts years from 1 March, which puts the leap day
+    // at the end of the year.
+    let shifted = days + 719_468;
+    let era = shifted.div_euclid(146_097);
+    let day_of_era = shifted.rem_euclid(146_097);
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let shifted_month = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * shifted_month + 2) / 5 + 1;
+    let month = if shifted_month < 10 {
+        shifted_month + 3
+    } else {
+        shifted_month - 9
+    };
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        seconds / 3_600,
+        seconds % 3_600 / 60,
+        seconds % 60
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio::sync::oneshot;
+
+    use super::*;
+    use crate::tls::testing::{self, TestIdentity};
+
+    const TIMEOUT_MS: u64 = 5_000;
+
+    /// Reads one request head from `stream` and answers it with `response`.
+    async fn serve_once<S>(mut stream: S, response: Vec<u8>) -> String
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        let mut request = Vec::new();
+        let mut buffer = [0u8; 1024];
+        while !request.ends_with(b"\r\n\r\n") {
+            let len = stream.read(&mut buffer).await.unwrap();
+            assert_ne!(len, 0, "the request ended early");
+            request.extend_from_slice(&buffer[..len]);
+        }
+        stream.write_all(&response).await.unwrap();
+        let _ = stream.shutdown().await;
+        String::from_utf8(request).unwrap()
+    }
+
+    /// A plain HTTP server for a single request. The returned channel yields
+    /// the request it received.
+    async fn http_server(response: impl Into<Vec<u8>>) -> (SocketAddr, oneshot::Receiver<String>) {
+        let response = response.into();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (sender, received) = oneshot::channel();
+        tokio::spawn(async move {
+            let (stream, _client) = listener.accept().await.unwrap();
+            let _ = sender.send(serve_once(stream, response).await);
+        });
+        (address, received)
+    }
+
+    /// The same over TLS, with `identity`'s certificate.
+    async fn https_server(
+        identity: &TestIdentity,
+        response: &'static str,
+    ) -> (SocketAddr, oneshot::Receiver<String>) {
+        let acceptor = identity.acceptor.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (sender, received) = oneshot::channel();
+        tokio::spawn(async move {
+            let (tcp, _client) = listener.accept().await.unwrap();
+            let stream = acceptor.accept(tcp).await.unwrap();
+            let _ = sender.send(serve_once(stream, response.into()).await);
+        });
+        (address, received)
+    }
+
+    fn options(protocol: HttpProtocol, method: HttpMethod, server: SocketAddr) -> HttpOptions {
+        HttpOptions {
+            protocol,
+            method,
+            port: Some(server.port()),
+            ..HttpOptions::new("localhost")
+        }
+    }
+
+    async fn fetch_with(
+        options: &HttpOptions,
+        server: SocketAddr,
+        roots: RootCertStore,
+        timeout_ms: u64,
+    ) -> Result<HttpResult, HttpError> {
+        let started = Instant::now();
+        let fetch = Fetch {
+            options,
+            server,
+            roots: Arc::new(roots),
+            started,
+            dns: Duration::ZERO,
+            deadline: Deadline::after(started, timeout_ms),
+        };
+        fetch.run().await
+    }
+
+    /// Fetches while trusting only a certificate that no server presents.
+    async fn fetch(options: &HttpOptions, server: SocketAddr) -> Result<HttpResult, HttpError> {
+        let unrelated = testing::self_signed(&["unrelated.example"]).roots;
+        fetch_with(options, server, unrelated, TIMEOUT_MS).await
+    }
+
+    fn header<'a>(result: &'a HttpResult, name: &str) -> Vec<&'a str> {
+        result
+            .headers
+            .iter()
+            .filter(|header| header.name == name)
+            .map(|header| header.value.as_str())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_head_request_reports_status_and_headers() {
+        let (server, request) = http_server(
+            "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nX-Test: one\r\nX-Test: two\r\n\r\n",
+        )
+        .await;
+        let mut options = options(HttpProtocol::Http, HttpMethod::Head, server);
+        options.path = "/status?verbose=1".to_owned();
+
+        let result = fetch(&options, server).await.unwrap();
+
+        let request = request.await.unwrap().to_lowercase();
+        assert!(
+            request.starts_with("head /status?verbose=1 http/1.1\r\n"),
+            "{request}"
+        );
+        assert!(request.contains(&format!("\r\nhost: localhost:{}\r\n", server.port())));
+        assert!(request.contains("\r\nuser-agent: pingbb-probe/"));
+        assert!(request.contains("\r\nconnection: close\r\n"));
+
+        assert_eq!(result.status, 200);
+        assert_eq!(result.http_version, "1.1");
+        assert_eq!(result.resolved_address, server.ip());
+        assert_eq!(
+            result.url,
+            format!("http://localhost:{}/status?verbose=1", server.port())
+        );
+        assert_eq!(header(&result, "content-length"), ["5"]);
+        assert_eq!(header(&result, "x-test"), ["one", "two"]);
+        assert!(!result.headers_truncated);
+        assert_eq!(result.body, "");
+        assert!(!result.body_truncated);
+        assert_eq!(result.tls, None);
+        assert_eq!(result.timings.tls_ms, None);
+        assert!(result.timings.total_ms >= result.timings.tcp_ms + result.timings.first_byte_ms);
+    }
+
+    #[tokio::test]
+    async fn a_get_request_reports_the_body() {
+        let (server, _request) = http_server(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n6\r\nhello \r\n5\r\nworld\r\n0\r\n\r\n",
+        )
+        .await;
+        let options = options(HttpProtocol::Http, HttpMethod::Get, server);
+
+        let result = fetch(&options, server).await.unwrap();
+
+        assert_eq!(result.body, "hello world");
+        assert!(!result.body_truncated);
+    }
+
+    #[tokio::test]
+    async fn a_long_body_is_cut_at_the_limit() {
+        // The limit falls into the middle of a two-byte character.
+        let text = format!("{}é{}", "a".repeat(MAX_BODY_BYTES - 1), "b".repeat(20_000));
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{text}",
+            text.len()
+        );
+        let (server, _request) = http_server(response).await;
+        let options = options(HttpProtocol::Http, HttpMethod::Get, server);
+
+        let result = fetch(&options, server).await.unwrap();
+
+        assert!(result.body_truncated);
+        assert_eq!(result.body, "a".repeat(MAX_BODY_BYTES - 1));
+    }
+
+    #[tokio::test]
+    async fn a_body_of_exactly_the_limit_is_not_truncated() {
+        let text = "a".repeat(MAX_BODY_BYTES);
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{text}",
+            text.len()
+        );
+        let (server, _request) = http_server(response).await;
+        let options = options(HttpProtocol::Http, HttpMethod::Get, server);
+
+        let result = fetch(&options, server).await.unwrap();
+
+        assert!(!result.body_truncated);
+        assert_eq!(result.body.len(), MAX_BODY_BYTES);
+    }
+
+    #[tokio::test]
+    async fn an_error_status_is_a_result_and_a_redirect_is_not_followed() {
+        let (server, _request) =
+            http_server("HTTP/1.1 404 Not Found\r\nContent-Length: 4\r\n\r\ngone").await;
+        let result = fetch(
+            &options(HttpProtocol::Http, HttpMethod::Get, server),
+            server,
+        )
+        .await;
+        let result = result.unwrap();
+        assert_eq!(result.status, 404);
+        assert_eq!(result.body, "gone");
+
+        let (server, _request) = http_server(
+            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/internal\r\nContent-Length: 0\r\n\r\n",
+        )
+        .await;
+        let result = fetch(
+            &options(HttpProtocol::Http, HttpMethod::Get, server),
+            server,
+        )
+        .await;
+        let result = result.unwrap();
+        assert_eq!(result.status, 302);
+        assert_eq!(header(&result, "location"), ["http://127.0.0.1:1/internal"]);
+    }
+
+    #[tokio::test]
+    async fn headers_beyond_the_limit_are_left_out() {
+        let mut response = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n".to_owned();
+        for index in 0..40 {
+            response.push_str(&format!("X-Filler-{index}: {}\r\n", "v".repeat(1_000)));
+        }
+        response.push_str("\r\n");
+        let (server, _request) = http_server(response).await;
+        let options = options(HttpProtocol::Http, HttpMethod::Head, server);
+
+        let result = fetch(&options, server).await.unwrap();
+
+        assert!(result.headers_truncated);
+        let reported: usize = result
+            .headers
+            .iter()
+            .map(|header| header.name.len() + header.value.len())
+            .sum();
+        assert!(reported <= MAX_HEADER_BYTES, "{reported}");
+        assert!(reported > MAX_HEADER_BYTES - 2_000, "{reported}");
+    }
+
+    #[tokio::test]
+    async fn the_host_option_replaces_the_target_in_the_request() {
+        let (server, request) = http_server("HTTP/1.1 204 No Content\r\n\r\n").await;
+        let mut options = options(HttpProtocol::Http, HttpMethod::Head, server);
+        options.host = Some("ping.bb".to_owned());
+
+        let result = fetch(&options, server).await.unwrap();
+
+        let request = request.await.unwrap().to_lowercase();
+        assert!(request.contains(&format!("\r\nhost: ping.bb:{}\r\n", server.port())));
+        assert_eq!(result.url, format!("http://ping.bb:{}/", server.port()));
+    }
+
+    #[tokio::test]
+    async fn something_that_is_not_http_is_an_error() {
+        let (server, _request) = http_server("SSH-2.0-OpenSSH_9.9\r\n").await;
+        let options = options(HttpProtocol::Http, HttpMethod::Head, server);
+
+        let result = fetch(&options, server).await;
+
+        assert!(matches!(result, Err(HttpError::Exchange(_))), "{result:?}");
+    }
+
+    #[tokio::test]
+    async fn a_server_that_never_answers_times_out() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = listener.local_addr().unwrap();
+        let options = options(HttpProtocol::Http, HttpMethod::Head, server);
+
+        // The connection is accepted by the kernel but never served.
+        let unrelated = testing::self_signed(&["unrelated.example"]).roots;
+        let result = fetch_with(&options, server, unrelated, 200).await;
+
+        assert!(
+            matches!(
+                result,
+                Err(HttpError::Timeout {
+                    timeout_ms: 200,
+                    stage: "waiting for the response"
+                })
+            ),
+            "{result:?}"
+        );
+        drop(listener);
+    }
+
+    #[tokio::test]
+    async fn a_closed_port_cannot_be_connected_to() {
+        // Bound and dropped, so nothing listens on the port any more.
+        let server = TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let options = options(HttpProtocol::Http, HttpMethod::Head, server);
+
+        let result = fetch(&options, server).await;
+
+        assert!(matches!(result, Err(HttpError::Connect(_))), "{result:?}");
+    }
+
+    #[tokio::test]
+    async fn an_https_request_describes_the_tls_session_and_certificate() {
+        let identity = testing::self_signed(&["localhost", "alt.example"]);
+        let (server, request) =
+            https_server(&identity, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").await;
+        let options = options(HttpProtocol::Https, HttpMethod::Get, server);
+
+        let result = fetch_with(&options, server, identity.roots.clone(), TIMEOUT_MS)
+            .await
+            .unwrap();
+
+        assert!(request.await.unwrap().starts_with("GET / HTTP/1.1\r\n"));
+        assert_eq!(result.status, 200);
+        assert_eq!(result.body, "ok");
+        assert_eq!(result.url, format!("https://localhost:{}/", server.port()));
+        assert!(result.timings.tls_ms.is_some());
+
+        let tls = result.tls.unwrap();
+        assert_eq!(tls.version, "TLSv1.3");
+        assert!(
+            tls.cipher_suite.starts_with("TLS13_"),
+            "{}",
+            tls.cipher_suite
+        );
+        assert!(tls.verified, "{:?}", tls.error);
+        assert_eq!(tls.error, None);
+
+        let certificate = tls.certificate.unwrap();
+        assert_eq!(certificate.subject_alt_names, ["localhost", "alt.example"]);
+        assert_eq!(certificate.subject, certificate.issuer);
+        assert_eq!(
+            certificate.fingerprint_sha256,
+            hex(&Sha256::digest(&identity.certificate))
+        );
+        for timestamp in [&certificate.not_before, &certificate.not_after] {
+            assert_eq!(timestamp.len(), "2026-01-01T00:00:00Z".len(), "{timestamp}");
+            assert!(timestamp.ends_with('Z'), "{timestamp}");
+        }
+        assert!(certificate.not_before < certificate.not_after);
+    }
+
+    #[tokio::test]
+    async fn an_untrusted_certificate_is_reported_but_the_request_is_still_made() {
+        let identity = testing::self_signed(&["localhost"]);
+        let (server, _request) =
+            https_server(&identity, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").await;
+        let options = options(HttpProtocol::Https, HttpMethod::Head, server);
+
+        // Nothing vouches for the server's certificate.
+        let result = fetch(&options, server).await.unwrap();
+
+        assert_eq!(result.status, 200);
+        let tls = result.tls.unwrap();
+        assert!(!tls.verified);
+        assert!(tls.error.is_some());
+        assert!(tls.certificate.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_certificate_for_another_name_is_reported() {
+        let identity = testing::self_signed(&["localhost"]);
+        let (server, _request) =
+            https_server(&identity, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").await;
+        let mut options = options(HttpProtocol::Https, HttpMethod::Head, server);
+        // The name asked for in the handshake is the `host` option.
+        options.host = Some("ping.bb".to_owned());
+
+        let result = fetch_with(&options, server, identity.roots.clone(), TIMEOUT_MS)
+            .await
+            .unwrap();
+
+        let tls = result.tls.unwrap();
+        assert!(!tls.verified);
+        let error = tls.error.unwrap();
+        assert!(error.contains("not valid for name \"ping.bb\""), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_plain_http_server_fails_the_tls_handshake() {
+        // Answers whatever arrives, as a web server does with a TLS hello on
+        // its plain port.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _client) = listener.accept().await.unwrap();
+            let _ = stream.read(&mut [0u8; 1024]).await;
+            let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").await;
+        });
+        let options = options(HttpProtocol::Https, HttpMethod::Head, server);
+
+        let result = fetch(&options, server).await;
+
+        assert!(matches!(result, Err(HttpError::Handshake(_))), "{result:?}");
+    }
+
+    #[test]
+    fn the_host_header_names_the_port_only_when_it_is_unusual() {
+        let mut options = HttpOptions::new("ping.bb");
+        assert_eq!(host_header(&options), "ping.bb");
+        assert_eq!(url(&options), "https://ping.bb/");
+
+        options.port = Some(8443);
+        assert_eq!(host_header(&options), "ping.bb:8443");
+
+        options.protocol = HttpProtocol::Http;
+        options.port = Some(80);
+        assert_eq!(host_header(&options), "ping.bb");
+
+        options.target = "2606:4700:4700::1111".to_owned();
+        assert_eq!(host_header(&options), "[2606:4700:4700::1111]");
+        options.port = Some(8080);
+        assert_eq!(url(&options), "http://[2606:4700:4700::1111]:8080/");
+    }
+
+    #[test]
+    fn a_character_cut_in_half_is_dropped() {
+        let cut = |text: &str, len: usize| {
+            let mut bytes = text.as_bytes()[..len].to_vec();
+            trim_partial_char(&mut bytes);
+            String::from_utf8(bytes).unwrap()
+        };
+
+        assert_eq!(cut("abc", 3), "abc");
+        assert_eq!(cut("abé", 3), "ab");
+        assert_eq!(cut("abé", 4), "abé");
+        assert_eq!(cut("a€", 2), "a");
+        assert_eq!(cut("a€", 3), "a");
+        assert_eq!(cut("a€", 4), "a€");
+        assert_eq!(cut("😀", 3), "");
+        assert_eq!(cut("😀", 4), "😀");
+        assert_eq!(cut("", 0), "");
+    }
+
+    #[test]
+    fn bytes_that_are_not_text_are_left_alone() {
+        // Only continuation bytes: there is no character to complete.
+        let mut bytes = vec![0x80, 0x80, 0x80, 0x80, 0x80];
+        trim_partial_char(&mut bytes);
+        assert_eq!(bytes.len(), 5);
+    }
+
+    #[test]
+    fn timestamps_are_formatted_as_utc() {
+        assert_eq!(rfc3339(0), "1970-01-01T00:00:00Z");
+        assert_eq!(rfc3339(951_782_400), "2000-02-29T00:00:00Z");
+        assert_eq!(rfc3339(951_868_799), "2000-02-29T23:59:59Z");
+        assert_eq!(rfc3339(1_767_225_600), "2026-01-01T00:00:00Z");
+        assert_eq!(rfc3339(4_102_444_800), "2100-01-01T00:00:00Z");
+        assert_eq!(rfc3339(-1), "1969-12-31T23:59:59Z");
+        assert_eq!(rfc3339(1_709_210_096), "2024-02-29T12:34:56Z");
+    }
+
+    #[test]
+    fn something_that_is_not_a_certificate_has_no_description() {
+        assert_eq!(certificate_info(b"not a certificate"), None);
+    }
+
+    #[test]
+    fn long_names_are_shortened_at_a_character_boundary() {
+        let long = "é".repeat(MAX_NAME_CHARS + 10);
+
+        assert_eq!(shortened(long).chars().count(), MAX_NAME_CHARS);
+        assert_eq!(shortened("CN=ping.bb".to_owned()), "CN=ping.bb");
+    }
+}

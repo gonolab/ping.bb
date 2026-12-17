@@ -21,7 +21,7 @@ use tokio_tungstenite::tungstenite::http::{HeaderValue, StatusCode, Uri};
 use tokio_tungstenite::tungstenite::{self, Message};
 
 use crate::target::TargetPolicy;
-use crate::{dns, ping, traceroute};
+use crate::{dns, http, ping, traceroute};
 
 /// Tests beyond this many at once are refused rather than queued, so one
 /// probe's uplink is never saturated by measurements.
@@ -305,6 +305,9 @@ async fn run_test(request: &MeasurementRequest, policy: TargetPolicy) -> TestSta
         MeasurementRequest::Dns(options) => dns::measure(options, policy)
             .await
             .map(MeasurementResult::Dns),
+        MeasurementRequest::Http(options) => http::measure(options, policy)
+            .await
+            .map(|result| MeasurementResult::Http(Box::new(result))),
     };
     match outcome {
         Ok(result) => TestState::Finished { result },
@@ -326,8 +329,7 @@ where
 mod tests {
     use std::net::SocketAddr;
 
-    use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
-    use rustls::{RootCertStore, ServerConfig};
+    use rustls::RootCertStore;
     use serde_json::{Value, json};
     use tokio::net::TcpListener;
     use tokio_rustls::TlsAcceptor;
@@ -435,28 +437,15 @@ mod tests {
 
     impl TlsServer {
         async fn start() -> Self {
-            let generated = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])
-                .expect("a self-signed certificate");
-            let certificate = generated.cert.der().clone();
-            let key = PrivatePkcs8KeyDer::from(generated.signing_key.serialize_der());
-
-            let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-            let server_config = ServerConfig::builder_with_provider(provider)
-                .with_safe_default_protocol_versions()
-                .unwrap()
-                .with_no_client_auth()
-                .with_single_cert(vec![certificate.clone()], PrivateKeyDer::Pkcs8(key))
-                .unwrap();
-            let mut roots = RootCertStore::empty();
-            roots.add(certificate).unwrap();
+            let identity = tls::testing::self_signed(&["localhost"]);
 
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
             Self {
                 listener,
-                acceptor: TlsAcceptor::from(Arc::new(server_config)),
+                acceptor: identity.acceptor,
                 address,
-                roots,
+                roots: identity.roots,
             }
         }
 

@@ -7,6 +7,7 @@ use std::time::Duration;
 use pingbb_proto::measurement::OptionsError;
 
 use crate::dns::DnsError;
+use crate::http::HttpError;
 use crate::target::TargetError;
 
 /// Large enough for the biggest reply we can provoke plus its IP header.
@@ -22,6 +23,8 @@ pub enum MeasureError {
     Socket(#[from] io::Error),
     #[error(transparent)]
     Dns(#[from] DnsError),
+    #[error(transparent)]
+    Http(#[from] HttpError),
 }
 
 /// Identifiers differ between concurrent measurements in this process and are

@@ -313,6 +313,15 @@ async fn invalid_requests_are_rejected_before_reaching_a_probe() {
         json!({ "type": "dns", "target": "ping.bb", "queryType": "ANY" }),
         json!({ "type": "dns", "target": "ping.bb", "resolver": "1.1.1.1/53" }),
         json!({ "type": "dns", "target": "ping.bb", "timeoutMs": 60000 }),
+        json!({ "type": "http", "target": "https://ping.bb/" }),
+        json!({ "type": "http", "target": "ping.bb", "method": "POST" }),
+        json!({ "type": "http", "target": "ping.bb", "protocol": "ftp" }),
+        json!({ "type": "http", "target": "ping.bb", "port": 0 }),
+        json!({ "type": "http", "target": "ping.bb", "port": 70000 }),
+        json!({ "type": "http", "target": "ping.bb", "path": "/a b" }),
+        json!({ "type": "http", "target": "ping.bb", "path": "/\r\nX-Injected: 1" }),
+        json!({ "type": "http", "target": "ping.bb", "host": "evil\r\nX-Injected: 1" }),
+        json!({ "type": "http", "target": "ping.bb", "timeoutMs": 60000 }),
         json!("not an object"),
     ] {
         let (status, error) = api.create(body.clone()).await;
@@ -613,5 +622,74 @@ async fn a_dns_query_travels_to_a_probe_and_its_answer_back() {
         })
         .await;
     assert_eq!(finished["request"]["queryType"], "MX");
+    assert_eq!(finished["results"][0]["result"], result);
+}
+
+#[tokio::test]
+async fn an_http_request_travels_to_a_probe_and_its_response_back() {
+    let api = TestApi::start().await;
+    let mut probe = api.connect_probe().await;
+
+    let (status, created) = api
+        .create(json!({ "type": "http", "target": "ping.bb", "method": "GET", "path": "/status" }))
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let id = created["id"].as_str().unwrap();
+
+    // The probe is sent the options with the defaults filled in.
+    let measure = probe.receive().await;
+    assert_eq!(measure["request"]["type"], "http");
+    assert_eq!(measure["request"]["protocol"], "https");
+    assert_eq!(measure["request"]["method"], "GET");
+    assert_eq!(measure["request"]["path"], "/status");
+    assert_eq!(measure["request"]["timeoutMs"], 10000);
+
+    let result = json!({
+        "type": "http",
+        "target": "ping.bb",
+        "resolvedAddress": "192.0.2.1",
+        "url": "https://ping.bb/status",
+        "status": 200,
+        "httpVersion": "1.1",
+        "headers": [{ "name": "content-type", "value": "text/plain" }],
+        "headersTruncated": false,
+        "body": "ok\n",
+        "bodyTruncated": false,
+        "tls": {
+            "version": "TLSv1.3",
+            "cipherSuite": "TLS13_AES_256_GCM_SHA384",
+            "verified": true,
+            "certificate": {
+                "subject": "CN=ping.bb",
+                "issuer": "CN=Example CA",
+                "subjectAltNames": ["ping.bb"],
+                "notBefore": "2026-01-01T00:00:00Z",
+                "notAfter": "2026-04-01T00:00:00Z",
+                "fingerprintSha256": "00",
+            },
+        },
+        "timings": {
+            "dnsMs": 1.5,
+            "tcpMs": 10.25,
+            "tlsMs": 20.5,
+            "firstByteMs": 30.0,
+            "downloadMs": 0.5,
+            "totalMs": 62.75,
+        },
+    });
+    probe
+        .send(json!({
+            "type": "report",
+            "measurementId": id,
+            "state": { "status": "finished", "result": result },
+        }))
+        .await;
+
+    let finished = api
+        .eventually(&format!("/v1/measurements/{id}"), |measurement| {
+            measurement["status"] == "finished"
+        })
+        .await;
+    assert_eq!(finished["request"]["type"], "http");
     assert_eq!(finished["results"][0]["result"], result);
 }
