@@ -450,3 +450,15 @@ development.
 ```bash
 cargo test --workspace
 ```
+
+The tests pass on a machine that may not send ICMP at all. To see that the
+probe really measures where you run it, build the workspace and let it
+measure the machine itself:
+
+```bash
+scripts/smoke.sh
+```
+
+This starts an API and a probe from `target/debug`, or from the directory
+you name, and runs a ping, a traceroute, an MTR and an HTTP measurement
+against `127.0.0.1`. CI runs both on Linux and macOS.
