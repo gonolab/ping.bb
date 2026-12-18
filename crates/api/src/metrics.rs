@@ -196,7 +196,7 @@ impl Metrics {
         );
         gauge(
             "pingbb_storage_up",
-            "Whether the API can read its storage: 1 or 0.",
+            "Whether the API can read its storage and write to it: 1 or 0.",
             u64::from(gauges.storage_up),
         );
 

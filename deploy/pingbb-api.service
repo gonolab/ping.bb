@@ -5,6 +5,9 @@ Description=ping.bb API
 Documentation=https://github.com/gonolab/ping.bb
 After=network-online.target
 Wants=network-online.target
+# Started again for as long as it takes: an API that cannot open its database
+# because the disk is full comes back by itself once there is room.
+StartLimitIntervalSec=0
 
 [Service]
 User=pingbb
@@ -40,7 +43,7 @@ ExecStart=/usr/local/bin/pingbb-api \
     $PINGBB_API_OPTIONS
 
 Restart=on-failure
-RestartSec=2
+RestartSec=5
 # Exit status 2 is a mistake in the configuration, which a restart would only
 # repeat.
 RestartPreventExitStatus=2

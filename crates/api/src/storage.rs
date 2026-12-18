@@ -89,6 +89,25 @@ pub enum StorageError {
     Unreadable(#[from] serde_json::Error),
 }
 
+impl StorageError {
+    /// Whether trying again later may work without anybody changing
+    /// anything about the file: a full disk, a file another process holds,
+    /// a read that failed. A file that is not a database, or not ours, or
+    /// not ours to open, stays what it is.
+    pub fn may_pass(&self) -> bool {
+        use rusqlite::ErrorCode::{
+            DatabaseBusy, DatabaseLocked, DiskFull, OutOfMemory, SystemIoFailure,
+        };
+        match self {
+            Self::Database(rusqlite::Error::SqliteFailure(failure, _)) => matches!(
+                failure.code,
+                DiskFull | DatabaseBusy | DatabaseLocked | SystemIoFailure | OutOfMemory
+            ),
+            _ => false,
+        }
+    }
+}
+
 /// The database. Every method leaves it consistent, also when it fails.
 pub struct Storage {
     db: Connection,
@@ -417,11 +436,18 @@ impl Storage {
         Ok(changed)
     }
 
-    pub fn measurement(&self, id: &str) -> Result<Option<Measurement>, StorageError> {
+    /// The measurement with that ID, unless its retention is over at `now`:
+    /// such a one is as good as forgotten, also while forgetting it, which
+    /// is a write, does not work.
+    pub fn measurement(&self, id: &str, now: u64) -> Result<Option<Measurement>, StorageError> {
         let found: Option<(i64, String)> = self
             .db
-            .prepare_cached("SELECT seq, request FROM measurements WHERE id = ?1")?
-            .query_row(params![id], |row| Ok((row.get(0)?, row.get(1)?)))
+            .prepare_cached(
+                "SELECT seq, request FROM measurements WHERE id = ?1 AND expires_at > ?2",
+            )?
+            .query_row(params![id, now as i64], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
             .optional()?;
         let Some((seq, request)) = found else {
             return Ok(None);
@@ -455,6 +481,30 @@ impl Storage {
             request: serde_json::from_str(&request)?,
             results,
         }))
+    }
+
+    /// When a measurement was created, in seconds since the Unix epoch.
+    pub fn created_at(&self, id: &str) -> Result<Option<u64>, StorageError> {
+        let created: Option<i64> = self
+            .db
+            .prepare_cached("SELECT created_at FROM measurements WHERE id = ?1")?
+            .query_row(params![id], |row| row.get(0))
+            .optional()?;
+        Ok(created.map(|seconds| seconds.max(0) as u64))
+    }
+
+    /// Whether the database takes a write: one is made and undone. Reading
+    /// works on a full disk, and writing does not.
+    pub fn check_write(&mut self) -> Result<(), StorageError> {
+        let tx = self.db.transaction()?;
+        tx.execute(
+            "INSERT OR REPLACE INTO allowances (kind, key, in_use, saved_at)
+             VALUES ('check', '', 0, 0)",
+            [],
+        )?;
+        tx.execute("DELETE FROM allowances WHERE kind = 'check'", [])?;
+        tx.commit()?;
+        Ok(())
     }
 
     /// Forgets the measurements past their retention. Returns how many.
@@ -565,6 +615,12 @@ impl Storage {
             .execute_batch("DROP TABLE tests; DROP TABLE measurements;")
             .unwrap();
     }
+
+    /// Makes every write fail while reads go on working, the way a full
+    /// disk does, or lets writes through again.
+    pub(crate) fn refuse_writes_for_test(&mut self, refuse: bool) {
+        self.db.pragma_update(None, "query_only", refuse).unwrap();
+    }
 }
 
 #[cfg(test)]
@@ -634,7 +690,7 @@ mod tests {
     }
 
     fn states(storage: &Storage, id: &str) -> Vec<TestState> {
-        let measurement = storage.measurement(id).unwrap().unwrap();
+        let measurement = storage.measurement(id, 0).unwrap().unwrap();
         measurement.results.into_iter().map(|r| r.state).collect()
     }
 
@@ -644,7 +700,7 @@ mod tests {
 
         insert(&mut storage, "m1", &["p1", "p2"], 100);
 
-        let measurement = storage.measurement("m1").unwrap().unwrap();
+        let measurement = storage.measurement("m1", 0).unwrap().unwrap();
         assert_eq!(measurement.id, "m1");
         assert_eq!(measurement.status, MeasurementStatus::InProgress);
         assert_eq!(measurement.request, request());
@@ -652,7 +708,7 @@ mod tests {
         assert_eq!(measurement.results[0].probe, probe("p1"));
         assert_eq!(measurement.results[1].probe, probe("p2"));
         assert_eq!(storage.tests(), 2);
-        assert_eq!(storage.measurement("m2").unwrap(), None);
+        assert_eq!(storage.measurement("m2", 0).unwrap(), None);
     }
 
     #[test]
@@ -672,7 +728,7 @@ mod tests {
             [done.clone(), TestState::InProgress]
         );
         assert!(storage.record("m1", "p2", &done).unwrap());
-        let measurement = storage.measurement("m1").unwrap().unwrap();
+        let measurement = storage.measurement("m1", 0).unwrap().unwrap();
         assert_eq!(measurement.status, MeasurementStatus::Finished);
     }
 
@@ -707,9 +763,9 @@ mod tests {
         insert(&mut storage, "m2", &["p1", "p2"], 4);
         insert(&mut storage, "m3", &["p1", "p2"], 4);
 
-        assert_eq!(storage.measurement("m1").unwrap(), None);
-        assert!(storage.measurement("m2").unwrap().is_some());
-        assert!(storage.measurement("m3").unwrap().is_some());
+        assert_eq!(storage.measurement("m1", 0).unwrap(), None);
+        assert!(storage.measurement("m2", 0).unwrap().is_some());
+        assert!(storage.measurement("m3", 0).unwrap().is_some());
         assert_eq!(storage.tests(), 4);
         assert_eq!(storage.measurements().unwrap(), 2);
         let rows: i64 = storage
@@ -734,7 +790,7 @@ mod tests {
         assert_eq!(storage.tests(), 3);
         assert_eq!(storage.expire(1000).unwrap(), 2);
 
-        assert_eq!(storage.measurement("m1").unwrap(), None);
+        assert_eq!(storage.measurement("m1", 0).unwrap(), None);
         assert_eq!(storage.tests(), 0);
     }
 
@@ -762,6 +818,62 @@ mod tests {
     }
 
     #[test]
+    fn a_measurement_past_its_retention_is_not_read_even_while_it_is_still_there() {
+        let mut storage = Storage::in_memory();
+        insert(&mut storage, "m1", &["p1"], 100);
+
+        // It expires at 1000, and nothing has forgotten it.
+        assert!(storage.measurement("m1", 999).unwrap().is_some());
+        assert_eq!(storage.measurement("m1", 1000).unwrap(), None);
+        assert_eq!(storage.measurements().unwrap(), 1);
+        assert_eq!(storage.created_at("m1").unwrap(), Some(100));
+        assert_eq!(storage.created_at("m2").unwrap(), None);
+    }
+
+    #[test]
+    fn only_what_may_pass_is_worth_another_try() {
+        let failure = |code: i32| {
+            StorageError::Database(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(code),
+                None,
+            ))
+        };
+        // SQLITE_FULL, SQLITE_BUSY, SQLITE_IOERR.
+        for code in [13, 5, 10] {
+            assert!(failure(code).may_pass(), "{code}");
+        }
+        // SQLITE_NOTADB, SQLITE_CANTOPEN, SQLITE_PERM, SQLITE_READONLY.
+        for code in [26, 14, 3, 8] {
+            assert!(!failure(code).may_pass(), "{code}");
+        }
+        assert!(!StorageError::Foreign.may_pass());
+        assert!(!StorageError::Newer { found: 9 }.may_pass());
+
+        // A file that is no database is found out on opening it.
+        let file = TempFile::new("not-a-database");
+        std::fs::write(&file.0, "tokens, most likely").unwrap();
+        let problem = Storage::open(&file.0, 0).err().unwrap();
+        assert!(!problem.may_pass(), "{problem}");
+    }
+
+    #[test]
+    fn a_database_that_cannot_be_written_to_says_so() {
+        let mut storage = Storage::in_memory();
+        insert(&mut storage, "m1", &["p1"], 100);
+        storage.check_write().unwrap();
+
+        storage.refuse_writes_for_test(true);
+        assert!(storage.check_write().is_err());
+        // Reading is another matter.
+        storage.check().unwrap();
+        assert!(storage.measurement("m1", 0).unwrap().is_some());
+
+        storage.refuse_writes_for_test(false);
+        storage.check_write().unwrap();
+        assert_eq!(storage.allowances().unwrap(), []);
+    }
+
+    #[test]
     fn the_room_that_is_taken_is_counted_the_same_as_it_is_read_from_a_file() {
         let file = TempFile::new("bytes");
         let counted = {
@@ -786,7 +898,7 @@ mod tests {
             };
             storage.insert(&soon, 6).unwrap();
             // That pushed out the oldest, and this forgets the newest.
-            assert_eq!(storage.measurement("m1").unwrap(), None);
+            assert_eq!(storage.measurement("m1", 0).unwrap(), None);
             assert_eq!(storage.expire(200).unwrap(), 1);
             assert_eq!(storage.tests(), 4);
             storage.bytes()
@@ -829,7 +941,7 @@ mod tests {
 
         let storage = Storage::open(&file.0, 5000).unwrap();
 
-        assert_eq!(storage.measurement("m1").unwrap(), None);
+        assert_eq!(storage.measurement("m1", 0).unwrap(), None);
         assert_eq!(storage.tests(), 0);
     }
 

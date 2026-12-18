@@ -370,7 +370,12 @@ async fn main() -> ExitCode {
             Ok(storage) => (storage, path.display().to_string()),
             Err(problem) => {
                 eprintln!("pingbb-api: {}: {problem}", path.display());
-                return ExitCode::from(2);
+                // A full disk may have room the next time: that is not the
+                // status that tells a service manager to give up.
+                return match problem.may_pass() {
+                    true => ExitCode::FAILURE,
+                    false => ExitCode::from(2),
+                };
             }
         },
         None => (Storage::in_memory(), "memory".to_owned()),

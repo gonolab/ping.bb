@@ -7,6 +7,7 @@
 
 use std::collections::HashMap;
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::Duration;
 
@@ -15,7 +16,7 @@ use axum::http::HeaderName;
 use pingbb_proto::blocklist::Blocklist;
 use pingbb_proto::location::LocationFilter;
 use pingbb_proto::measurement::{
-    Measurement, MeasurementCreated, MeasurementRequest, ProbeInfo, TestState,
+    Measurement, MeasurementCreated, MeasurementRequest, MeasurementStatus, ProbeInfo, TestState,
 };
 use pingbb_proto::rate::{Buckets, Rate, address_key, ipv6_network};
 use pingbb_proto::version::Version;
@@ -39,6 +40,12 @@ use crate::web::{Contact, Pages, PublicUrl};
 const PROBE_OUTBOX_CAPACITY: usize = 32;
 
 const SWEEP_INTERVAL: Duration = Duration::from_secs(60);
+
+/// What a test is failed with when its probe did not report in time.
+const TIMED_OUT: &str = "timed out waiting for the probe";
+/// How long past its time a test is read as timed out although the storage
+/// does not say so: the storage is told at that time, and takes a moment.
+const OVERDUE_GRACE: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -192,6 +199,10 @@ struct Inner {
     // No two of these locks are ever held at the same time.
     probes: Mutex<Probes>,
     storage: Mutex<Storage>,
+    /// Whether the storage last failed to take a write. It can be read
+    /// from while it cannot be written to, on a full disk for one, and an
+    /// API in that state creates no measurement and keeps no result.
+    storage_failing: AtomicBool,
     limiter: Mutex<Limiter>,
     /// A channel so that the probes' connections hear of a new list.
     blocklist: watch::Sender<Arc<Blocklist>>,
@@ -315,6 +326,7 @@ impl AppState {
                 banned: Blocklist::default(),
             }),
             storage: Mutex::new(storage),
+            storage_failing: AtomicBool::new(false),
             limiter: Mutex::new(limiter),
             blocklist: watch::Sender::default(),
             metrics: Metrics::default(),
@@ -555,13 +567,36 @@ impl AppState {
             let mut ticker = tokio::time::interval(SWEEP_INTERVAL);
             loop {
                 ticker.tick().await;
-                let expired = state.storage().expire(state.0.clock.now());
-                stored(expired, "forgetting old measurements");
-                state.limiter().sweep(Instant::now().into_std());
-                state.probes().attempts.sweep(Instant::now().into_std());
-                state.save_allowances();
+                state.sweep();
             }
         });
+    }
+
+    /// What the sweeper does every minute.
+    fn sweep(&self) {
+        let expired = self.storage().expire(self.0.clock.now());
+        self.wrote(expired, "forgetting old measurements");
+        self.limiter().sweep(Instant::now().into_std());
+        self.probes().attempts.sweep(Instant::now().into_std());
+        self.save_allowances();
+        // Nothing above need have written anything, so whether the storage
+        // takes a write again is asked outright.
+        if self.0.storage_failing.load(Ordering::Relaxed) {
+            let written = self.storage().check_write();
+            if self.wrote(written.map(|()| true), "checking that it takes a write") {
+                self.0.storage_failing.store(false, Ordering::Relaxed);
+                info!("the storage takes writes again");
+            }
+        }
+    }
+
+    /// The value a write to storage returned, or nothing of its kind if it
+    /// failed. Like [`stored`], and what [`AppState::healthy`] goes by.
+    fn wrote<T: Default>(&self, result: Result<T, StorageError>, doing: &str) -> T {
+        if result.is_err() {
+            self.0.storage_failing.store(true, Ordering::Relaxed);
+        }
+        stored(result, doing)
     }
 
     /// Writes what callers have used of their allowances to storage, so
@@ -572,7 +607,7 @@ impl AppState {
         let saved = self
             .storage()
             .save_allowances(&snapshot, self.0.clock.now());
-        stored(saved, "saving the allowances");
+        self.wrote(saved, "saving the allowances");
     }
 
     /// How many bytes the stored measurements take, as the text they are
@@ -600,11 +635,11 @@ impl AppState {
         admitted
     }
 
-    /// Whether the API can do its work: whether it can read its storage.
-    /// Having no probe is not a fault of the API, and is reported next to
-    /// this, not as this.
+    /// Whether the API can do its work: whether it can read its storage,
+    /// and the storage took what was last written to it. Having no probe is
+    /// not a fault of the API, and is reported next to this, not as this.
     pub fn healthy(&self) -> bool {
-        self.storage().check().is_ok()
+        !self.0.storage_failing.load(Ordering::Relaxed) && self.storage().check().is_ok()
     }
 
     /// How many probes are connected.
@@ -627,7 +662,7 @@ impl AppState {
         let (stored_measurements, stored_tests, stored_bytes, storage_up) = {
             let storage = self.storage();
             let measurements = storage.measurements();
-            let up = measurements.is_ok();
+            let up = measurements.is_ok() && !self.0.storage_failing.load(Ordering::Relaxed);
             let (tests, bytes) = (storage.tests(), storage.bytes());
             (measurements.unwrap_or_default(), tests, bytes, up)
         };
@@ -799,7 +834,7 @@ impl AppState {
         let failed = self
             .storage()
             .fail_probe(probe_id, "the probe disconnected");
-        let failed = stored(failed, "failing the tests of a probe that left");
+        let failed = self.wrote(failed, "failing the tests of a probe that left");
         self.0.metrics.lost(Loss::ProbeDisconnected, failed);
     }
 
@@ -899,8 +934,10 @@ impl AppState {
         let inserted = self.storage().insert(&new, self.0.config.max_stored_tests);
         if let Err(error) = inserted {
             error!(%error, "a measurement could not be stored");
+            self.0.storage_failing.store(true, Ordering::Relaxed);
             return Err(CreateError::Unavailable);
         }
+        self.0.storage_failing.store(false, Ordering::Relaxed);
 
         for (info, outbox) in &chosen {
             let message = ApiMessage::Measure {
@@ -957,7 +994,7 @@ impl AppState {
             other => other,
         };
         let recorded = self.storage().record(measurement_id, probe_id, &state);
-        let recorded = stored(recorded, "storing a report");
+        let recorded = self.wrote(recorded, "storing a report");
         if recorded {
             self.0.metrics.reported(&state);
         }
@@ -966,21 +1003,41 @@ impl AppState {
 
     /// The measurement and what its probes have reported so far, or `None`
     /// if there is none with that ID, or no longer.
+    ///
+    /// What time has settled is read as settled, whether or not the
+    /// storage could be told: a measurement past its retention is gone, and
+    /// a test past its time has timed out. Otherwise a disk that fills up
+    /// would leave measurements in progress for ever.
     pub fn measurement(&self, id: &str) -> Result<Option<Measurement>, Unavailable> {
         if !is_measurement_id(id) {
             return Ok(None);
         }
-        self.storage().measurement(id).map_err(|error| {
+        let now = self.0.clock.now();
+        let read = {
+            let storage = self.storage();
+            storage.measurement(id, now).and_then(|found| {
+                let Some(mut measurement) = found else {
+                    return Ok(None);
+                };
+                if measurement.status == MeasurementStatus::InProgress {
+                    let created_at = storage.created_at(id)?.unwrap_or(now);
+                    let waited = Duration::from_secs(now.saturating_sub(created_at));
+                    if waited > self.0.config.test_timeout + OVERDUE_GRACE {
+                        give_up(&mut measurement);
+                    }
+                }
+                Ok(Some(measurement))
+            })
+        };
+        read.map_err(|error| {
             error!(%error, measurement = id, "a measurement could not be read");
             Unavailable
         })
     }
 
     fn fail_unfinished(&self, measurement_id: &str) {
-        let failed = self
-            .storage()
-            .fail_measurement(measurement_id, "timed out waiting for the probe");
-        let failed = stored(failed, "failing the tests of a measurement that timed out");
+        let failed = self.storage().fail_measurement(measurement_id, TIMED_OUT);
+        let failed = self.wrote(failed, "failing the tests of a measurement that timed out");
         self.0.metrics.lost(Loss::TimedOut, failed);
     }
 
@@ -991,6 +1048,13 @@ impl AppState {
     #[cfg(test)]
     pub(crate) fn break_storage(&self) {
         self.storage().break_for_test();
+    }
+
+    /// Makes the storage refuse writes, as a full disk does, or take them
+    /// again.
+    #[cfg(test)]
+    pub(crate) fn fill_disk(&self, full: bool) {
+        self.storage().refuse_writes_for_test(full);
     }
 
     fn storage(&self) -> MutexGuard<'_, Storage> {
@@ -1034,6 +1098,17 @@ pub(crate) fn is_measurement_id(id: &str) -> bool {
             .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+/// Ends the tests of `measurement` that are still in progress, as timed
+/// out.
+fn give_up(measurement: &mut Measurement) {
+    for report in &mut measurement.results {
+        if report.state == TestState::InProgress {
+            report.state = failed(TIMED_OUT);
+        }
+    }
+    measurement.status = MeasurementStatus::Finished;
+}
+
 fn failed(error: &str) -> TestState {
     TestState::Failed {
         error: error.to_owned(),
@@ -1042,7 +1117,7 @@ fn failed(error: &str) -> TestState {
 
 #[cfg(test)]
 mod tests {
-    use pingbb_proto::measurement::{MeasurementResult, MeasurementStatus};
+    use pingbb_proto::measurement::MeasurementResult;
     use pingbb_proto::ping::{PingOptions, PingResult, PingStats};
 
     use super::*;
@@ -1434,6 +1509,53 @@ mod tests {
 
         assert_eq!(read(&state, &old.id), None);
         assert!(read(&state, &young.id).is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_storage_that_takes_no_writes_is_not_healthy_and_time_still_passes() {
+        let config = Config::default();
+        let (timeout, retention) = (config.test_timeout, config.retention);
+        let state = AppState::new(config, Auth::Disabled);
+        let (probe, _inbox) = state.register_probe(None, "0.1.0".into());
+        let created = create(&state, Some(1), &[]).unwrap();
+        assert!(state.healthy());
+
+        // The disk fills up. Nothing has been written since, so nothing
+        // has failed yet.
+        state.fill_disk(true);
+        assert!(state.healthy());
+        assert_eq!(create(&state, Some(1), &[]), None);
+        assert!(!state.healthy());
+        let text = state.metrics_text();
+        assert!(text.contains("\npingbb_storage_up 0\n"), "{text}");
+
+        // The probe's report is lost, and that the test timed out cannot be
+        // written down either. It is read as timed out all the same.
+        assert!(!state.record_report(&probe.id, &created.id, finished()));
+        tokio::time::sleep(timeout + Duration::from_secs(1)).await;
+        let measurement = read(&state, &created.id).unwrap();
+        assert_eq!(measurement.status, MeasurementStatus::InProgress);
+        tokio::time::sleep(OVERDUE_GRACE).await;
+        let measurement = read(&state, &created.id).unwrap();
+        assert_eq!(measurement.status, MeasurementStatus::Finished);
+        assert_eq!(measurement.results[0].state, failed(TIMED_OUT));
+
+        // Sweeping forgets nothing and finds the storage as it was.
+        state.sweep();
+        assert!(!state.healthy());
+        tokio::time::sleep(retention).await;
+        state.sweep();
+        assert_eq!(read(&state, &created.id), None);
+        assert_eq!(state.stored(), (1, 1, 0));
+
+        // There is room again: the next sweep finds out, and catches up.
+        state.fill_disk(false);
+        assert!(!state.healthy());
+        state.sweep();
+        assert!(state.healthy());
+        state.sweep();
+        assert_eq!(state.stored(), (0, 0, 0));
+        assert!(create(&state, Some(1), &[]).is_some());
     }
 
     #[tokio::test(start_paused = true)]

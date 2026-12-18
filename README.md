@@ -622,7 +622,7 @@ curl -s http://127.0.0.1:9100/metrics
 | `pingbb_tests_lost_total{reason}` | Tests the API failed itself: `probe_disconnected` or `timed_out`. |
 | `pingbb_requests_refused_total` | Requests answered `429` for coming too fast. |
 | `pingbb_stored_measurements`, `pingbb_stored_tests`, `pingbb_stored_bytes` | What is kept right now, and the room it takes. |
-| `pingbb_storage_up` | `1` while the API can read its storage. |
+| `pingbb_storage_up` | `1` while the API can read its storage and write to it. |
 
 Nothing in them names a caller or a target.
 
