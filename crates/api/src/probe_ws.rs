@@ -1,21 +1,30 @@
 //! The WebSocket endpoint probes connect to.
+//!
+//! A probe with a token is one the operator knows. If the API takes probes
+//! from anyone, one without a token is known by the address it connects
+//! from and by nothing else: it is counted and located by that address, it
+//! gets no name, and everything it reports is marked as a stranger's.
 
+use std::ops::Not;
 use std::sync::Arc;
 
 use axum::body::Bytes;
 use axum::extract::State;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade, close_code};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use pingbb_proto::blocklist::Blocklist;
 use pingbb_proto::measurement::ProbeInfo;
+use pingbb_proto::version::Version;
 use pingbb_proto::wire::{
-    ApiMessage, HEARTBEAT_INTERVAL, HEARTBEAT_TIMEOUT, PROTOCOL_VERSION, ProbeMessage,
+    self, ApiMessage, HEARTBEAT_INTERVAL, HEARTBEAT_TIMEOUT, PROTOCOL_VERSION, ProbeMessage,
 };
 use tokio::sync::{mpsc, watch};
 use tokio::time::{Duration, Instant, MissedTickBehavior};
 use tracing::{info, warn};
 
 use crate::auth::ProbeAccess;
+use crate::error::ApiError;
+use crate::metrics::ProbeRefusal;
 use crate::state::AppState;
 
 /// A report holds one measurement result, a few kilobytes at most.
@@ -25,31 +34,63 @@ const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_VERSION_LEN: usize = 32;
 
 /// The token is checked before the upgrade, so a probe without a valid one is
-/// answered with a plain HTTP error and never gets a WebSocket.
+/// answered with a plain HTTP error and never gets a WebSocket. Neither does
+/// a probe without a token whose address is banned or tries too often.
 pub async fn connect(
     access: ProbeAccess,
     upgrade: WebSocketUpgrade,
     State(state): State<AppState>,
 ) -> Response {
+    if let Some(address) = access.public {
+        if state.bans_probe(address) {
+            state.count_probe_refusal(ProbeRefusal::Banned);
+            return ApiError::ProbeBanned.into_response();
+        }
+        if let Err((rate, retry_after)) = state.admit_probe_attempt(address) {
+            return ApiError::TooManyRequests { rate, retry_after }.into_response();
+        }
+    }
     upgrade
         .max_message_size(MAX_MESSAGE_BYTES)
         .on_upgrade(|socket| serve_probe(socket, state, access))
 }
 
 async fn serve_probe(mut socket: WebSocket, state: AppState, access: ProbeAccess) {
-    let ProbeAccess { name, token } = access;
+    let ProbeAccess {
+        name,
+        token,
+        public,
+    } = access;
+    // Who was turned away, for the log. The address of a probe with a token
+    // is not looked at.
+    let from = public.map_or_else(|| "-".to_owned(), |address| address.to_string());
     let hello = tokio::time::timeout(HELLO_TIMEOUT, read_hello(&mut socket)).await;
     let version = match hello {
         Ok(Ok(version)) => version,
         Ok(Err(reason)) => {
-            warn!(reason, "probe refused");
+            warn!(reason, address = %from, "probe refused");
             return close(&mut socket, close_code::POLICY, reason).await;
         }
         Err(_elapsed) => {
-            warn!("probe refused: no hello received in time");
+            warn!(address = %from, "probe refused: no hello received in time");
             return close(&mut socket, close_code::POLICY, "no hello received in time").await;
         }
     };
+
+    // An older probe ignores the options it does not know and so measures
+    // something other than what was asked: it is not given any work.
+    if let Some(oldest) = state.config().min_probe_version
+        && version
+            .parse::<Version>()
+            .is_ok_and(|version| version >= oldest)
+            .not()
+    {
+        state.count_probe_refusal(ProbeRefusal::Outdated);
+        let name = name.as_deref().unwrap_or("-");
+        warn!(name, address = %from, version, %oldest, "probe refused: too old");
+        let reason = format!("this API takes probes from version {oldest} on: upgrade this one");
+        return close(&mut socket, wire::close::OUTDATED, &reason).await;
+    }
 
     // The probe is told what not to measure before it is registered, and so
     // before any measurement can be on its way to it.
@@ -71,17 +112,40 @@ async fn serve_probe(mut socket: WebSocket, state: AppState, access: ProbeAccess
         }
     }
 
-    let (probe, mut outbox) = state.register_probe_with_token(name, token, version);
+    let registered = match public {
+        Some(address) => state.register_public_probe(address, version),
+        None => Ok(state.register_probe_with_token(name, token, version)),
+    };
+    let (probe, mut outbox) = match registered {
+        Ok(registered) => registered,
+        Err(reason) => {
+            warn!(%reason, address = %from, "probe refused");
+            return close(&mut socket, wire::close::NO_ROOM, &reason.to_string()).await;
+        }
+    };
     let name = probe.name.as_deref().unwrap_or("-");
-    info!(probe = %probe.id, name, version = %probe.version, "probe connected");
+    // The address of a probe without a token is logged because it is the
+    // only handle on it: what a ban of a misbehaving probe has to name.
+    info!(
+        probe = %probe.id,
+        name,
+        version = %probe.version,
+        address = %from,
+        country = probe.location.as_ref().map_or("-", |location| location.country.as_str()),
+        "probe connected"
+    );
 
     // The token was checked when the connection was opened, and the tokens
     // may have been replaced since. From here on, replacing them finds this
     // probe among the connected ones.
     let reason = if state.accepts_probe(probe.name.as_deref(), token.as_ref()) {
         let reason = run_session(&mut socket, &state, &probe, &mut outbox, &mut blocklist).await;
-        // Whoever closed the outbox did so for one of two reasons.
-        if reason == REPLACED && !state.accepts_probe(probe.name.as_deref(), token.as_ref()) {
+        // Whoever closed the outbox did so for one of three reasons.
+        if reason != REPLACED {
+            reason
+        } else if public.is_some_and(|address| state.bans_probe(address)) {
+            BANNED
+        } else if !state.accepts_probe(probe.name.as_deref(), token.as_ref()) {
             TOKEN_REMOVED
         } else {
             reason
@@ -134,7 +198,9 @@ async fn send(socket: &mut WebSocket, message: &ApiMessage) -> Result<(), axum::
     socket.send(Message::text(json)).await
 }
 
-async fn close(socket: &mut WebSocket, code: u16, reason: &'static str) {
+/// Closes the connection and says why. A reason has to fit a WebSocket
+/// control frame, which holds 123 bytes of it.
+async fn close(socket: &mut WebSocket, code: u16, reason: &str) {
     let frame = CloseFrame {
         code,
         reason: reason.into(),
@@ -145,6 +211,7 @@ async fn close(socket: &mut WebSocket, code: u16, reason: &'static str) {
 
 const REPLACED: &str = "replaced by a newer connection with the same token";
 const TOKEN_REMOVED: &str = "the probe's token is no longer accepted";
+const BANNED: &str = "the API takes no probes from this address";
 
 /// Relays measurement requests to the probe and its reports into the state
 /// until the connection ends. Returns why it ended.

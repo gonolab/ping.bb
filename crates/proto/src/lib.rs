@@ -13,4 +13,5 @@ pub mod ping;
 pub mod rate;
 pub mod target;
 pub mod traceroute;
+pub mod version;
 pub mod wire;

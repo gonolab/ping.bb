@@ -114,6 +114,19 @@ function span(seconds) {
   return `${seconds} seconds`;
 }
 
+/// Names the makers of the data that probes are located with, if they ask
+/// to be named. Nothing is shown if the API has no such data.
+async function loadCredits() {
+  try {
+    const credits = await api('GET', '/v1/credits');
+    const lines = credits.geoip || [];
+    $('credits').textContent = lines.join(' ');
+    $('credits').hidden = lines.length === 0;
+  } catch {
+    // The page works without them.
+  }
+}
+
 /// Asks the API how many tests are left and shows it next to the form.
 async function loadLimits() {
   try {
@@ -174,7 +187,7 @@ const plural = (count, word) => `${count} ${word}${count === 1 ? '' : 's'}`;
 /// Where a probe is, for a heading: "Tokyo, Japan".
 function placeOf(probe) {
   const location = probe.location;
-  if (!location) return probe.name || 'Unnamed probe';
+  if (!location) return probe.name || (probe.public ? 'Public probe' : 'Unnamed probe');
   return [location.city, countryName(location.country)].filter(Boolean).join(', ');
 }
 
@@ -216,7 +229,7 @@ function renderProbes() {
   const sorted = [...probes].sort((a, b) => placeOf(a).localeCompare(placeOf(b)));
   const rows = sorted.map((probe) =>
     el('tr', null,
-      el('td', { text: probe.name || '–' }),
+      el('td', { class: probe.public ? 'dim' : null, text: probe.name || (probe.public ? 'public' : '–') }),
       el('td', { text: probe.location ? placeOf(probe) : '–' }),
       el('td', { text: probe.location ? CONTINENTS[probe.location.continent] : '–' }),
       el('td', { class: 'wrap', text: networkOf(probe.location) || '–' }),
@@ -558,7 +571,9 @@ function drawMeasurement(measurement) {
 
 function probeCard(report) {
   const { probe } = report;
-  const sub = [networkOf(probe.location), probe.location && probe.name].filter(Boolean).join(' · ');
+  const sub = [networkOf(probe.location), probe.location && probe.name, probe.public && 'public probe']
+    .filter(Boolean)
+    .join(' · ');
   const badge = el('span', { class: 'badge' });
   const card = el('article', { class: 'card probe-card' },
     el('div', { class: 'probe-head' },
@@ -891,6 +906,7 @@ function start() {
     if (loaded) loadLimits();
     openFromHash();
   });
+  loadCredits();
   setInterval(() => {
     if (!document.hidden && !$('token-dialog').open) loadProbes().then((loaded) => loaded && loadLimits());
   }, PROBES_REFRESH_MS);

@@ -22,6 +22,14 @@
         <li>Anyone who has the link of a measurement sees what is in it. Do not put anything secret into one.</li>
       </ul>
 
+      <h2>When you run a probe</h2>
+      <ul>
+        <li>A probe that connects with a token is known by the name the operator gave that token, and is shown where the operator says it is.</li>
+        <li>A probe that connects without a token is known by <strong>the address it connects from</strong>, and by nothing else. The service keeps that address in memory for as long as the probe is connected, to count the probes of one address and of one network, and writes it to the log when the probe connects or is turned away. This is what lets a probe that misbehaves be told apart and shut out.</li>
+        <li>That address is never shown to anyone. What is shown of such a probe, in the list of probes and in every measurement it ran, is the country, the city and the network that a database of addresses gives for it, the version of the probe, and that it is a public one. The lookup happens on the operator's machine: the address is not sent anywhere for it. Bear in mind that a city and a network together can narrow down who you are.</li>
+        <li>The target of every measurement your probe runs, and the networks on the way, see your address, as with any traffic you send.</li>
+      </ul>
+
       <h2>Passing it on</h2>
       <p>Nothing is sold, and nothing is used for advertising. The log is used to stop misuse, and is given to an authority only where the law requires it.</p>
 

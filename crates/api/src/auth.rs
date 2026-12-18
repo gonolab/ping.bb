@@ -487,20 +487,39 @@ fn parse_address(text: &str) -> Option<IpAddr> {
         .or_else(|| text.parse().ok().map(|address: SocketAddr| address.ip()))
 }
 
-/// Extractor that lets a request through only with a probe token.
+/// Extractor that lets a probe's request through: with a probe token, or
+/// without any if the API takes probes from anyone.
+///
+/// As with clients, a request that presents a token is judged by that
+/// token: a wrong one is refused, so that a probe whose token was mistyped
+/// does not quietly become a stranger's.
 pub struct ProbeAccess {
-    /// The name the probe's token is listed under; `None` when
-    /// authentication is disabled.
+    /// The name the probe's token is listed under; `None` without a token.
     pub name: Option<String>,
     /// The token it presented, to tell when that token is taken off the
     /// list while the probe is connected.
     pub(crate) token: Option<TokenDigest>,
+    /// The address of a probe that was let in without a token, which is all
+    /// that is known about it. `None` for one with a token, and when
+    /// authentication is disabled and nobody is told apart.
+    pub(crate) public: Option<IpAddr>,
 }
 
 impl FromRequestParts<AppState> for ProbeAccess {
     type Rejection = ApiError;
 
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
+        let config = state.config();
+        let without_token = config.public_probes.is_some()
+            && !parts.headers.contains_key(AUTHORIZATION)
+            && matches!(*state.auth(), Auth::Tokens(_));
+        if without_token {
+            return Ok(Self {
+                name: None,
+                token: None,
+                public: Some(client_address(parts, config)),
+            });
+        }
         let name = check(parts, state, Role::Probe)?;
         let token = parts
             .headers
@@ -509,7 +528,11 @@ impl FromRequestParts<AppState> for ProbeAccess {
             .map(digest)
             // Without authentication a token means nothing.
             .filter(|_| name.is_some());
-        Ok(Self { name, token })
+        Ok(Self {
+            name,
+            token,
+            public: None,
+        })
     }
 }
 

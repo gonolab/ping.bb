@@ -17,7 +17,8 @@ StateDirectoryMode=0700
 UMask=0077
 
 # Options to add to the command below, for example to let callers in without
-# a token. Set your own in a drop-in:
+# a token, or probes (see "Public probes" in deploy/README.md). Set your own
+# in a drop-in:
 #
 #     systemctl edit pingbb-api
 #

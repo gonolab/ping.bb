@@ -132,6 +132,20 @@ pub enum MeasurementResult {
     Mtr(MtrResult),
 }
 
+impl MeasurementResult {
+    /// The type of the measurement this is the result of, as requests name
+    /// it.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Ping(_) => "ping",
+            Self::Traceroute(_) => "traceroute",
+            Self::Dns(_) => "dns",
+            Self::Http(_) => "http",
+            Self::Mtr(_) => "mtr",
+        }
+    }
+}
+
 /// Where one probe stands with a measurement. A probe runs each measurement
 /// once, and that single run is called a test.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -208,13 +222,23 @@ pub struct ProbeInfo {
     /// Identifies one connection: a probe gets a new ID when it reconnects.
     pub id: String,
     /// The name the probe's token is listed under at the API. Stable across
-    /// reconnects; absent when the API runs without authentication.
+    /// reconnects; absent for a probe that connected without a token.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     pub version: String,
-    /// Where the probe is, if the API has been told.
+    /// Whether the probe is run by someone the API's operator does not
+    /// know: it connected without a token, and its location is what its
+    /// address suggests. What such a probe reports is nobody's word but
+    /// its own.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub public: bool,
+    /// Where the probe is, if the API has been told or could tell.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub location: Option<ProbeLocation>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 #[cfg(test)]
@@ -426,6 +450,7 @@ mod tests {
                 id: "p1".into(),
                 name: Some("tokyo-1".into()),
                 version: "0.1.0".into(),
+                public: false,
                 location: None,
             },
             state: TestState::Failed {

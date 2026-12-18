@@ -74,7 +74,9 @@ struct RunArgs {
     api: String,
 
     /// File holding this probe's token. Without it the token is read from
-    /// the PINGBB_PROBE_TOKEN environment variable
+    /// the PINGBB_PROBE_TOKEN environment variable. With neither, or with
+    /// an empty file, the probe connects without a token, which an API
+    /// that takes probes from anyone accepts
     #[arg(long, value_name = "FILE")]
     token_file: Option<PathBuf>,
 
@@ -444,6 +446,10 @@ fn agent_config(args: &RunArgs) -> Result<AgentConfig, String> {
 /// Reads the token from the file if one is given, else from the environment.
 /// There is deliberately no command-line option for the token itself: other
 /// users of the machine can see a process's arguments.
+///
+/// An empty file, or an empty variable, is no token: the probe then
+/// connects as a stranger, to an API that takes such probes. That lets a
+/// service be installed the same way with a token and without.
 fn read_token(file: Option<&Path>) -> Result<Option<String>, String> {
     let token = match file {
         Some(path) => std::fs::read_to_string(path)
@@ -456,7 +462,8 @@ fn read_token(file: Option<&Path>) -> Result<Option<String>, String> {
             }
         },
     };
-    Ok(Some(token.trim().to_owned()))
+    let token = token.trim();
+    Ok((!token.is_empty()).then(|| token.to_owned()))
 }
 
 /// Exits with 0 if any reply arrived, 1 if none did, and 2 if the measurement
@@ -1101,5 +1108,22 @@ mod tests {
             printable("a\u{1b}[2Jb\r\n\tc"),
             "a\u{fffd}[2Jb\u{fffd}\n\tc"
         );
+    }
+
+    #[test]
+    fn an_empty_token_file_means_no_token() {
+        let path = std::env::temp_dir().join(format!("pingbb-token-{}", fastrand::u64(..)));
+
+        std::fs::write(&path, " \n").unwrap();
+        assert_eq!(read_token(Some(&path)), Ok(None));
+        std::fs::write(&path, "  secret-0123456789\n").unwrap();
+        assert_eq!(
+            read_token(Some(&path)),
+            Ok(Some("secret-0123456789".to_owned()))
+        );
+        std::fs::remove_file(&path).unwrap();
+        // A file that was asked for and is not there is a mistake, not a
+        // probe without a token.
+        assert!(read_token(Some(&path)).is_err());
     }
 }

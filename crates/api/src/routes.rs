@@ -165,6 +165,24 @@ pub async fn health(State(state): State<AppState>) -> Response {
     (code, [(header::CACHE_CONTROL, "no-store")], Json(view)).into_response()
 }
 
+/// Response of `GET /v1/credits`.
+#[derive(Serialize)]
+pub struct CreditsView {
+    /// The credit owed for the data that probes without a token are
+    /// located with, one line per maker.
+    geoip: Vec<&'static str>,
+}
+
+/// `GET /v1/credits`: whose data the service shows, where the makers ask to
+/// be named for it. Needs no token and is not counted against any limit.
+pub async fn credits(State(state): State<AppState>) -> Response {
+    let view = CreditsView {
+        geoip: state.geoip_attributions(),
+    };
+    // The databases change a few times a month.
+    ([(header::CACHE_CONTROL, "max-age=300")], Json(view)).into_response()
+}
+
 /// `GET /metrics`, on the listener for monitoring.
 pub async fn metrics(State(state): State<AppState>) -> Response {
     let content_type = "text/plain; version=0.0.4; charset=utf-8";

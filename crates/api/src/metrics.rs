@@ -24,6 +24,16 @@ const REFUSALS: [&str; 6] = [
     "no_probes",
     "storage",
 ];
+/// Why a probe was turned away, in the order of [`ProbeRefusal`].
+const PROBE_REFUSALS: [&str; 7] = [
+    "banned",
+    "attempts",
+    "full",
+    "address",
+    "network",
+    "outdated",
+    "wrong_result",
+];
 /// How a probe's test can end without the probe saying so.
 const LOSSES: [&str; 2] = ["probe_disconnected", "timed_out"];
 
@@ -38,6 +48,26 @@ pub(crate) struct Metrics {
     lost: [AtomicU64; LOSSES.len()],
     requests_refused: AtomicU64,
     probe_connections: AtomicU64,
+    probes_refused: [AtomicU64; PROBE_REFUSALS.len()],
+}
+
+/// Why a probe was turned away, or what it reported was.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum ProbeRefusal {
+    /// Its address is one the operator takes no probes from.
+    Banned,
+    /// Its address tried to connect too often.
+    Attempts,
+    /// The API has all the probes without a token that it takes.
+    Full,
+    /// Another probe is connected from its address.
+    Address,
+    /// Its network has all the probes it may have.
+    Network,
+    /// It is older than the API accepts.
+    Outdated,
+    /// It answered a measurement with the result of another kind.
+    WrongResult,
 }
 
 /// Why the API gave up on a test itself.
@@ -51,6 +81,8 @@ pub(crate) enum Loss {
 pub(crate) struct Gauges {
     pub started_at: u64,
     pub probes_connected: usize,
+    /// Those of them that connected without a token.
+    pub public_probes_connected: usize,
     pub stored_measurements: usize,
     pub stored_tests: usize,
     pub storage_up: bool,
@@ -106,6 +138,10 @@ impl Metrics {
         add(&self.probe_connections, 1);
     }
 
+    pub fn probe_refused(&self, refusal: ProbeRefusal) {
+        add(&self.probes_refused[refusal as usize], 1);
+    }
+
     /// Everything, in the Prometheus text exposition format.
     pub fn render(&self, gauges: &Gauges) -> String {
         let mut text = String::with_capacity(4096);
@@ -133,6 +169,11 @@ impl Metrics {
             "pingbb_probes_connected",
             "Probes that are connected right now.",
             gauges.probes_connected as u64,
+        );
+        gauge(
+            "pingbb_public_probes_connected",
+            "Probes connected right now that came without a token.",
+            gauges.public_probes_connected as u64,
         );
         gauge(
             "pingbb_stored_measurements",
@@ -196,6 +237,12 @@ impl Metrics {
             "reason",
             &by(&LOSSES, &self.lost),
         );
+        counters(
+            "pingbb_probes_refused_total",
+            "Probes that were turned away, and results that were not believed.",
+            "reason",
+            &by(&PROBE_REFUSALS, &self.probes_refused),
+        );
 
         let mut counter = |name: &str, help: &str, value: u64| {
             family(&mut text, name, "counter", help);
@@ -231,6 +278,7 @@ mod tests {
         Gauges {
             started_at: 1_700_000_000,
             probes_connected: 3,
+            public_probes_connected: 2,
             stored_measurements: 5,
             stored_tests: 12,
             storage_up: true,
@@ -276,6 +324,7 @@ mod tests {
 
         for line in [
             "pingbb_probes_connected 3",
+            "pingbb_public_probes_connected 2",
             "pingbb_stored_measurements 5",
             "pingbb_stored_tests 12",
             "pingbb_storage_up 1",

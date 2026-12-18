@@ -22,6 +22,9 @@ http-body-util = "0.1"
 hyper = { version = "1", default-features = false, features = ["client", "http1", "http2"] }
 hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
 libc = "0.2"
+# Reads the database that says where an address is, for probes that connect
+# without a token.
+maxminddb = { version = "0.34", default-features = false }
 # The Public Suffix List, compiled in: it says where a registered domain
 # starts, which is what the limit of a target is counted by.
 psl = "2"

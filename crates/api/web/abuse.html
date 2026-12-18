@@ -15,6 +15,7 @@
 
       <h2>Having it stopped</h2>
       <p>Say which hostnames, addresses or networks must not be measured. They are put on a list that the service checks before it accepts a measurement and that every probe checks before it sends a packet. A hostname on the list covers every name under it.</p>
+      <p>For a probe to refuse an address it has to know it: the addresses on the list – not the hostnames, and not who asked for them to be listed – are sent to every probe, and can be seen by whoever runs one.</p>
       <p>To find who caused traffic you have seen, the operator needs the target, the time with its time zone, and the address the traffic came from. A few lines of a log or a packet capture help.</p>
 {{contact}}
 

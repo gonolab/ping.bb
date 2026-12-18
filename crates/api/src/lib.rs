@@ -2,13 +2,15 @@
 //!
 //! Clients create measurements over HTTP. Probes keep a WebSocket open, are
 //! handed those measurements and report the results back. Both identify
-//! themselves with a bearer token; see [`auth`]. The API also serves a web
+//! themselves with a bearer token, unless the API is told to take them
+//! without one; see [`auth`]. The API also serves a web
 //! page that is such a client, and the pages that say what the service may
 //! be used for, what it records and whom to ask to have its traffic stopped.
 
 pub mod auth;
 mod error;
 pub mod follow;
+pub mod geoip;
 pub mod limits;
 pub mod locations;
 mod metrics;
@@ -25,7 +27,7 @@ use axum::routing::{get, post};
 use pingbb_proto::wire::PROBE_WS_PATH;
 
 pub use crate::auth::Auth;
-pub use crate::state::{AppState, Config};
+pub use crate::state::{AppState, Config, NoRoom, PublicProbes};
 pub use crate::web::{Contact, PublicUrl};
 
 /// A measurement request is a few hundred bytes of JSON.
@@ -58,6 +60,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/measurements/{id}", get(routes::get_measurement))
         .route("/v1/probes", get(routes::list_probes))
         .route("/v1/limits", get(routes::limits))
+        .route("/v1/credits", get(routes::credits))
         .route("/healthz", get(routes::health))
         .route(PROBE_WS_PATH, get(probe_ws::connect))
         .fallback(routes::not_found)

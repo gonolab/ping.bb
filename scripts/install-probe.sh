@@ -3,6 +3,7 @@
 # the one that is installed.
 #
 #   sudo sh install-probe.sh --api wss://api.example.com --token-file token.txt
+#   sudo sh install-probe.sh --api wss://api.example.com --no-token
 #
 # It downloads the release for this machine's architecture, checks it against
 # the release's checksums, and installs
@@ -20,6 +21,10 @@
 # read from a file, from the PINGBB_PROBE_TOKEN variable or, failing both,
 # asked for on the terminal: not taken from the command line, where every
 # user of the machine could see it.
+#
+# An API that takes probes from anyone needs no token: `--no-token` installs
+# the probe without one. The token file is then empty, which is how the
+# probe knows.
 set -eu
 
 REPOSITORY="gonolab/ping.bb"
@@ -28,6 +33,7 @@ MIN_SYSTEMD=247
 
 api=""
 token_file=""
+no_token=false
 version="latest"
 archive=""
 root=""
@@ -42,6 +48,8 @@ Usage: install-probe.sh --api <URL> [options]
                        the first time; kept on an update.
   --token-file <FILE>  File holding the probe's token. Without it the token
                        comes from PINGBB_PROBE_TOKEN or is asked for.
+  --no-token           Connect without a token, to an API that takes probes
+                       from anyone. Forgets a token installed before.
   --version <TAG>      Release to install, e.g. v0.1.0 (default: the latest)
   --archive <FILE>     Install from this release archive and download nothing
   --root <DIR>         Install into DIR instead of / and leave systemd alone,
@@ -66,6 +74,7 @@ while [ "$#" -gt 0 ]; do
     case "$1" in
         --api) api=$(value "$@"); shift 2 ;;
         --token-file) token_file=$(value "$@"); shift 2 ;;
+        --no-token) no_token=true; shift ;;
         --version) version=$(value "$@"); shift 2 ;;
         --archive) archive=$(value "$@"); shift 2 ;;
         --root) root=$(value "$@"); shift 2 ;;
@@ -137,7 +146,9 @@ elif [ ! -f "$dropin" ]; then
 fi
 
 token=""
-if [ -n "$token_file" ]; then
+if $no_token; then
+    [ -z "$token_file" ] || fail "--no-token and --token-file contradict each other"
+elif [ -n "$token_file" ]; then
     [ -r "$token_file" ] || fail "cannot read $token_file"
     token=$(cat "$token_file")
 elif [ -n "${PINGBB_PROBE_TOKEN:-}" ]; then
@@ -157,7 +168,9 @@ elif [ ! -f "$token_path" ]; then
         fail "give the probe's token with --token-file or in PINGBB_PROBE_TOKEN"
     fi
 fi
-if [ -n "$token_file$token" ] || [ ! -f "$token_path" ]; then
+if $no_token; then
+    :
+elif [ -n "$token_file$token" ] || [ ! -f "$token_path" ]; then
     case "$token" in
         '') fail "the token is empty" ;;
         *[!A-Za-z0-9._~+/=-]*) fail "the token has characters no token has: is it the right file?" ;;
@@ -225,7 +238,12 @@ if [ -n "$api" ]; then
     mv -f "$dropin.new" "$dropin"
 fi
 
-if [ -n "$token" ]; then
+if $no_token; then
+    # Empty, which the probe reads as having no token. The file has to be
+    # there for the unit to hand it over.
+    (umask 077 && : >"$token_path.new")
+    mv -f "$token_path.new" "$token_path"
+elif [ -n "$token" ]; then
     # Created unreadable to others before the token goes in.
     (umask 077 && printf '%s\n' "$token" >"$token_path.new")
     mv -f "$token_path.new" "$token_path"

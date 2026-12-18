@@ -42,7 +42,8 @@ curl -s http://127.0.0.1:8080/v1/measurements/<id>
 | `GET /v1/measurements/{id}` | client | The measurement and one result per probe. `status` is `inProgress` until every probe has answered. |
 | `GET /v1/probes` | client | The probes connected right now, with their location. |
 | `GET /v1/limits` | client | What the caller may still ask for (see "Rate limits"). |
-| `GET /v1/probes/ws` | probe | The WebSocket probes connect to. See `crates/proto/src/wire.rs` for the protocol. |
+| `GET /v1/probes/ws` | probe | The WebSocket probes connect to. See `crates/proto/src/wire.rs` for the protocol. With `--public-probes` it also takes probes without a token (see "Public probes"). |
+| `GET /v1/credits` | none | Whose data the service shows, where the makers ask to be named: the databases public probes are located with. |
 | `GET /healthz` | none | Whether the API can do its work (see "Health and metrics"). |
 | `GET /` | none | The web page (see "Web page"), with `/app.css`, `/app.js` and `/favicon.svg`. |
 | `GET /terms`, `/privacy`, `/abuse` | none | What the service may be used for, what it records, and how to have its traffic stopped (see "Terms, privacy and abuse"). |
@@ -377,6 +378,77 @@ A measurement gets fewer probes than it asked for when there are not enough,
 and is refused with `422` when there is none at all. The location of each
 probe is part of its result.
 
+### Public probes
+
+With `--public-probes` anyone can run a probe: one that connects without a
+token is taken in. The probes the operator gave a token stay what they
+were; a probe that presents a token is still judged by it, so a mistyped
+token is refused and does not quietly turn the probe into a stranger's.
+
+```bash
+cargo run -p pingbb-api -- --tokens tokens.txt --public-probes --geoip-city GeoLite2-City.mmdb --geoip-asn GeoLite2-ASN.mmdb
+```
+
+A public probe is known by the address it connects from and by nothing
+else:
+
+- It has no name, and is marked `"public": true` in the list of probes and
+  in every result it reports. The web page shows the mark. Its address is
+  never shown; it is in the API's log, which is how a probe that
+  misbehaves can be found.
+- It is where its address is, according to the databases below. It does not
+  say where it is, and the locations file says nothing about it.
+- One address has one public probe (an IPv6 /64 counts as one address), a
+  /24 has four (IPv6: a /48), and `--max-public-probes` are connected at
+  once, 500 by default. A probe there is no room for is told so and asks
+  again every five minutes. A second probe behind an address does not push
+  the first one out.
+- One address may ask to connect twelve times a minute and is answered
+  `429` beyond that.
+
+Behind a reverse proxy this needs `--client-ip-header`, and should have
+`--proxy-secret-file` (see "Rate limits"): otherwise every probe seems to
+come from the proxy's address, and only the first gets in.
+
+**Where an address is** comes from databases in MaxMind's format, which the
+API does not ship and does not download: `--geoip-city` for the country,
+city and coordinates, `--geoip-asn` for the network. Either may be left
+out, but without a country a probe has no location.
+
+| Database | Where from | Asks for |
+|---|---|---|
+| GeoLite2 City (or Country) and GeoLite2 ASN | [MaxMind](https://dev.maxmind.com/geoip/geolite2-free-geolocation-data/), with a free account and its licence key | Agreeing to the GeoLite2 licence, keeping the files up to date, and naming MaxMind where the data is shown |
+| DB-IP City Lite and ASN Lite | [DB-IP](https://db-ip.com/db/lite.php), no account | Naming DB-IP, with a link, where the data is shown |
+
+`GET /v1/credits` returns the line each maker asks for, and the web page
+shows it at its foot. The files are looked at once a minute and read again
+when they are replaced; one that is not there when the API starts is read
+when it appears. They are held in memory: about 60 MB for GeoLite2 City,
+a few for the country and ASN databases. Such a database is right about
+the country most of the time and about the city less often, and a probe
+behind a VPN is where the VPN is.
+
+**Shutting a probe out.** `--banned-probes <FILE>` lists the addresses and
+networks no public probe is taken from, one per line as in the blocklist.
+It is read again within five seconds of a change, and a connected probe it
+then lists is dropped. The address of a public probe is in the log line of
+its connection, next to the ID its results carry.
+
+**What this does not do.** Nothing proves that a public probe measured what
+it reports. The API checks that a result is of the kind that was asked
+for, and nothing more; whoever reads a result sees whether its probe was
+public and decides what that is worth. A public probe learns the targets of
+the measurements it is given, and the addresses on the blocklist.
+
+### Probe versions
+
+A probe ignores the options it is too old to know: asked for a traceroute
+over TCP, a probe from before that existed sends ICMP and reports it as
+asked. `--min-probe-version 0.2.0` turns away every probe older than that,
+with a token or without. Such a probe logs that it has to be upgraded and
+asks again once an hour. The version of each probe is in the list of
+probes.
+
 ### Web page
 
 The API serves a page at `/` that runs measurements from the browser: pick a
@@ -471,6 +543,8 @@ curl -s http://127.0.0.1:9100/metrics
 | `pingbb_build_info{version}` | The version that is running. |
 | `pingbb_start_time_seconds` | When the API started. |
 | `pingbb_probes_connected` | Probes connected right now. |
+| `pingbb_public_probes_connected` | Those of them that came without a token. |
+| `pingbb_probes_refused_total{reason}` | Probes turned away: `banned`, `attempts` (connecting too often), `full`, `address`, `network` (no room), `outdated`; and `wrong_result`, results that were not of the kind asked for. |
 | `pingbb_probe_connections_total` | Times a probe connected; a probe that keeps reconnecting shows here. |
 | `pingbb_measurements_created_total{type}` | Measurements accepted, by type. |
 | `pingbb_tests_created_total{type}` | Tests handed to probes: one for each probe of a measurement. |
@@ -549,8 +623,8 @@ nginx site, with the steps to set them up on a Linux server.
 - **The blocklist only knows what it is told.** Listing a name does not
   list the addresses behind it. A traceroute to somewhere else still names
   the routers of a listed network it passes through. And whoever runs a
-  probe sees the listed addresses and networks, which will include
-  strangers once probes are open to the public.
+  probe sees the listed addresses and networks, which with
+  `--public-probes` is anyone.
 - **Every client token has the same allowance.**
 - **No TLS in the API itself.** It relies on a reverse proxy for that.
 - **A single API instance.** The database is a local file and the probes
@@ -561,9 +635,10 @@ nginx site, with the steps to set them up on a Linux server.
   probe checks no signature itself, in a trace either.
 - **HTTP has no HTTP/3**, no custom request headers and no compressed
   responses.
-- **Locations are declared by hand** in the locations file. They are not
-  looked up from a probe's address, which opening probes to the public will
-  need.
+- **Public probes are taken on trust.** What one reports is not compared
+  with what other probes see, a measurement cannot ask for trusted probes
+  only, and a public probe is where a database says its address is, which
+  can be wrong.
 
 ## Probe
 
@@ -578,13 +653,25 @@ the `PINGBB_PROBE_TOKEN` environment variable or in a file:
 pingbb-probe run --api wss://api.example.com --token-file /etc/pingbb/token
 ```
 
+An API that takes probes from anyone (see "Public probes") needs no token:
+
+```bash
+pingbb-probe run --api wss://api.example.com
+```
+
+An empty token file means the same, so that a service can be set up either
+way. Such a probe is listed without a name, as a public one, wherever its
+address is said to be.
+
 - `wss://` URLs are verified against the public root certificates built
   into the probe. `--ca-file <PEM>` trusts the certificates in that file
   instead, for an API behind a private certificate authority.
 - The probe refuses to send its token over plain `ws://` to another machine,
   where anyone on the path could read it. `--allow-plaintext` lifts this for
   a network you trust.
-- When the connection drops, the probe reconnects with exponential backoff.
+- When the connection drops, the probe reconnects with exponential backoff,
+  up to a minute. Told that the API has no room for it, it asks again
+  every five minutes; told that it is too old, once an hour.
 - Stopped with Ctrl-C or `SIGTERM`, the probe closes its connection first, so
   the API knows that it left and did not just lose its network.
 - The probe runs at most 8 tests at once and measures one address at most 30

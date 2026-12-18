@@ -176,6 +176,55 @@ cannot read its database. For Prometheus, add
 address ("Health and metrics" in the README lists what is counted). Do not
 put the metrics behind nginx: they say how much the service is used.
 
+### Public probes
+
+To let anyone run a probe, add `--public-probes` to the API's options, and
+say where the databases of addresses are and whom not to take a probe from
+(see "Public probes" in the README for what all of this means):
+
+```bash
+install -m 0640 -o root -g pingbb /dev/null /etc/pingbb/banned-probes.txt
+```
+
+```bash
+install -d -m 0750 -o root -g pingbb /etc/pingbb/geoip
+```
+
+```bash
+systemctl edit pingbb-api
+```
+
+```ini
+[Service]
+Environment="PINGBB_API_OPTIONS=--anonymous --public-probes --geoip-city /etc/pingbb/geoip/GeoLite2-City.mmdb --geoip-asn /etc/pingbb/geoip/GeoLite2-ASN.mmdb --banned-probes /etc/pingbb/banned-probes.txt"
+```
+
+The databases are yours to fetch: download GeoLite2 City and GeoLite2 ASN
+from your MaxMind account (or the Lite databases from DB-IP), and put the
+`.mmdb` files where the options say, readable by the `pingbb` group:
+
+```bash
+install -m 0640 -o root -g pingbb GeoLite2-City.mmdb GeoLite2-ASN.mmdb /etc/pingbb/geoip/
+```
+
+The API need not be restarted for them: it reads a database within a
+minute of the file appearing or being replaced, and says so in its log.
+Until then public probes are connected but have no location. MaxMind asks
+that the files be kept up to date; its `geoipupdate` tool does that from a
+timer, and replaces the files in a way the API picks up.
+
+Public probes are told apart by address, so all of this depends on the
+proxy's secret above: without it every probe seems to come from
+`127.0.0.1`, and only one gets in.
+
+To shut a probe out, find its address in the log by the probe ID its
+results carry, and add the address or its network to
+`/etc/pingbb/banned-probes.txt`:
+
+```bash
+journalctl -u pingbb-api | grep 'probe connected'
+```
+
 ## nginx
 
 `nginx-site.conf` is a whole site: copy it to where your nginx keeps its
@@ -224,6 +273,12 @@ sudo sh install-probe.sh --api wss://api.example.com
 
 It asks for the probe's token, or takes it from `--token-file` or the
 `PINGBB_PROBE_TOKEN` variable; the command line is no place for a secret.
+For an API that takes probes from anyone there is no token to have:
+
+```bash
+sudo sh install-probe.sh --api wss://api.example.com --no-token
+```
+
 Run again it updates the probe and keeps the token and the API's address;
 `--version v0.1.0` installs that release and not the latest, and
 `--uninstall` removes everything it installed. It needs systemd 247 or
@@ -236,8 +291,8 @@ can read; systemd passes the service a copy:
 install -m 0600 /dev/null /etc/pingbb/probe-token
 ```
 
-Put the token into it, then install the service and tell it where the API
-is:
+Put the token into it, or leave it empty for an API that takes probes
+without one, then install the service and tell it where the API is:
 
 ```bash
 install -m 0644 deploy/pingbb-probe.service /etc/systemd/system/

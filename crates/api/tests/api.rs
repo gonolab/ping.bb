@@ -11,7 +11,7 @@ use futures_util::{SinkExt, StreamExt};
 use pingbb_api::auth::{NewToken, ProxySecret, TokenSet};
 use pingbb_api::limits::Limits;
 use pingbb_api::locations::ProbeLocations;
-use pingbb_api::{AppState, Auth, Config, router};
+use pingbb_api::{AppState, Auth, Config, PublicProbes, router};
 use pingbb_proto::blocklist::Blocklist;
 use pingbb_proto::rate::Rate;
 use serde_json::{Value, json};
@@ -222,6 +222,17 @@ impl TestApi {
         Ok(FakeProbe { socket })
     }
 
+    /// Attempts the WebSocket handshake without a token, as the reverse
+    /// proxy passes it on for a probe at `address`.
+    async fn open_socket_from(&self, address: &str) -> Result<FakeProbe, tungstenite::Error> {
+        let url = format!("ws://{}/v1/probes/ws", self.address);
+        let mut request = url.into_client_request().unwrap();
+        let headers = request.headers_mut();
+        headers.insert("x-forwarded-for", address.parse().unwrap());
+        let (socket, _response) = tokio_tungstenite::connect_async(request).await?;
+        Ok(FakeProbe { socket })
+    }
+
     async fn wait_for_probes(&self, count: usize) {
         self.eventually("/v1/probes", |probes| {
             probes.as_array().unwrap().len() == count
@@ -293,10 +304,18 @@ impl FakeProbe {
 
     /// The close reason the API gives, skipping anything sent before it.
     async fn close_reason(&mut self) -> String {
+        self.close_frame().await.1
+    }
+
+    /// The close code and reason the API gives, skipping anything sent
+    /// before them.
+    async fn close_frame(&mut self) -> (u16, String) {
         loop {
             match self.socket.next().await {
-                Some(Ok(Message::Close(Some(frame)))) => return frame.reason.to_string(),
-                Some(Ok(Message::Close(None))) | None => return String::new(),
+                Some(Ok(Message::Close(Some(frame)))) => {
+                    return (frame.code.into(), frame.reason.to_string());
+                }
+                Some(Ok(Message::Close(None))) | None => return (0, String::new()),
                 Some(Ok(_)) => {}
                 Some(Err(error)) => panic!("the socket failed before a close frame: {error}"),
             }
@@ -2226,4 +2245,215 @@ async fn a_probe_is_told_of_an_empty_blocklist_too() {
         probe.say_hello().await,
         json!({ "type": "blocklist", "networks": [] })
     );
+}
+
+/// An API that takes probes from anyone, behind a proxy that says where
+/// each comes from.
+fn open_to_probes(limits: PublicProbes) -> Config {
+    Config {
+        public_probes: Some(limits),
+        client_ip_header: Some("x-forwarded-for".parse().unwrap()),
+        ..Config::default()
+    }
+}
+
+/// The status a probe's request for a WebSocket was answered with.
+fn status_of(attempt: Result<FakeProbe, tungstenite::Error>) -> StatusCode {
+    match attempt {
+        Err(tungstenite::Error::Http(response)) => response.status(),
+        Err(other) => panic!("expected an HTTP error, got {other}"),
+        Ok(_) => panic!("expected an HTTP error, but the probe was let in"),
+    }
+}
+
+#[tokio::test]
+async fn a_probe_without_a_token_is_let_in_only_if_the_api_says_so() {
+    let closed = TestApi::start_with_tokens().await;
+    assert_eq!(
+        status_of(closed.open_socket_from("198.51.100.7").await),
+        StatusCode::UNAUTHORIZED
+    );
+
+    let api = TestApi::start_with_tokens_and(open_to_probes(PublicProbes::default())).await;
+    let mut probe = api.open_socket_from("198.51.100.7").await.unwrap();
+    probe.say_hello().await;
+    api.wait_for_probes(1).await;
+
+    // It is listed as what it is: a stranger's, without a name, and without
+    // the address it is known by.
+    let (_status, probes) = api.get("/v1/probes").await;
+    assert_eq!(probes[0]["public"], true, "{probes}");
+    assert_eq!(probes[0].get("name"), None, "{probes}");
+    assert!(!probes.to_string().contains("198.51.100.7"), "{probes}");
+
+    // And it is handed measurements, whose results say who ran them.
+    let (status, created) = api
+        .create(json!({ "type": "ping", "target": "ping.bb" }))
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{created}");
+    let request = probe.receive().await;
+    probe
+        .send(json!({
+            "type": "report",
+            "measurementId": request["measurementId"],
+            "state": { "status": "finished", "result": ping_result() },
+        }))
+        .await;
+    let path = format!("/v1/measurements/{}", created["id"].as_str().unwrap());
+    let measurement = api
+        .eventually(&path, |measurement| measurement["status"] == "finished")
+        .await;
+    assert_eq!(
+        measurement["results"][0]["probe"]["public"], true,
+        "{measurement}"
+    );
+}
+
+#[tokio::test]
+async fn a_probe_with_a_token_is_judged_by_its_token_where_none_is_needed() {
+    let api = TestApi::start_with_tokens_and(open_to_probes(PublicProbes::default())).await;
+    let stranger = NewToken::generate().unwrap().secret;
+
+    // A mistyped token does not quietly make a probe a stranger's.
+    assert_eq!(
+        status_of(api.open_socket_as(Some(&stranger)).await),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        status_of(api.open_socket_as(api.client_token.as_deref()).await),
+        StatusCode::FORBIDDEN
+    );
+
+    let _probe = api.connect_probe().await;
+    let (_status, probes) = api.get("/v1/probes").await;
+    assert_eq!(probes[0]["name"], "tokyo-1");
+    assert_eq!(probes[0].get("public"), None, "{probes}");
+}
+
+#[tokio::test]
+async fn a_second_probe_from_an_address_is_told_there_is_no_room() {
+    let api = TestApi::start_with_tokens_and(open_to_probes(PublicProbes::default())).await;
+    let mut first = api.open_socket_from("198.51.100.7").await.unwrap();
+    first.say_hello().await;
+    api.wait_for_probes(1).await;
+
+    let mut second = api.open_socket_from("198.51.100.7").await.unwrap();
+    second
+        .send(json!({ "type": "hello", "protocol": 1, "version": "0.0.0-test" }))
+        .await;
+
+    // With the code that tells a probe not to come straight back.
+    assert_eq!(
+        second.close_frame().await,
+        (
+            1013,
+            "another probe is already connected from this address".to_owned()
+        )
+    );
+    // The first is untouched, and another address is welcome.
+    first.expect_silence().await;
+    let mut other = api.open_socket_from("203.0.113.9").await.unwrap();
+    other.say_hello().await;
+    api.wait_for_probes(2).await;
+}
+
+#[tokio::test]
+async fn an_address_that_keeps_connecting_probes_is_told_to_slow_down() {
+    let limits = PublicProbes {
+        attempts: Rate::per_minute(2),
+        ..PublicProbes::default()
+    };
+    let api = TestApi::start_with_tokens_and(open_to_probes(limits)).await;
+
+    for _ in 0..2 {
+        // Let in as far as the WebSocket, and gone again.
+        drop(api.open_socket_from("198.51.100.7").await.unwrap());
+    }
+
+    match api.open_socket_from("198.51.100.7").await {
+        Err(tungstenite::Error::Http(response)) => {
+            assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+            assert_eq!(number(response.headers(), "retry-after"), Some(30));
+        }
+        other => panic!(
+            "expected an HTTP 429, got {:?}",
+            other.map(|_| "a WebSocket")
+        ),
+    }
+    // Others are not held up, and neither is a probe with a token.
+    assert!(api.open_socket_from("198.51.100.8").await.is_ok());
+    let _named = api.connect_probe().await;
+}
+
+#[tokio::test]
+async fn a_banned_address_is_turned_away_and_its_probe_dropped() {
+    let api = TestApi::start_with_tokens_and(open_to_probes(PublicProbes::default())).await;
+    let mut probe = api.open_socket_from("198.51.100.7").await.unwrap();
+    probe.say_hello().await;
+    api.wait_for_probes(1).await;
+
+    assert_eq!(
+        api.state.set_banned_probes(blocklist("198.51.100.0/24")),
+        Some(1)
+    );
+
+    assert_eq!(
+        probe.close_reason().await,
+        "the API takes no probes from this address"
+    );
+    api.wait_for_probes(0).await;
+    assert_eq!(
+        status_of(api.open_socket_from("198.51.100.7").await),
+        StatusCode::FORBIDDEN
+    );
+    // A token is the operator's word, which no list of strangers undoes.
+    let _named = api.connect_probe().await;
+}
+
+#[tokio::test]
+async fn a_probe_older_than_the_api_accepts_is_told_to_upgrade() {
+    let config = Config {
+        min_probe_version: Some("0.2.0".parse().unwrap()),
+        ..Config::default()
+    };
+    let api = TestApi::start_with_tokens_and(config).await;
+
+    // A version that cannot be read is not known to be new enough.
+    for version in ["0.1.9", "nightly"] {
+        let mut old = api.open_socket().await;
+        old.send(json!({ "type": "hello", "protocol": 1, "version": version }))
+            .await;
+        let (code, reason) = old.close_frame().await;
+        assert_eq!(code, 4000, "for {version}");
+        assert_eq!(
+            reason, "this API takes probes from version 0.2.0 on: upgrade this one",
+            "for {version}"
+        );
+    }
+    let (_status, probes) = api.get("/v1/probes").await;
+    assert_eq!(probes, json!([]));
+
+    let mut current = api.open_socket().await;
+    // A build that leads up to a version counts as that version.
+    current
+        .send(json!({ "type": "hello", "protocol": 1, "version": "0.2.0-rc.1" }))
+        .await;
+    assert_eq!(current.receive().await["type"], "blocklist");
+    api.wait_for_probes(1).await;
+    let text = api.state.metrics_text();
+    assert!(
+        text.contains("pingbb_probes_refused_total{reason=\"outdated\"} 2"),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn the_credits_need_no_token_and_are_empty_without_databases() {
+    let api = TestApi::start_with_tokens().await;
+
+    let (status, headers, body) = api.request_as(None, "GET", "/v1/credits", None).await;
+
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, json!({ "geoip": [] }));
+    assert_eq!(headers[header::CACHE_CONTROL], "max-age=300");
 }

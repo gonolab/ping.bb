@@ -293,6 +293,19 @@ impl Storage {
         Ok(changed == 1)
     }
 
+    /// The type of a measurement, as its request names it, or `None` if
+    /// there is no such measurement, or no longer.
+    pub fn kind_of(&self, measurement_id: &str) -> Result<Option<String>, StorageError> {
+        let kind = self
+            .db
+            .prepare_cached(
+                "SELECT json_extract(request, '$.type') FROM measurements WHERE id = ?1",
+            )?
+            .query_row(params![measurement_id], |row| row.get(0))
+            .optional()?;
+        Ok(kind)
+    }
+
     /// Fails the tests `probe_id` has not reported on, in every measurement.
     /// Returns how many there were.
     pub fn fail_probe(&mut self, probe_id: &str, error: &str) -> Result<usize, StorageError> {
@@ -478,6 +491,7 @@ mod tests {
             id: id.to_owned(),
             name: Some(format!("{id}-name")),
             version: "0.1.0".to_owned(),
+            public: false,
             location: None,
         }
     }

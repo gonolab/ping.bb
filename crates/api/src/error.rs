@@ -20,6 +20,9 @@ pub enum ApiError {
     Unauthorized,
     /// The token is valid but belongs to the other role.
     Forbidden,
+    /// A probe without a token came from an address the operator takes no
+    /// probes from.
+    ProbeBanned,
     NotFound,
     /// The request body is larger than any measurement request.
     TooLarge,
@@ -158,6 +161,11 @@ impl IntoResponse for ApiError {
                 StatusCode::FORBIDDEN,
                 "forbidden",
                 "this token is not allowed to do that".to_owned(),
+            ),
+            Self::ProbeBanned => (
+                StatusCode::FORBIDDEN,
+                "probe_banned",
+                "this service takes no probes from this address".to_owned(),
             ),
             Self::TargetBlocked(host) => (
                 StatusCode::FORBIDDEN,

@@ -10,7 +10,7 @@ use pingbb_proto::blocklist::Blocklist;
 use pingbb_proto::measurement::{MeasurementRequest, MeasurementResult, TestState};
 use pingbb_proto::wire::{
     ApiMessage, HEARTBEAT_INTERVAL, HEARTBEAT_TIMEOUT, PROBE_WS_PATH, PROTOCOL_VERSION,
-    ProbeMessage,
+    ProbeMessage, close,
 };
 use rustls::ClientConfig;
 use tokio::sync::{Semaphore, mpsc, watch};
@@ -40,6 +40,12 @@ const TESTS_PER_ADDRESS_PER_MINUTE: u32 = 30;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const MIN_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
+/// How long a probe waits before it asks again after the API said it has no
+/// room for it: that changes when another probe leaves, not within a minute.
+const NO_ROOM_BACKOFF: Duration = Duration::from_secs(5 * 60);
+/// How long a probe that is too old for the API waits. Only an upgrade
+/// changes the answer; asking again is for the API that lowers its demand.
+const OUTDATED_BACKOFF: Duration = Duration::from_secs(60 * 60);
 /// A session that lasted this long counts as healthy and resets the backoff.
 const STABLE_SESSION: Duration = Duration::from_secs(60);
 /// How long a probe that is stopping waits for the API to take its goodbye.
@@ -167,6 +173,17 @@ enum SessionEnd {
     ConnectTimeout,
     #[error("the API did not accept this probe's token (HTTP {0})")]
     TokenRefused(StatusCode),
+    #[error(
+        "the API did not let this probe in without a token (HTTP {0}): it takes no probes \
+         from strangers, or none from this address"
+    )]
+    NotLetIn(StatusCode),
+    #[error("the API is asked to connect too often from this address")]
+    TooManyAttempts,
+    #[error("the API has no room for this probe{0}")]
+    NoRoom(String),
+    #[error("this probe is version {version}, too old for the API{0}", version = env!("CARGO_PKG_VERSION"))]
+    Outdated(String),
     #[error("{0}")]
     WebSocket(#[from] Box<tungstenite::Error>),
     #[error("the API closed the connection{0}")]
@@ -188,7 +205,28 @@ impl From<tungstenite::Error> for SessionEnd {
             {
                 Self::TokenRefused(response.status())
             }
+            tungstenite::Error::Http(response)
+                if response.status() == StatusCode::TOO_MANY_REQUESTS =>
+            {
+                Self::TooManyAttempts
+            }
             other => Self::WebSocket(Box::new(other)),
+        }
+    }
+}
+
+impl SessionEnd {
+    /// How long to wait at least before connecting again, when the API's
+    /// answer says that coming straight back is no use.
+    fn patience(&self) -> Option<Duration> {
+        match self {
+            // A refused token only starts working once the API's operator
+            // lists it, and a stranger is only let in once the operator
+            // decides to take strangers.
+            Self::TokenRefused(_) | Self::NotLetIn(_) | Self::TooManyAttempts => Some(MAX_BACKOFF),
+            Self::NoRoom(_) => Some(NO_ROOM_BACKOFF),
+            Self::Outdated(_) => Some(OUTDATED_BACKOFF),
+            _ => None,
         }
     }
 }
@@ -207,15 +245,21 @@ pub async fn run(config: AgentConfig, mut stop: Stop) {
         if started.elapsed() >= STABLE_SESSION {
             backoff = MIN_BACKOFF;
         }
-        // A refused token only starts working once the API's operator lists
-        // it, so there is no point in asking again quickly.
-        if matches!(end, SessionEnd::TokenRefused(_)) {
-            backoff = MAX_BACKOFF;
-        }
+        // Without a token the refusal was not about one.
+        let end = match end {
+            SessionEnd::TokenRefused(status) if config.authorization.is_none() => {
+                SessionEnd::NotLetIn(status)
+            }
+            end => end,
+        };
+        // Some answers say that asking again quickly is no use.
+        let wait = end
+            .patience()
+            .map_or(backoff, |patience| patience.max(backoff));
 
         // Jitter keeps a fleet of probes from reconnecting in step after an
         // API restart.
-        let delay = backoff.mul_f64(0.75 + fastrand::f64() / 2.0);
+        let delay = wait.mul_f64(0.75 + fastrand::f64() / 2.0);
         eprintln!(
             "pingbb-probe: {end}; reconnecting in {:.1}s",
             delay.as_secs_f64()
@@ -301,11 +345,16 @@ async fn session(config: &AgentConfig, stop: &mut Stop) -> Result<Infallible, Se
                         },
                     },
                     Message::Close(frame) => {
+                        let code = frame.as_ref().map(|frame| u16::from(frame.code));
                         let reason = frame
                             .filter(|frame| !frame.reason.is_empty())
                             .map(|frame| format!(": {}", frame.reason))
                             .unwrap_or_default();
-                        return Err(SessionEnd::Closed(reason));
+                        return Err(match code {
+                            Some(close::NO_ROOM) => SessionEnd::NoRoom(reason),
+                            Some(close::OUTDATED) => SessionEnd::Outdated(reason),
+                            _ => SessionEnd::Closed(reason),
+                        });
                     }
                     // The API's pings land here; tungstenite answers them on
                     // the next read.
@@ -931,5 +980,96 @@ mod tests {
             matches!(end, SessionEnd::TokenRefused(StatusCode::UNAUTHORIZED)),
             "{end}"
         );
+        assert_eq!(end.patience(), Some(MAX_BACKOFF));
+    }
+
+    /// How a session without a token ends at an API that answers the
+    /// request for a WebSocket with `status`.
+    async fn turned_away_with(status: StatusCode) -> SessionEnd {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api = format!("ws://{}", listener.local_addr().unwrap());
+        let config = config(&api, None).unwrap();
+
+        let server = async {
+            let (tcp, _peer) = listener.accept().await.unwrap();
+            let refuse = |_request: &Request, _response: Response| {
+                let mut response = ErrorResponse::new(None);
+                *response.status_mut() = status;
+                Err(response)
+            };
+            let _ = tokio_tungstenite::accept_hdr_async(tcp, refuse).await;
+        };
+        let (_, session) = tokio::join!(server, endless_session(&config));
+        let Err(end) = session;
+        end
+    }
+
+    #[tokio::test]
+    async fn a_probe_that_connects_too_often_slows_down() {
+        let end = turned_away_with(StatusCode::TOO_MANY_REQUESTS).await;
+
+        assert!(matches!(end, SessionEnd::TooManyAttempts), "{end}");
+        assert_eq!(end.patience(), Some(MAX_BACKOFF));
+        // Anything else is a fault that may pass, and is retried as such.
+        let end = turned_away_with(StatusCode::BAD_GATEWAY).await;
+        assert_eq!(end.patience(), None, "{end}");
+    }
+
+    /// How a session ends at an API that takes the probe's hello and then
+    /// closes the connection with `code`.
+    async fn closed_with(code: u16, reason: &'static str) -> SessionEnd {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api = format!("ws://{}", listener.local_addr().unwrap());
+        let config = config(&api, None).unwrap();
+
+        let server = async {
+            let (tcp, _peer) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            assert_eq!(next_json(&mut socket).await["type"], "hello");
+            let frame = CloseFrame {
+                code: CloseCode::from(code),
+                reason: reason.into(),
+            };
+            socket.close(Some(frame)).await.unwrap();
+            // Until the probe has hung up.
+            while socket.next().await.is_some_and(|message| message.is_ok()) {}
+        };
+        let (_, session) = tokio::join!(server, endless_session(&config));
+        let Err(end) = session;
+        end
+    }
+
+    #[tokio::test]
+    async fn a_probe_the_api_has_no_room_for_asks_again_much_later() {
+        let end = closed_with(close::NO_ROOM, "another probe is already connected").await;
+
+        assert!(matches!(end, SessionEnd::NoRoom(_)), "{end}");
+        assert_eq!(end.patience(), Some(NO_ROOM_BACKOFF));
+        assert_eq!(
+            end.to_string(),
+            "the API has no room for this probe: another probe is already connected"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_probe_that_is_too_old_says_so_and_rarely_asks_again() {
+        let end = closed_with(close::OUTDATED, "upgrade this one").await;
+
+        assert!(matches!(end, SessionEnd::Outdated(_)), "{end}");
+        assert_eq!(end.patience(), Some(OUTDATED_BACKOFF));
+        let said = end.to_string();
+        assert!(
+            said.contains("too old for the API: upgrade this one"),
+            "{said}"
+        );
+        assert!(said.contains(env!("CARGO_PKG_VERSION")), "{said}");
+    }
+
+    #[tokio::test]
+    async fn any_other_goodbye_is_followed_by_an_ordinary_reconnect() {
+        let end = closed_with(1000, "replaced by a newer connection").await;
+
+        assert!(matches!(end, SessionEnd::Closed(_)), "{end}");
+        assert_eq!(end.patience(), None);
     }
 }

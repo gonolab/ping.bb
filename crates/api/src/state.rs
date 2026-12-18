@@ -6,6 +6,7 @@
 //! made anew. None of it can be shared between several API instances.
 
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::Duration;
 
@@ -16,6 +17,8 @@ use pingbb_proto::location::LocationFilter;
 use pingbb_proto::measurement::{
     Measurement, MeasurementCreated, MeasurementRequest, ProbeInfo, TestState,
 };
+use pingbb_proto::rate::{Buckets, Rate, address_key};
+use pingbb_proto::version::Version;
 use pingbb_proto::wire::ApiMessage;
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
@@ -23,12 +26,17 @@ use tracing::{error, info, warn};
 use uuid::Uuid;
 
 use crate::auth::{Auth, ProxySecret, Role, TokenDigest, TokenSet};
+use crate::geoip::GeoIp;
 use crate::limits::{Caller, Cost, Limiter, Limits, Quota, Refusal};
 use crate::locations::ProbeLocations;
-use crate::metrics::{Gauges, Loss, Metrics};
+use crate::metrics::{Gauges, Loss, Metrics, ProbeRefusal};
 use crate::selection;
 use crate::storage::{NewMeasurement, Storage, StorageError, unix_now};
 use crate::web::{Contact, Pages, PublicUrl};
+
+/// What a test is failed with when its probe answered something else than
+/// it was asked.
+const WRONG_RESULT: &str = "the probe answered with the result of another kind of measurement";
 
 /// Requests that may wait for one probe's connection. A probe that falls this
 /// far behind is not given more work.
@@ -65,7 +73,58 @@ pub struct Config {
     /// Where people reach this service's pages. Probes are told, so that
     /// the requests they send lead back to the abuse page.
     pub public_url: Option<PublicUrl>,
+    /// Whether probes may connect without a token, and how many. Without
+    /// this only the probes the operator gave a token are let in.
+    pub public_probes: Option<PublicProbes>,
+    /// The oldest probe the API works with. An older one is turned away
+    /// and told to upgrade, whether it has a token or not.
+    pub min_probe_version: Option<Version>,
 }
+
+/// How many probes without a token the API takes. Such a probe is known by
+/// nothing but the address it connects from, so that is what it is counted
+/// by: whoever wants many probes in the pool needs as many networks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PublicProbes {
+    /// At once, from everywhere together.
+    pub max: usize,
+    /// At once, from one network: a /24 of IPv4 addresses or a /48 of IPv6
+    /// addresses. One address, or one /64 of IPv6 addresses, has one.
+    pub max_per_network: usize,
+    /// How often one address may try to connect.
+    pub attempts: Rate,
+}
+
+impl Default for PublicProbes {
+    fn default() -> Self {
+        Self {
+            max: 500,
+            max_per_network: 4,
+            // A probe that keeps losing its connection comes back six times
+            // in its first minute, and once a minute after that.
+            attempts: Rate::per_minute(12),
+        }
+    }
+}
+
+/// Why a probe that came without a token was not taken in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum NoRoom {
+    /// The address was put on the list after the probe had asked to
+    /// connect; before that it is not let as far as this.
+    #[error("the API takes no probes from this address")]
+    Banned,
+    #[error("the API has all the probes without a token that it takes")]
+    Full,
+    #[error("another probe is already connected from this address")]
+    AddressTaken,
+    #[error("the API has all the probes it takes from this network")]
+    NetworkFull,
+}
+
+/// Addresses whose attempts to connect a probe are remembered at once. Past
+/// this, an address that is not among them is turned away.
+const MAX_TRACKED_ATTEMPTS: usize = 10_000;
 
 impl Default for Config {
     fn default() -> Self {
@@ -79,6 +138,8 @@ impl Default for Config {
             proxy_secret: None,
             contact: None,
             public_url: None,
+            public_probes: None,
+            min_probe_version: None,
         }
     }
 }
@@ -127,20 +188,45 @@ struct Inner {
     metrics: Metrics,
 }
 
-/// The probes that are connected, and where the operator says probes are.
-/// Under one lock, so that a probe that connects while the locations change
-/// cannot end up with the place it had before.
-#[derive(Default)]
+/// The probes that are connected, and where probes are: by the operator's
+/// word for those with a token, by their address for the others. Under one
+/// lock, so that a probe that connects while that changes cannot end up
+/// with the place it had before.
 struct Probes {
     connected: HashMap<String, ConnectedProbe>,
     locations: ProbeLocations,
+    geoip: GeoIp,
+    /// The attempts to connect of probes without a token, by address.
+    attempts: Buckets<IpAddr>,
+    /// The addresses no probe without a token is taken from.
+    banned: Blocklist,
 }
 
 struct ConnectedProbe {
     info: ProbeInfo,
     /// The token the probe presented, if the API asks for tokens.
     token: Option<TokenDigest>,
+    /// The address of a probe that came without a token: what it is
+    /// counted and located by. It is never shown to anyone.
+    address: Option<IpAddr>,
     outbox: mpsc::Sender<ApiMessage>,
+}
+
+/// A probe that is about to be registered.
+struct NewProbe {
+    name: Option<String>,
+    token: Option<TokenDigest>,
+    address: Option<IpAddr>,
+    version: String,
+}
+
+/// The network a probe without a token is counted in: a /24 of IPv4
+/// addresses, a /48 of IPv6 addresses.
+fn network_of(address: IpAddr) -> IpAddr {
+    match address.to_canonical() {
+        IpAddr::V4(address) => IpAddr::V4((u32::from(address) & !0xff).into()),
+        IpAddr::V6(address) => IpAddr::V6((u128::from(address) & !((1 << 80) - 1)).into()),
+    }
 }
 
 /// The time of day, for what is written to storage. It moves with tokio's
@@ -203,6 +289,7 @@ impl AppState {
                 warn!(kind = %saved.kind, key = %saved.key, "a saved allowance was not understood");
             }
         }
+        let attempts = config.public_probes.unwrap_or_default().attempts;
         Self(Arc::new(Inner {
             pages: Pages::new(&config),
             config,
@@ -211,6 +298,9 @@ impl AppState {
             probes: Mutex::new(Probes {
                 connected: HashMap::new(),
                 locations,
+                geoip: GeoIp::default(),
+                attempts: Buckets::new(attempts),
+                banned: Blocklist::default(),
             }),
             storage: Mutex::new(storage),
             limiter: Mutex::new(limiter),
@@ -318,7 +408,13 @@ impl AppState {
         if probes.locations == locations {
             return false;
         }
-        for probe in probes.connected.values_mut() {
+        // A probe without a token is where its address says, not where a
+        // file does.
+        for probe in probes
+            .connected
+            .values_mut()
+            .filter(|probe| !probe.info.public)
+        {
             probe.info.location = probe
                 .info
                 .name
@@ -328,6 +424,106 @@ impl AppState {
         }
         probes.locations = locations;
         true
+    }
+
+    /// Replaces the databases that say where an address is, for the probes
+    /// without a token that are connected now and those to come. Returns
+    /// how many of the connected ones are somewhere else for it.
+    pub fn set_geoip(&self, geoip: GeoIp) -> usize {
+        let mut probes = self.probes();
+        let mut moved = 0;
+        for probe in probes.connected.values_mut() {
+            let Some(address) = probe.address else {
+                continue;
+            };
+            let location = geoip.locate(address);
+            if probe.info.location != location {
+                probe.info.location = location;
+                moved += 1;
+            }
+        }
+        probes.geoip = geoip;
+        moved
+    }
+
+    /// Replaces the addresses no probe without a token is taken from, and
+    /// drops the connected ones that come from them: this is how a probe
+    /// that misbehaves is turned away, since it has no token to take off a
+    /// list. Returns how many were dropped, or `None` if the list is the
+    /// same as before.
+    pub fn set_banned_probes(&self, banned: Blocklist) -> Option<usize> {
+        let dropped: Vec<String> = {
+            let mut probes = self.probes();
+            if probes.banned == banned {
+                return None;
+            }
+            let ids: Vec<String> = probes
+                .connected
+                .values()
+                .filter(|probe| {
+                    probe
+                        .address
+                        .is_some_and(|address| banned.blocks_address(address))
+                })
+                .map(|probe| probe.info.id.clone())
+                .collect();
+            for id in &ids {
+                // Dropping the probe's outbox ends its connection.
+                probes.connected.remove(id);
+            }
+            probes.banned = banned;
+            ids
+        };
+        for id in &dropped {
+            self.fail_tests_of(id);
+        }
+        Some(dropped.len())
+    }
+
+    /// Whether no probe without a token is taken from `address`.
+    pub(crate) fn bans_probe(&self, address: IpAddr) -> bool {
+        self.probes().banned.blocks_address(address)
+    }
+
+    /// The credit owed for the data probes without a token are located
+    /// with, one line per maker; empty if nobody asks for any.
+    pub fn geoip_attributions(&self) -> Vec<&'static str> {
+        self.probes().geoip.attributions()
+    }
+
+    /// Counts one attempt of `address` to connect a probe without a token,
+    /// or says how long it has to wait. This is asked before the connection
+    /// becomes a WebSocket, so that turning one away costs next to nothing.
+    pub(crate) fn admit_probe_attempt(&self, address: IpAddr) -> Result<(), (Rate, Duration)> {
+        let now = Instant::now().into_std();
+        let key = address_key(address);
+        let admitted = {
+            let mut probes = self.probes();
+            let attempts = &mut probes.attempts;
+            if !attempts.contains(&key) && attempts.len() >= MAX_TRACKED_ATTEMPTS {
+                attempts.sweep(now);
+            }
+            let rate = attempts.rate();
+            if !attempts.contains(&key) && attempts.len() >= MAX_TRACKED_ATTEMPTS {
+                // Unlike a caller's request, a probe can wait: under this
+                // many addresses at once the API takes no new ones.
+                Err((rate, Duration::from_secs(60)))
+            } else {
+                attempts.take(key, 1, now).map_err(|shortfall| {
+                    let wait = shortfall.retry_after.unwrap_or(Duration::from_secs(60));
+                    (rate, wait)
+                })
+            }
+        };
+        if admitted.is_err() {
+            self.0.metrics.probe_refused(ProbeRefusal::Attempts);
+        }
+        admitted
+    }
+
+    /// Counts a probe that was turned away after it had connected.
+    pub(crate) fn count_probe_refusal(&self, refusal: ProbeRefusal) {
+        self.0.metrics.probe_refused(refusal);
     }
 
     pub(crate) fn pages(&self) -> &Pages {
@@ -350,6 +546,7 @@ impl AppState {
                 let expired = state.storage().expire(state.0.clock.now());
                 stored(expired, "forgetting old measurements");
                 state.limiter().sweep(Instant::now().into_std());
+                state.probes().attempts.sweep(Instant::now().into_std());
                 state.save_allowances();
             }
         });
@@ -397,6 +594,16 @@ impl AppState {
         self.probes().connected.len()
     }
 
+    /// How many of the connected probes came without a token.
+    pub fn public_probe_count(&self) -> usize {
+        let probes = self.probes();
+        probes
+            .connected
+            .values()
+            .filter(|probe| probe.info.public)
+            .count()
+    }
+
     /// What the API counts about itself, as text for Prometheus.
     pub fn metrics_text(&self) -> String {
         let (stored_measurements, stored_tests, storage_up) = {
@@ -408,6 +615,7 @@ impl AppState {
         self.0.metrics.render(&Gauges {
             started_at: self.0.clock.started_at,
             probes_connected: self.probe_count(),
+            public_probes_connected: self.public_probe_count(),
             stored_measurements,
             stored_tests,
             storage_up,
@@ -442,18 +650,93 @@ impl AppState {
         token: Option<TokenDigest>,
         version: String,
     ) -> (ProbeInfo, mpsc::Receiver<ApiMessage>) {
+        let new = NewProbe {
+            name,
+            token,
+            address: None,
+            version,
+        };
+        match self.register(new) {
+            Ok(registered) => registered,
+            Err(_) => unreachable!("only probes without a token are counted"),
+        }
+    }
+
+    /// Adds a probe that came without a token from `address`, if there is
+    /// room for it: see [`PublicProbes`]. It is located by that address and
+    /// has no name.
+    ///
+    /// A second probe from an address is turned away rather than let in
+    /// place of the first, as a named one would be: two probes behind one
+    /// address would otherwise push each other out forever. A probe whose
+    /// connection died unnoticed gets back in once the API has noticed too,
+    /// which takes it a little over a minute at most.
+    pub fn register_public_probe(
+        &self,
+        address: IpAddr,
+        version: String,
+    ) -> Result<(ProbeInfo, mpsc::Receiver<ApiMessage>), NoRoom> {
+        let new = NewProbe {
+            name: None,
+            token: None,
+            address: Some(address.to_canonical()),
+            version,
+        };
+        let registered = self.register(new);
+        if let Err(reason) = &registered {
+            self.0.metrics.probe_refused(match reason {
+                NoRoom::Banned => ProbeRefusal::Banned,
+                NoRoom::Full => ProbeRefusal::Full,
+                NoRoom::AddressTaken => ProbeRefusal::Address,
+                NoRoom::NetworkFull => ProbeRefusal::Network,
+            });
+        }
+        registered
+    }
+
+    fn register(&self, new: NewProbe) -> Result<(ProbeInfo, mpsc::Receiver<ApiMessage>), NoRoom> {
+        let NewProbe {
+            name,
+            token,
+            address,
+            version,
+        } = new;
         let (outbox, inbox) = mpsc::channel(PROBE_OUTBOX_CAPACITY);
 
         let (info, replaced) = {
             let mut probes = self.probes();
-            let location = name
-                .as_deref()
-                .and_then(|name| probes.locations.get(name))
-                .cloned();
+            if let Some(address) = address {
+                if probes.banned.blocks_address(address) {
+                    return Err(NoRoom::Banned);
+                }
+                let limits = self.0.config.public_probes.unwrap_or_default();
+                let others = || probes.connected.values().filter_map(|probe| probe.address);
+                // The most particular reason first: it is what the probe's
+                // operator can do something about.
+                if others().any(|other| address_key(other) == address_key(address)) {
+                    return Err(NoRoom::AddressTaken);
+                }
+                let network = network_of(address);
+                let neighbours = others().filter(|&other| network_of(other) == network);
+                if neighbours.count() >= limits.max_per_network {
+                    return Err(NoRoom::NetworkFull);
+                }
+                if others().count() >= limits.max {
+                    return Err(NoRoom::Full);
+                }
+            }
+            let location = match address {
+                Some(address) => probes.geoip.locate(address),
+                None => name
+                    .as_deref()
+                    .and_then(|name| probes.locations.get(name))
+                    .cloned(),
+            };
             let info = ProbeInfo {
                 id: new_id(),
                 name,
                 version,
+                public: address.is_some(),
                 location,
             };
             let replaced = probes
@@ -467,6 +750,7 @@ impl AppState {
             let probe = ConnectedProbe {
                 info: info.clone(),
                 token,
+                address,
                 outbox,
             };
             probes.connected.insert(info.id.clone(), probe);
@@ -476,7 +760,7 @@ impl AppState {
         if let Some(old_id) = replaced {
             self.fail_tests_of(&old_id);
         }
-        (info, inbox)
+        Ok((info, inbox))
     }
 
     /// Removes a probe and fails the tests it will now never report on.
@@ -616,7 +900,32 @@ impl AppState {
     /// Stores a probe's final word on a test. Returns `false`, changing
     /// nothing, unless that probe was asked to run the measurement and has not
     /// reported on it yet.
+    ///
+    /// A result of another kind of measurement than the one that was asked
+    /// for is not stored: the test is failed instead. A probe is not
+    /// trusted to answer what it was asked, least of all one that anybody
+    /// can run.
     pub fn record_report(&self, probe_id: &str, measurement_id: &str, state: TestState) -> bool {
+        let state = match state {
+            TestState::Finished { result } => {
+                let asked = self.storage().kind_of(measurement_id);
+                match stored(asked, "reading what a measurement asked for") {
+                    Some(asked) if asked != result.kind() => {
+                        warn!(
+                            probe = probe_id,
+                            measurement = measurement_id,
+                            asked,
+                            answered = result.kind(),
+                            "a probe answered with the result of another kind of measurement"
+                        );
+                        self.0.metrics.probe_refused(ProbeRefusal::WrongResult);
+                        failed(WRONG_RESULT)
+                    }
+                    _ => TestState::Finished { result },
+                }
+            }
+            other => other,
+        };
         let recorded = self.storage().record(measurement_id, probe_id, &state);
         let recorded = stored(recorded, "storing a report");
         if recorded {
@@ -1055,6 +1364,286 @@ mod tests {
 
         assert_eq!(state.quota(&caller()).remaining, 8);
         assert_eq!(state.quota(&Caller::Client("other".into())).remaining, 10);
+    }
+
+    /// An API that takes probes from anyone, within `limits`.
+    fn open_to_probes(limits: PublicProbes) -> AppState {
+        let config = Config {
+            public_probes: Some(limits),
+            ..Config::default()
+        };
+        let state = AppState::new(config, Auth::Tokens(TokenSet::default()));
+        state.set_geoip(crate::geoip::testing::two_cities());
+        state
+    }
+
+    fn ip(address: &str) -> IpAddr {
+        address.parse().unwrap()
+    }
+
+    /// Connects a probe without a token from `address`.
+    fn stranger(
+        state: &AppState,
+        address: &str,
+    ) -> Result<(ProbeInfo, mpsc::Receiver<ApiMessage>), NoRoom> {
+        state.register_public_probe(ip(address), "0.1.0".into())
+    }
+
+    #[tokio::test]
+    async fn a_probe_without_a_token_is_where_its_address_is_and_says_nothing_else() {
+        let state = open_to_probes(PublicProbes::default());
+
+        let (tokyo, _inbox) = stranger(&state, "198.51.100.7").unwrap();
+        let (frankfurt, _inbox2) = stranger(&state, "2001:db8:1::5").unwrap();
+        let (nowhere, _inbox3) = stranger(&state, "203.0.113.9").unwrap();
+
+        assert!(tokyo.public);
+        assert_eq!(tokyo.name, None);
+        let location = tokyo.location.unwrap();
+        assert_eq!(
+            (location.country.as_str(), location.asn),
+            ("JP", Some(64500))
+        );
+        assert_eq!(location.city.as_deref(), Some("Tokyo"));
+        assert_eq!(frankfurt.location.unwrap().country, "DE");
+        // An address the databases do not know is a probe all the same.
+        assert!(nowhere.public);
+        assert_eq!(nowhere.location, None);
+        assert_eq!((state.probe_count(), state.public_probe_count()), (3, 3));
+
+        // The address is in none of what the API tells about a probe.
+        let told = serde_json::to_string(&state.probes_info()).unwrap();
+        assert!(
+            !told.contains("198.51.100.7") && !told.contains("2001:db8:1::5"),
+            "{told}"
+        );
+
+        // It can be asked for by place like any other probe.
+        let japan = LocationFilter {
+            country: Some("JP".into()),
+            ..LocationFilter::default()
+        };
+        let created = create(&state, None, &[japan]).unwrap();
+        let measurement = read(&state, &created.id).unwrap();
+        assert_eq!(measurement.results[0].probe.id, tokyo.id);
+        assert!(measurement.results[0].probe.public);
+    }
+
+    #[tokio::test]
+    async fn a_probe_with_a_token_is_not_a_public_one() {
+        let state = open_to_probes(PublicProbes::default());
+        state.set_locations(locations());
+
+        let (probe, _inbox) = state.register_probe(Some("tokyo-1".into()), "0.1.0".into());
+
+        assert!(!probe.public);
+        assert_eq!(state.public_probe_count(), 0);
+        let told = serde_json::to_value(&probe).unwrap();
+        assert_eq!(told.get("public"), None);
+    }
+
+    #[tokio::test]
+    async fn one_address_has_one_probe_without_a_token() {
+        let state = open_to_probes(PublicProbes::default());
+        let (first, _inbox) = stranger(&state, "198.51.100.7").unwrap();
+
+        // The one that is connected stays: two probes behind one address
+        // would otherwise push each other out forever.
+        assert_eq!(
+            stranger(&state, "198.51.100.7").err(),
+            Some(NoRoom::AddressTaken)
+        );
+        assert_eq!(
+            stranger(&state, "::ffff:198.51.100.7").err(),
+            Some(NoRoom::AddressTaken)
+        );
+        assert_eq!(state.probes_info()[0].id, first.id);
+
+        // An IPv6 address stands for its /64.
+        let (_v6, _inbox2) = stranger(&state, "2001:db8:1:2::5").unwrap();
+        assert_eq!(
+            stranger(&state, "2001:db8:1:2:ffff::9").err(),
+            Some(NoRoom::AddressTaken)
+        );
+
+        // Once the first is gone, its address is free again.
+        state.unregister_probe(&first.id);
+        assert!(stranger(&state, "198.51.100.7").is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_network_and_the_api_only_take_so_many_probes_without_a_token() {
+        let limits = PublicProbes {
+            max: 4,
+            max_per_network: 2,
+            ..PublicProbes::default()
+        };
+        let state = open_to_probes(limits);
+        let mut inboxes = Vec::new();
+        let mut connect = |address: &str| {
+            stranger(&state, address)
+                .map(|(_probe, inbox)| inboxes.push(inbox))
+                .err()
+        };
+
+        assert_eq!(connect("198.51.100.1"), None);
+        assert_eq!(connect("198.51.100.2"), None);
+        // The third from one /24, and from one /48.
+        assert_eq!(connect("198.51.100.3"), Some(NoRoom::NetworkFull));
+        assert_eq!(connect("2001:db8:1:1::1"), None);
+        assert_eq!(connect("2001:db8:1:2::1"), None);
+        assert_eq!(connect("2001:db8:1:3::1"), Some(NoRoom::NetworkFull));
+        // And the fifth from anywhere.
+        assert_eq!(connect("203.0.113.1"), Some(NoRoom::Full));
+
+        // Probes with a token are not counted, and always have room.
+        let (named, _inbox) = state.register_probe(Some("tokyo-1".into()), "0.1.0".into());
+        assert!(!named.public);
+        assert_eq!((state.probe_count(), state.public_probe_count()), (5, 4));
+        let text = state.metrics_text();
+        assert!(text.contains("pingbb_public_probes_connected 4"), "{text}");
+        assert!(
+            text.contains("pingbb_probes_refused_total{reason=\"network\"} 2"),
+            "{text}"
+        );
+        assert!(
+            text.contains("pingbb_probes_refused_total{reason=\"full\"} 1"),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn new_databases_move_the_probes_that_are_located_by_address() {
+        let state = open_to_probes(PublicProbes::default());
+        state.set_locations(locations());
+        let (public, _inbox) = stranger(&state, "198.51.100.7").unwrap();
+        let (named, _inbox2) = state.register_probe(Some("tokyo-1".into()), "0.1.0".into());
+        let place_of = |id: &str| {
+            let probes = state.probes_info();
+            let probe = probes.iter().find(|probe| probe.id == id).unwrap();
+            probe
+                .location
+                .as_ref()
+                .map(|location| location.country.clone())
+        };
+        assert_eq!(place_of(&public.id).as_deref(), Some("JP"));
+        assert_eq!(place_of(&named.id).as_deref(), Some("JP"));
+
+        // Without databases the public probe is nowhere; the one the
+        // operator vouches for stays where the operator says.
+        assert_eq!(state.set_geoip(GeoIp::default()), 1);
+        assert_eq!(place_of(&public.id), None);
+        assert_eq!(place_of(&named.id).as_deref(), Some("JP"));
+
+        // And the operator's file says nothing about a probe it does not name.
+        assert_eq!(state.set_geoip(crate::geoip::testing::two_cities()), 1);
+        assert!(state.set_locations(ProbeLocations::default()));
+        assert_eq!(place_of(&public.id).as_deref(), Some("JP"));
+        assert_eq!(place_of(&named.id), None);
+        assert_eq!(state.set_geoip(crate::geoip::testing::two_cities()), 0);
+    }
+
+    #[tokio::test]
+    async fn a_banned_address_has_no_probe() {
+        let state = open_to_probes(PublicProbes::default());
+        let (bad, mut bad_inbox) = stranger(&state, "198.51.100.7").unwrap();
+        let (good, _inbox) = stranger(&state, "203.0.113.9").unwrap();
+        let (named, _inbox2) = state.register_probe(Some("tokyo-1".into()), "0.1.0".into());
+        let created = create(&state, Some(3), &[]).unwrap();
+
+        let banned = Blocklist::parse("198.51.100.0/24\n").unwrap();
+        assert_eq!(state.set_banned_probes(banned.clone()), Some(1));
+
+        // The probe is gone, its connection is told to end, and the test it
+        // owed is failed.
+        assert!(state.bans_probe(ip("198.51.100.7")));
+        assert!(!state.bans_probe(ip("203.0.113.9")));
+        let left: Vec<String> = state
+            .probes_info()
+            .into_iter()
+            .map(|probe| probe.id)
+            .collect();
+        assert!(left.contains(&good.id) && left.contains(&named.id) && !left.contains(&bad.id));
+        assert!(matches!(
+            bad_inbox.recv().await,
+            Some(ApiMessage::Measure { .. })
+        ));
+        assert_eq!(bad_inbox.recv().await, None);
+        let measurement = read(&state, &created.id).unwrap();
+        let failed = measurement
+            .results
+            .iter()
+            .filter(|report| matches!(report.state, TestState::Failed { .. }))
+            .count();
+        assert_eq!(failed, 1);
+
+        // It does not get back in, and the same list changes nothing.
+        assert_eq!(stranger(&state, "198.51.100.8").err(), Some(NoRoom::Banned));
+        assert_eq!(state.set_banned_probes(banned), None);
+        // Lifting the ban lets it back.
+        assert_eq!(state.set_banned_probes(Blocklist::default()), Some(0));
+        assert!(stranger(&state, "198.51.100.8").is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_address_may_only_try_to_connect_a_probe_so_often() {
+        let limits = PublicProbes {
+            attempts: Rate::per_minute(3),
+            ..PublicProbes::default()
+        };
+        let state = open_to_probes(limits);
+
+        for _ in 0..3 {
+            assert_eq!(state.admit_probe_attempt(ip("198.51.100.7")), Ok(()));
+        }
+        let (rate, wait) = state.admit_probe_attempt(ip("198.51.100.7")).err().unwrap();
+        assert_eq!((rate.tests, wait), (3, Duration::from_secs(20)));
+        // Another address is counted by itself; an IPv6 address by its /64.
+        assert_eq!(state.admit_probe_attempt(ip("198.51.100.8")), Ok(()));
+        for host in ["2001:db8::1", "2001:db8::2", "2001:db8::3"] {
+            assert_eq!(state.admit_probe_attempt(ip(host)), Ok(()));
+        }
+        assert!(state.admit_probe_attempt(ip("2001:db8::4")).is_err());
+
+        tokio::time::advance(Duration::from_secs(20)).await;
+        assert_eq!(state.admit_probe_attempt(ip("198.51.100.7")), Ok(()));
+        let text = state.metrics_text();
+        assert!(
+            text.contains("pingbb_probes_refused_total{reason=\"attempts\"} 2"),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_result_of_another_kind_than_was_asked_for_is_not_stored() {
+        let state = AppState::new(Config::default(), Auth::Disabled);
+        let (probe, _inbox) = state.register_probe(None, "0.1.0".into());
+        let dns = MeasurementRequest::Dns(pingbb_proto::dns::DnsOptions::new("ping.bb"));
+        let (created, _quota) = state.create_measurement(&caller(), dns, None, &[]).unwrap();
+
+        // A ping result for a DNS measurement: the test is over, and failed.
+        assert!(state.record_report(&probe.id, &created.id, finished()));
+
+        let measurement = read(&state, &created.id).unwrap();
+        let TestState::Failed { error } = &measurement.results[0].state else {
+            panic!("the result was stored: {:?}", measurement.results[0].state);
+        };
+        assert_eq!(error, WRONG_RESULT);
+        let text = state.metrics_text();
+        assert!(
+            text.contains("pingbb_probes_refused_total{reason=\"wrong_result\"} 1"),
+            "{text}"
+        );
+        assert!(
+            text.contains("pingbb_tests_reported_total{status=\"failed\"} 1"),
+            "{text}"
+        );
+
+        // The right kind is stored as before.
+        let created = create(&state, None, &[]).unwrap();
+        assert!(state.record_report(&probe.id, &created.id, finished()));
+        let measurement = read(&state, &created.id).unwrap();
+        assert_eq!(measurement.results[0].state, finished());
     }
 
     #[tokio::test]

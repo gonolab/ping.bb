@@ -9,12 +9,16 @@ use axum::http::HeaderName;
 use clap::{Args, Parser, Subcommand};
 use pingbb_api::auth::{NewToken, ProxySecret, Role, TokenSet, validate_name};
 use pingbb_api::follow::FollowedFile;
+use pingbb_api::geoip::{self, GeoIpFiles};
 use pingbb_api::limits::Limits;
 use pingbb_api::locations::ProbeLocations;
 use pingbb_api::storage::{Storage, unix_now};
-use pingbb_api::{AppState, Auth, Config, Contact, PublicUrl, metrics_router, router};
+use pingbb_api::{
+    AppState, Auth, Config, Contact, PublicProbes, PublicUrl, metrics_router, router,
+};
 use pingbb_proto::blocklist::Blocklist;
 use pingbb_proto::rate::Rate;
+use pingbb_proto::version::Version;
 use tokio::net::TcpListener;
 use tracing::{info, warn};
 
@@ -144,6 +148,44 @@ struct ServeArgs {
     /// directly
     #[arg(long, value_name = "FILE", requires = "client_ip_header")]
     proxy_secret_file: Option<PathBuf>,
+
+    /// Let anyone run a probe: one that connects without a token is taken
+    /// in, known by nothing but the address it connects from. It gets no
+    /// name, is located by --geoip-city, and is marked 'public' wherever it
+    /// is shown. One address has one such probe, and a /24 (IPv6: a /48)
+    /// has four. Behind a reverse proxy this needs --client-ip-header, or
+    /// every probe seems to come from the proxy
+    #[arg(long, conflicts_with = "no_auth")]
+    public_probes: bool,
+
+    /// Probes without a token that may be connected at once
+    #[arg(long, value_name = "PROBES", default_value_t = 500, value_parser = clap::value_parser!(u32).range(1..))]
+    max_public_probes: u32,
+
+    /// Database saying which country and city an address is in, in
+    /// MaxMind's format (GeoLite2 City or Country, DB-IP City Lite). Probes
+    /// without a token are located with it. The file is read again when it
+    /// is replaced, and may appear after the API has started
+    #[arg(long, value_name = "FILE")]
+    geoip_city: Option<PathBuf>,
+
+    /// Database saying whose network an address is in, in MaxMind's format
+    /// (GeoLite2 ASN, DB-IP ASN Lite), for the network of probes without a
+    /// token. Read again like --geoip-city
+    #[arg(long, value_name = "FILE")]
+    geoip_asn: Option<PathBuf>,
+
+    /// File listing the addresses and networks no probe without a token is
+    /// taken from, one per line. The file is read again whenever it
+    /// changes, and a connected probe that it then lists is dropped
+    #[arg(long, value_name = "FILE")]
+    banned_probes: Option<PathBuf>,
+
+    /// The oldest probe to work with, e.g. '0.2.0'. An older one is turned
+    /// away and told to upgrade, with a token or without: a probe ignores
+    /// the options it is too old to know, and measures something else
+    #[arg(long, value_name = "VERSION")]
+    min_probe_version: Option<Version>,
 }
 
 #[derive(Subcommand)]
@@ -229,6 +271,20 @@ async fn main() -> ExitCode {
         None => None,
     };
 
+    let banned_probes = match &cli.serve.banned_probes {
+        Some(path) => match FollowedFile::open(path, parse_banned_probes) {
+            Ok((file, list)) => {
+                info!(networks = list.networks().len(), "banned probes loaded");
+                Some((file, list))
+            }
+            Err(problem) => {
+                eprintln!("pingbb-api: {}: {problem}", path.display());
+                return ExitCode::from(2);
+            }
+        },
+        None => None,
+    };
+
     // The port is taken before the database is opened: an API started a
     // second time by mistake stops here, and not after it has failed the
     // tests the first one is still waiting for.
@@ -299,11 +355,17 @@ async fn main() -> ExitCode {
         proxy_secret,
         contact: serve_args.contact.clone(),
         public_url: serve_args.public_url.clone(),
+        public_probes: serve_args.public_probes.then(|| PublicProbes {
+            max: serve_args.max_public_probes as usize,
+            ..PublicProbes::default()
+        }),
+        min_probe_version: serve_args.min_probe_version,
         retention: Duration::from_secs(u64::from(retention_hours) * 60 * 60),
         max_stored_tests: max_stored_tests as usize,
         ..Config::default()
     };
     describe_limits(&config, serve_args);
+    describe_probes(&config, serve_args);
 
     let state = AppState::with_storage(config, auth, locations, storage);
     let (measurements, tests, interrupted) = state.stored();
@@ -331,6 +393,20 @@ async fn main() -> ExitCode {
                 info!(names, networks, "blocklist reloaded");
             }
         });
+    }
+    if let Some((file, list)) = banned_probes {
+        state.set_banned_probes(list);
+        let state = state.clone();
+        file.follow("banned probes", move |list| {
+            let networks = list.networks().len();
+            if let Some(dropped) = state.set_banned_probes(list) {
+                info!(networks, dropped, "banned probes reloaded");
+            }
+        });
+    }
+    if serve_args.geoip_city.is_some() || serve_args.geoip_asn.is_some() {
+        let files = GeoIpFiles::new(serve_args.geoip_city.clone(), serve_args.geoip_asn.clone());
+        follow_geoip(files, state.clone()).await;
     }
     if let Some(file) = tokens_file {
         let state = state.clone();
@@ -408,12 +484,106 @@ fn parse_blocklist(text: &str) -> Result<Blocklist, String> {
     Blocklist::parse(text).map_err(|error| error.to_string())
 }
 
+/// The same lines as the blocklist, but a probe has no name to go by.
+fn parse_banned_probes(text: &str) -> Result<Blocklist, String> {
+    let list = Blocklist::parse(text).map_err(|error| error.to_string())?;
+    if list.domain_count() > 0 {
+        return Err(
+            "only addresses and networks can be listed: a probe is known by its address, not \
+             by a name"
+                .to_owned(),
+        );
+    }
+    Ok(list)
+}
+
+/// Reads the databases that say where an address is, and starts the task
+/// that reads them again when their files are replaced. A file that is
+/// missing or broken does not keep the API from starting: until it is
+/// there, probes without a token are simply nowhere.
+async fn follow_geoip(mut files: GeoIpFiles, state: AppState) {
+    // Off the async threads: the files are tens of megabytes.
+    let look = |mut files: GeoIpFiles| async move {
+        let looked = tokio::task::spawn_blocking(move || {
+            let found = files.check();
+            (files, found)
+        });
+        looked.await.expect("reading the databases does not panic")
+    };
+    let apply = |found, state: &AppState, event: &'static str| match found {
+        Ok(Some(databases)) => {
+            let databases: geoip::GeoIp = databases;
+            let described = databases.describe();
+            let moved = state.set_geoip(databases);
+            info!(databases = %described, probes_moved = moved, "{event}");
+        }
+        Ok(None) => {}
+        Err(problem) => tracing::error!(
+            %problem,
+            "a database of addresses cannot be used; keeping what was read before"
+        ),
+    };
+
+    let found;
+    (files, found) = look(files).await;
+    apply(found, &state, "databases of addresses loaded");
+    for path in files.missing() {
+        warn!(
+            file = %path.display(),
+            "this database of addresses is not there yet; it is read once it appears"
+        );
+    }
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(geoip::RELOAD_INTERVAL);
+        ticker.tick().await;
+        loop {
+            ticker.tick().await;
+            let found;
+            (files, found) = look(files).await;
+            apply(found, &state, "databases of addresses reloaded");
+        }
+    });
+}
+
+/// Logs who may connect a probe, and what looks like a mistake in it.
+fn describe_probes(config: &Config, args: &ServeArgs) {
+    if let Some(oldest) = config.min_probe_version {
+        info!(%oldest, "probes older than this are turned away");
+    }
+    let Some(public) = config.public_probes else {
+        if args.banned_probes.is_some() {
+            warn!("--banned-probes does nothing without --public-probes");
+        }
+        return;
+    };
+    info!(
+        at_once = public.max,
+        per_network = public.max_per_network,
+        "probes are taken without a token: anyone can run one"
+    );
+    if args.geoip_city.is_none() {
+        warn!(
+            "probes without a token have no location without --geoip-city: measurements \
+             cannot ask for them by place"
+        );
+    }
+    if config.client_ip_header.is_none() && args.listen.ip().is_loopback() {
+        warn!(
+            "probes without a token are told apart by address, and behind a reverse proxy \
+             they all have the proxy's: only one will get in. Pass --client-ip-header"
+        );
+    }
+}
+
 /// Logs how many tokens there are, and what looks like a mistake in them.
 fn describe_tokens(tokens: &TokenSet, event: &'static str) {
     let (probes, clients) = (tokens.count(Role::Probe), tokens.count(Role::Client));
     info!(probes, clients, "{event}");
     if probes == 0 {
-        warn!("the tokens file lists no probe: no probe will be able to connect");
+        warn!(
+            "the tokens file lists no probe: only probes without a token can connect, and \
+             only with --public-probes"
+        );
     }
     if clients == 0 {
         warn!("the tokens file lists no client: nobody will be able to create measurements");

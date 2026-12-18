@@ -1,7 +1,7 @@
 //! The protocol between a probe and the API.
 //!
 //! A probe opens a WebSocket to [`PROBE_WS_PATH`], presenting its token in the
-//! `Authorization` header of the handshake, and sends
+//! `Authorization` header of the handshake if it has one, and sends
 //! [`ProbeMessage::Hello`]. From then on both sides exchange JSON text frames:
 //! the API says what must not be measured, where its service is described,
 //! and asks for measurements; the probe reports on them. Liveness is checked with WebSocket ping frames
@@ -24,6 +24,17 @@ pub const PROBE_WS_PATH: &str = "/v1/probes/ws";
 pub const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
 /// Either side gives up on a connection that stayed silent this long.
 pub const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(75);
+
+/// The WebSocket close codes with which the API tells a probe that coming
+/// straight back is no use. Any other code says nothing about that.
+pub mod close {
+    /// The API has no room for this probe now: it has all the probes it
+    /// takes, or all it takes from where this one is. This is the code the
+    /// WebSocket standard has for "try again later".
+    pub const NO_ROOM: u16 = 1013;
+    /// The probe is older than the API accepts, and has to be upgraded.
+    pub const OUTDATED: u16 = 4000;
+}
 
 /// Sent by a probe.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
