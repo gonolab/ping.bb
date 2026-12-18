@@ -128,6 +128,13 @@ change: there is no need to restart the API for them, and a restart would
 fail the tests in progress. A mistake in one of them is reported in the log
 (`journalctl -u pingbb-api`), and the API keeps what the file held before.
 
+To watch over the API, ask `http://127.0.0.1:8080/healthz`, or
+`https://your.domain/healthz` from outside; it answers `503` when the API
+cannot read its database. For Prometheus, add
+`--metrics-listen 127.0.0.1:9100` to `PINGBB_API_OPTIONS` and scrape that
+address ("Health and metrics" in the README lists what is counted). Do not
+put the metrics behind nginx: they say how much the service is used.
+
 ## nginx
 
 `nginx-site.conf` is a whole site: copy it to where your nginx keeps its

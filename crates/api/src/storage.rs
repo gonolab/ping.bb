@@ -426,6 +426,17 @@ impl Storage {
 }
 
 #[cfg(test)]
+impl Storage {
+    /// Makes every later use of the storage fail, the way a database file
+    /// that went bad would.
+    pub(crate) fn break_for_test(&mut self) {
+        self.db
+            .execute_batch("DROP TABLE tests; DROP TABLE measurements;")
+            .unwrap();
+    }
+}
+
+#[cfg(test)]
 pub(crate) mod testing {
     use std::path::PathBuf;
 

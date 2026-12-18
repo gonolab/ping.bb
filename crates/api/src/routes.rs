@@ -141,6 +141,62 @@ pub async fn list_probes(
     Json(state.probes_info())
 }
 
+/// Response of `GET /healthz`.
+#[derive(Serialize)]
+pub struct HealthView {
+    status: &'static str,
+    /// Probes connected right now. An API without probes is running and
+    /// says so; whether that is a problem is for whoever asks to decide.
+    probes: usize,
+}
+
+/// `GET /healthz`: whether the API can do its work, for a load balancer or
+/// an uptime check. Needs no token and is not counted against any limit.
+pub async fn health(State(state): State<AppState>) -> Response {
+    let (code, status) = if state.healthy() {
+        (StatusCode::OK, "ok")
+    } else {
+        (StatusCode::SERVICE_UNAVAILABLE, "unavailable")
+    };
+    let view = HealthView {
+        status,
+        probes: state.probe_count(),
+    };
+    (code, [(header::CACHE_CONTROL, "no-store")], Json(view)).into_response()
+}
+
+/// `GET /metrics`, on the listener for monitoring.
+pub async fn metrics(State(state): State<AppState>) -> Response {
+    let content_type = "text/plain; version=0.0.4; charset=utf-8";
+    ([(header::CONTENT_TYPE, content_type)], state.metrics_text()).into_response()
+}
+
 pub async fn not_found() -> ApiError {
     ApiError::NotFound
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::body::to_bytes;
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::{Auth, Config};
+
+    #[tokio::test]
+    async fn an_api_that_cannot_read_its_storage_is_not_healthy() {
+        let state = AppState::new(Config::default(), Auth::Disabled);
+        assert!(state.healthy());
+        state.break_storage();
+
+        let response = health(State(state.clone())).await;
+
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body, json!({ "status": "unavailable", "probes": 0 }));
+        // The monitoring system is told the same, and still gets an answer.
+        let text = state.metrics_text();
+        assert!(text.contains("\npingbb_storage_up 0\n"), "{text}");
+    }
 }

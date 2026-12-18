@@ -11,6 +11,7 @@ mod error;
 pub mod follow;
 pub mod limits;
 pub mod locations;
+mod metrics;
 mod probe_ws;
 mod routes;
 mod selection;
@@ -30,6 +31,16 @@ pub use crate::web::{Contact, PublicUrl};
 /// A measurement request is a few hundred bytes of JSON.
 const MAX_BODY_BYTES: usize = 16 * 1024;
 
+/// What a monitoring system reads, to be served on an address of its own:
+/// `GET /metrics`, in the text format of Prometheus. It is kept off the
+/// API's own routes because how much the service is used is the operator's
+/// to know, not every visitor's.
+pub fn metrics_router(state: AppState) -> Router {
+    Router::new()
+        .route("/metrics", get(routes::metrics))
+        .with_state(state)
+}
+
 /// The API's routes.
 ///
 /// Serve it with `into_make_service_with_connect_info::<SocketAddr>()`:
@@ -47,6 +58,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/measurements/{id}", get(routes::get_measurement))
         .route("/v1/probes", get(routes::list_probes))
         .route("/v1/limits", get(routes::limits))
+        .route("/healthz", get(routes::health))
         .route(PROBE_WS_PATH, get(probe_ws::connect))
         .fallback(routes::not_found)
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))

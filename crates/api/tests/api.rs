@@ -1713,6 +1713,113 @@ async fn a_client_whose_line_sets_an_allowance_has_that_allowance() {
 }
 
 #[tokio::test]
+async fn the_health_check_needs_no_token_and_is_not_counted() {
+    let mut config = Config::default();
+    config.limits.requests = Rate::per_minute(2);
+    let api = TestApi::start_with_tokens_and(config).await;
+
+    for _ in 0..5 {
+        let (status, headers, body) = api.request_as(None, "GET", "/healthz", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, json!({ "status": "ok", "probes": 0 }));
+        assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+    }
+
+    let _probe = api.connect_probe().await;
+    let (_status, _headers, body) = api.request_as(None, "GET", "/healthz", None).await;
+    assert_eq!(body["probes"], 1);
+}
+
+#[tokio::test]
+async fn the_metrics_count_what_the_api_did() {
+    let (api, mut probes) = TestApi::start_with_fleet_and(tight(100, 100, 2)).await;
+    let metrics = async || {
+        let request = Request::get("/metrics").body(Body::empty()).unwrap();
+        let response = pingbb_api::metrics_router(api.state.clone())
+            .oneshot(request)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "text/plain; version=0.0.4; charset=utf-8"
+        );
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        String::from_utf8(bytes.to_vec()).unwrap()
+    };
+    let value = |text: &str, sample: &str| -> u64 {
+        let line = text
+            .lines()
+            .find(|line| {
+                line.rsplit_once(' ')
+                    .is_some_and(|(name, _)| name == sample)
+            })
+            .unwrap_or_else(|| panic!("{sample} is missing from:\n{text}"));
+        line.rsplit_once(' ').unwrap().1.parse().unwrap()
+    };
+
+    // Two probes are asked, one answers, and the next request is one too
+    // many for the target.
+    let (status, created) = api
+        .create(json!({ "type": "ping", "target": "example.com", "limit": 2 }))
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{created}");
+    let (status, _body) = api
+        .create(json!({ "type": "ping", "target": "example.com" }))
+        .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    for probe in &mut probes {
+        // Whoever was asked says that it failed.
+        let asked = tokio::time::timeout(Duration::from_millis(200), probe.receive()).await;
+        if let Ok(message) = asked {
+            probe
+                .send(json!({
+                    "type": "report",
+                    "measurementId": message["measurementId"],
+                    "state": { "status": "failed", "error": "no route" },
+                }))
+                .await;
+            break;
+        }
+    }
+    let path = format!("/v1/measurements/{}", created["id"].as_str().unwrap());
+    api.eventually(&path, |measurement| {
+        let results = measurement["results"].as_array().unwrap();
+        results.iter().any(|result| result["status"] == "failed")
+    })
+    .await;
+
+    let text = metrics().await;
+    assert_eq!(value(&text, "pingbb_probes_connected"), 3);
+    assert_eq!(value(&text, "pingbb_probe_connections_total"), 3);
+    assert_eq!(value(&text, "pingbb_storage_up"), 1);
+    assert_eq!(value(&text, "pingbb_stored_measurements"), 1);
+    assert_eq!(value(&text, "pingbb_stored_tests"), 2);
+    assert_eq!(
+        value(&text, "pingbb_measurements_created_total{type=\"ping\"}"),
+        1
+    );
+    assert_eq!(value(&text, "pingbb_tests_created_total{type=\"ping\"}"), 2);
+    assert_eq!(
+        value(
+            &text,
+            "pingbb_measurements_refused_total{reason=\"target_limit\"}"
+        ),
+        1
+    );
+    assert_eq!(
+        value(&text, "pingbb_tests_reported_total{status=\"failed\"}"),
+        1
+    );
+    // Nothing in it says who measured what.
+    assert!(!text.contains("example.com") && !text.contains("website"));
+
+    // The API's own routes do not serve it.
+    let (status, _body) = api.get("/metrics").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
 async fn a_caller_that_asks_too_often_is_told_to_slow_down() {
     let mut config = open_to_everyone(Config::default());
     config.limits.requests = Rate::per_minute(3);

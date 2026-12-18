@@ -12,7 +12,7 @@ use pingbb_api::follow::FollowedFile;
 use pingbb_api::limits::Limits;
 use pingbb_api::locations::ProbeLocations;
 use pingbb_api::storage::{Storage, unix_now};
-use pingbb_api::{AppState, Auth, Config, Contact, PublicUrl, router};
+use pingbb_api::{AppState, Auth, Config, Contact, PublicUrl, metrics_router, router};
 use pingbb_proto::blocklist::Blocklist;
 use pingbb_proto::rate::Rate;
 use tokio::net::TcpListener;
@@ -105,6 +105,12 @@ struct ServeArgs {
     /// Tests per minute that all callers together may aim at one target
     #[arg(long, value_name = "TESTS", default_value_t = 100, value_parser = clap::value_parser!(u32).range(1..))]
     target_limit: u32,
+
+    /// Address to serve 'GET /metrics' on, in the text format of Prometheus,
+    /// e.g. 127.0.0.1:9100. The counts say how much the API is used, so
+    /// this should not be an address the public can reach
+    #[arg(long, value_name = "ADDRESS")]
+    metrics_listen: Option<SocketAddr>,
 
     /// Requests per minute each client token, or each address without one,
     /// may send to the API, whatever they ask
@@ -226,6 +232,17 @@ async fn main() -> ExitCode {
         }
     };
 
+    let metrics_listener = match cli.serve.metrics_listen {
+        Some(address) => match TcpListener::bind(address).await {
+            Ok(listener) => Some(listener),
+            Err(error) => {
+                eprintln!("pingbb-api: cannot listen on {address} for metrics: {error}");
+                return ExitCode::FAILURE;
+            }
+        },
+        None => None,
+    };
+
     // A disk holds more than memory should, and holds it for longer.
     let (default_hours, default_tests) = match &cli.serve.database {
         Some(_) => (KEPT_ON_DISK_HOURS, KEPT_ON_DISK_TESTS),
@@ -313,6 +330,10 @@ async fn main() -> ExitCode {
                 info!(probes, "probe locations reloaded");
             }
         });
+    }
+
+    if let Some(listener) = metrics_listener {
+        serve_metrics(listener, state.clone());
     }
 
     let served = serve(listener, state.clone()).await;
@@ -430,6 +451,26 @@ fn describe_limits(config: &Config, args: &ServeArgs) {
     if let Some(url) = &config.public_url {
         info!(page = %url.abuse_page(), "probes name this page in their HTTP requests");
     }
+}
+
+/// Serves the metrics until the process ends. They are read by one
+/// monitoring system every few seconds, and nothing waits on an answer that
+/// is cut short, so there is no graceful shutdown to do.
+fn serve_metrics(listener: TcpListener, state: AppState) {
+    match listener.local_addr() {
+        Ok(address) if !address.ip().is_loopback() => warn!(
+            %address,
+            "metrics are served on an address other machines can reach: make sure only the \
+             monitoring system can"
+        ),
+        Ok(address) => info!(%address, "serving metrics"),
+        Err(_) => {}
+    }
+    tokio::spawn(async move {
+        if let Err(error) = axum::serve(listener, metrics_router(state)).await {
+            warn!(%error, "the metrics listener stopped");
+        }
+    });
 }
 
 async fn serve(listener: TcpListener, state: AppState) -> io::Result<()> {

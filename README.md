@@ -43,6 +43,7 @@ curl -s http://127.0.0.1:8080/v1/measurements/<id>
 | `GET /v1/probes` | client | The probes connected right now, with their location. |
 | `GET /v1/limits` | client | What the caller may still ask for (see "Rate limits"). |
 | `GET /v1/probes/ws` | probe | The WebSocket probes connect to. See `crates/proto/src/wire.rs` for the protocol. |
+| `GET /healthz` | none | Whether the API can do its work (see "Health and metrics"). |
 | `GET /` | none | The web page (see "Web page"), with `/app.css`, `/app.js` and `/favicon.svg`. |
 | `GET /terms`, `/privacy`, `/abuse` | none | What the service may be used for, what it records, and how to have its traffic stopped (see "Terms, privacy and abuse"). |
 
@@ -376,6 +377,49 @@ started. They are not legal advice and know nothing of the law where you
 are; read them before you rely on them. What the reverse proxy in front of
 the API logs, and how long the system keeps the API's own log, is up to you:
 the privacy page only says that such logs exist.
+
+### Health and metrics
+
+`GET /healthz` is for a load balancer or an uptime check. It needs no token
+and is not counted against any limit:
+
+```json
+{"status":"ok","probes":3}
+```
+
+It answers `503` with `"status":"unavailable"` when the API cannot read its
+storage. An API without probes is running, so it answers `200` with
+`"probes":0`; alert on that number if no probe is a problem for you.
+
+The API also counts what it does, for [Prometheus](https://prometheus.io/)
+or anything else that reads its text format. The counts say how much the
+service is used, so they are not on the API's own port: give them an
+address of their own that only your monitoring can reach.
+
+```bash
+cargo run -p pingbb-api -- --tokens tokens.txt --metrics-listen 127.0.0.1:9100
+```
+
+```bash
+curl -s http://127.0.0.1:9100/metrics
+```
+
+| Metric | What it says |
+|---|---|
+| `pingbb_build_info{version}` | The version that is running. |
+| `pingbb_start_time_seconds` | When the API started. |
+| `pingbb_probes_connected` | Probes connected right now. |
+| `pingbb_probe_connections_total` | Times a probe connected; a probe that keeps reconnecting shows here. |
+| `pingbb_measurements_created_total{type}` | Measurements accepted, by type. |
+| `pingbb_tests_created_total{type}` | Tests handed to probes: one for each probe of a measurement. |
+| `pingbb_measurements_refused_total{reason}` | Valid requests turned down: `caller_limit`, `target_limit`, `overloaded`, `blocked`, `no_probes`, `storage`. |
+| `pingbb_tests_reported_total{status}` | Tests a probe reported on, `finished` or `failed`. |
+| `pingbb_tests_lost_total{reason}` | Tests the API failed itself: `probe_disconnected` or `timed_out`. |
+| `pingbb_requests_refused_total` | Requests answered `429` for coming too fast. |
+| `pingbb_stored_measurements`, `pingbb_stored_tests` | What is kept right now. |
+| `pingbb_storage_up` | `1` while the API can read its storage. |
+
+Nothing in them names a caller or a target.
 
 ### Storage
 

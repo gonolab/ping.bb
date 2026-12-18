@@ -25,6 +25,7 @@ use uuid::Uuid;
 use crate::auth::{Auth, Role, TokenDigest, TokenSet};
 use crate::limits::{Caller, Cost, Limiter, Limits, Quota, Refusal};
 use crate::locations::ProbeLocations;
+use crate::metrics::{Gauges, Loss, Metrics};
 use crate::selection;
 use crate::storage::{NewMeasurement, Storage, StorageError, unix_now};
 use crate::web::{Contact, Pages, PublicUrl};
@@ -119,6 +120,7 @@ struct Inner {
     limiter: Mutex<Limiter>,
     /// A channel so that the probes' connections hear of a new list.
     blocklist: watch::Sender<Arc<Blocklist>>,
+    metrics: Metrics,
 }
 
 /// The probes that are connected, and where the operator says probes are.
@@ -209,6 +211,7 @@ impl AppState {
             storage: Mutex::new(storage),
             limiter: Mutex::new(limiter),
             blocklist: watch::Sender::default(),
+            metrics: Metrics::default(),
         }))
     }
 
@@ -369,8 +372,42 @@ impl AppState {
 
     /// Counts one request of `caller`, or says how long it has to wait.
     pub(crate) fn admit_request(&self, caller: &Caller) -> Result<(), Duration> {
-        self.limiter()
-            .admit_request(caller, Instant::now().into_std())
+        let admitted = self
+            .limiter()
+            .admit_request(caller, Instant::now().into_std());
+        if admitted.is_err() {
+            self.0.metrics.request_refused();
+        }
+        admitted
+    }
+
+    /// Whether the API can do its work: whether it can read its storage.
+    /// Having no probe is not a fault of the API, and is reported next to
+    /// this, not as this.
+    pub fn healthy(&self) -> bool {
+        self.storage().measurements().is_ok()
+    }
+
+    /// How many probes are connected.
+    pub fn probe_count(&self) -> usize {
+        self.probes().connected.len()
+    }
+
+    /// What the API counts about itself, as text for Prometheus.
+    pub fn metrics_text(&self) -> String {
+        let (stored_measurements, stored_tests, storage_up) = {
+            let storage = self.storage();
+            let measurements = storage.measurements();
+            let up = measurements.is_ok();
+            (measurements.unwrap_or_default(), storage.tests(), up)
+        };
+        self.0.metrics.render(&Gauges {
+            started_at: self.0.clock.started_at,
+            probes_connected: self.probe_count(),
+            stored_measurements,
+            stored_tests,
+            storage_up,
+        })
     }
 
     /// What `caller` may still ask for.
@@ -431,6 +468,7 @@ impl AppState {
             probes.connected.insert(info.id.clone(), probe);
             (info, replaced)
         };
+        self.0.metrics.probe_connected();
         if let Some(old_id) = replaced {
             self.fail_tests_of(&old_id);
         }
@@ -447,7 +485,8 @@ impl AppState {
         let failed = self
             .storage()
             .fail_probe(probe_id, "the probe disconnected");
-        stored(failed, "failing the tests of a probe that left");
+        let failed = stored(failed, "failing the tests of a probe that left");
+        self.0.metrics.lost(Loss::ProbeDisconnected, failed);
     }
 
     pub fn probes_info(&self) -> Vec<ProbeInfo> {
@@ -472,6 +511,25 @@ impl AppState {
     /// charged for all the same: that is a failing disk, which is rare
     /// enough not to build a refund for.
     pub fn create_measurement(
+        &self,
+        caller: &Caller,
+        request: MeasurementRequest,
+        limit: Option<u16>,
+        locations: &[LocationFilter],
+    ) -> Result<(MeasurementCreated, Quota), CreateError> {
+        let kind = request.kind();
+        let created = self.try_create(caller, request, limit, locations);
+        match &created {
+            Ok((created, _quota)) => {
+                let tests = u64::from(created.probes_count);
+                self.0.metrics.created(kind, tests);
+            }
+            Err(error) => self.0.metrics.refused(error),
+        }
+        created
+    }
+
+    fn try_create(
         &self,
         caller: &Caller,
         request: MeasurementRequest,
@@ -556,7 +614,11 @@ impl AppState {
     /// reported on it yet.
     pub fn record_report(&self, probe_id: &str, measurement_id: &str, state: TestState) -> bool {
         let recorded = self.storage().record(measurement_id, probe_id, &state);
-        stored(recorded, "storing a report")
+        let recorded = stored(recorded, "storing a report");
+        if recorded {
+            self.0.metrics.reported(&state);
+        }
+        recorded
     }
 
     /// The measurement and what its probes have reported so far, or `None`
@@ -572,11 +634,17 @@ impl AppState {
         let failed = self
             .storage()
             .fail_measurement(measurement_id, "timed out waiting for the probe");
-        stored(failed, "failing the tests of a measurement that timed out");
+        let failed = stored(failed, "failing the tests of a measurement that timed out");
+        self.0.metrics.lost(Loss::TimedOut, failed);
     }
 
     fn probes(&self) -> MutexGuard<'_, Probes> {
         lock(&self.0.probes)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn break_storage(&self) {
+        self.storage().break_for_test();
     }
 
     fn storage(&self) -> MutexGuard<'_, Storage> {
