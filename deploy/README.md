@@ -129,8 +129,38 @@ pingbb-api token client me
 ```
 
 Each prints the token, which is shown once, and a line to add to
-`/etc/pingbb/tokens.txt`. Say where the probe is in
-`/etc/pingbb/locations.json`, under the name of its token:
+`/etc/pingbb/tokens.txt`.
+
+Printed like that, the token is on the screen and in whatever keeps what
+the terminal showed. To add a probe without ever showing its token, send
+the output to a file only root can read. The two indented lines in it are
+the token and the line for the tokens file, in that order: append the
+second to the tokens file, keep the first as the probe's token file, and
+remove the output:
+
+```bash
+(umask 077 && pingbb-api token probe tokyo-1 >tokyo-1.out)
+```
+
+```bash
+sed -n 's/^  //p' tokyo-1.out | sed -n 2p >>/etc/pingbb/tokens.txt
+```
+
+```bash
+(umask 077 && sed -n 's/^  //p' tokyo-1.out | sed -n 1p >tokyo-1.token)
+```
+
+```bash
+rm tokyo-1.out
+```
+
+`tokyo-1.token` is what `install-probe.sh --token-file` asks for on the
+probe's machine (see "The probe" below). Copy it there with `scp`, and
+remove both copies once the probe is installed: the script keeps one of its
+own, and the API never needed the token, only the line.
+
+Say where the probe is in `/etc/pingbb/locations.json`, under the name of
+its token:
 
 ```json
 { "sanjose-1": { "country": "US", "city": "San Jose", "asn": 64500, "network": "Example Cloud" } }
@@ -327,6 +357,42 @@ Run again it updates the probe and keeps the token and the API's address;
 `--uninstall` removes everything it installed. It needs systemd 247 or
 newer and an x86_64 or aarch64 machine; the probe's unit has run on systemd
 249, 252 and 257.
+
+A machine that does not reach GitHub, or not every time, as it is in
+mainland China, is brought the release instead. On a machine that does
+reach it, fetch the script, the archive for the probe's architecture and
+the checksums, and check the archive against them:
+
+```bash
+curl -fsSLO https://raw.githubusercontent.com/gonolab/ping.bb/main/scripts/install-probe.sh
+```
+
+```bash
+curl -fsSLO https://github.com/gonolab/ping.bb/releases/latest/download/pingbb-linux-x86_64.tar.gz
+```
+
+```bash
+curl -fsSLO https://github.com/gonolab/ping.bb/releases/latest/download/SHA256SUMS
+```
+
+```bash
+sha256sum --check --ignore-missing SHA256SUMS
+```
+
+Copy the script and the archive to the probe's machine, and install from
+the archive there:
+
+```bash
+scp install-probe.sh pingbb-linux-x86_64.tar.gz root@probe.example.com:
+```
+
+```bash
+sudo sh install-probe.sh --api wss://api.example.com --archive pingbb-linux-x86_64.tar.gz
+```
+
+With `--archive` the script downloads nothing, and has no checksums to hold
+the archive against: the check above is the only one. The probe itself
+needs GitHub for nothing, only the API.
 
 By hand, the steps are these. The probe's token goes into a file only root
 can read; systemd passes the service a copy:

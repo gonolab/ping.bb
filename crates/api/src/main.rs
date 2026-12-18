@@ -475,6 +475,9 @@ fn new_token(role: Role, name: &str) -> ExitCode {
         }
     };
 
+    // The token and the line for the tokens file are the only indented lines,
+    // in this order: deploy/README.md takes them apart by that, to add a probe
+    // without showing its token.
     println!("Token for {role} '{name}'. It is not stored anywhere and cannot be shown again:");
     println!();
     println!("  {}", token.secret);
