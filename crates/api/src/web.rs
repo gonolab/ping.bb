@@ -156,6 +156,7 @@ impl Pages {
         let values = [
             ("contact", contact_paragraph(config.contact.as_ref())),
             ("retention", span(config.retention)),
+            ("log_retention", log_retention(config.log_retention)),
             ("target_limit", config.limits.target.tests.to_string()),
             ("probe_limit", PROBE_TESTS_PER_MINUTE.to_string()),
         ];
@@ -212,6 +213,18 @@ fn escape(text: &str) -> String {
         }
     }
     escaped
+}
+
+/// How long the log is kept, as the privacy page says it. Without a time
+/// the page promises no more than what the log is for.
+fn log_retention(kept: Option<Duration>) -> String {
+    match kept {
+        Some(kept) => format!(
+            "The operator keeps the log for {} and then deletes it.",
+            span(kept)
+        ),
+        None => "The operator keeps the log for as long as it is needed for that.".to_owned(),
+    }
 }
 
 /// A length of time as people say it: whole days where it is some, hours
@@ -394,10 +407,36 @@ mod tests {
                 assert!(page.contains(&format!(r#"href="{link}""#)), "{title}");
             }
         }
-        assert!(pages.privacy.contains("7 days"));
+        assert!(pages.privacy.contains("is stored for 7 days"));
         assert!(pages.terms.contains("7 days"));
         let limit = config.limits.target.tests.to_string();
         assert!(pages.abuse.contains(&format!("{limit} tests a minute")));
+    }
+
+    #[test]
+    fn the_privacy_page_says_how_long_the_log_is_kept() {
+        let kept = |log_retention: Option<Duration>| {
+            let config = Config {
+                log_retention,
+                ..Config::default()
+            };
+            Pages::new(&config).privacy
+        };
+        const DAY: u64 = 24 * 60 * 60;
+
+        let week = kept(Some(Duration::from_secs(7 * DAY)));
+        assert!(week.contains("The operator keeps the log for 7 days and then deletes it."));
+        assert!(!week.contains("as long as it is needed"));
+        let day = kept(Some(Duration::from_secs(DAY)));
+        assert!(day.contains("keeps the log for one day and then deletes it."));
+
+        // Not told how long, the page does not make a time up.
+        let unsaid = kept(None);
+        assert!(
+            unsaid.contains("The operator keeps the log for as long as it is needed for that.")
+        );
+        assert!(!unsaid.contains("then deletes it"));
+        assert!(!unsaid.contains("{{"));
     }
 
     #[test]

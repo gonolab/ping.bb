@@ -127,6 +127,14 @@ struct ServeArgs {
     #[arg(long, value_name = "ADDRESS")]
     contact: Option<Contact>,
 
+    /// Days the log of this API is kept before it is deleted, for the
+    /// privacy page to say so. The log names who asked for each
+    /// measurement, and the API does not delete it: give the time that the
+    /// journal, or whatever else holds the log, is set to. Without this the
+    /// page says the log is kept for as long as it is needed
+    #[arg(long, value_name = "DAYS", value_parser = clap::value_parser!(u32).range(1..=3650))]
+    log_retention_days: Option<u32>,
+
     /// The address people reach this API's pages at, e.g.
     /// 'https://ping.example'. Probes name its abuse page in the HTTP
     /// requests they send, so that a server that receives one can find out
@@ -363,6 +371,9 @@ async fn main() -> ExitCode {
         client_ip_header: serve_args.client_ip_header.clone(),
         proxy_secret,
         contact: serve_args.contact.clone(),
+        log_retention: serve_args
+            .log_retention_days
+            .map(|days| Duration::from_secs(u64::from(days) * 24 * 60 * 60)),
         public_url: serve_args.public_url.clone(),
         public_probes: serve_args.public_probes.then(|| PublicProbes {
             max: serve_args.max_public_probes as usize,
@@ -668,6 +679,13 @@ fn describe_limits(config: &Config, args: &ServeArgs) {
              that someone who is measured through this API can ask for it to stop"
         ),
         None => {}
+    }
+    if let Some(days) = args.log_retention_days {
+        // The API only says it: deleting the log is the operator's part.
+        info!(
+            days,
+            "the privacy page says the log is deleted after this long"
+        );
     }
     if let Some(url) = &config.public_url {
         info!(page = %url.abuse_page(), "probes name this page in their HTTP requests");

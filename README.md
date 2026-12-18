@@ -542,6 +542,13 @@ Without it the pages say that no contact was published, and an API started
 with `--anonymous` warns about that: the address is how the owner of a
 target asks for the measuring to stop.
 
+The privacy page says that the log is kept "for as long as it is needed".
+If yours is deleted after a fixed time, say so with `--log-retention-days`,
+and the page names that time instead. The API only says it: it writes its
+log to standard output and deletes nothing, so the number has to be what
+the journal, or whatever else holds the log, is set to ("Logs" in
+[deploy/README.md](deploy/README.md) sets that up).
+
 Someone who finds a probe's request in a server log should be able to get
 to the abuse page from there. Tell the API where its pages are with
 `--public-url`, and every probe names the abuse page in the `User-Agent` of

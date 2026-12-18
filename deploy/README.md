@@ -520,8 +520,12 @@ systemctl daemon-reload && systemctl restart pingbb-api pingbb-probe
 ```
 
 A file is started every day and files with entries older than a week are
-deleted. The log is then read with the namespace named, also where this
-page says `journalctl -u pingbb-api`:
+deleted. Tell the API, so that the privacy page says "7 days" and not "as
+long as it is needed": add `--log-retention-days 7` to `PINGBB_API_OPTIONS`.
+The two numbers are yours to keep the same; the API deletes no log itself.
+
+The log is then read with the namespace named, also where this page says
+`journalctl -u pingbb-api`:
 
 ```bash
 journalctl --namespace pingbb -u pingbb-api -f
