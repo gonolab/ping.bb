@@ -8,6 +8,8 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde_json::json;
 
+use pingbb_proto::rate::Rate;
+
 use crate::limits::{Quota, Refusal, period, wait};
 
 #[derive(Debug)]
@@ -26,6 +28,11 @@ pub enum ApiError {
     NoProbes,
     /// The measurement breaks a rate limit.
     RateLimited(Refusal),
+    /// The caller sends requests faster than it may.
+    TooManyRequests {
+        rate: Rate,
+        retry_after: Duration,
+    },
     /// The measurement names this target, which is on the blocklist.
     TargetBlocked(String),
     /// The API's storage failed. The log says how.
@@ -127,6 +134,19 @@ impl IntoResponse for ApiError {
                     Refusal::Overloaded => StatusCode::SERVICE_UNAVAILABLE,
                 };
                 (status, kind, message)
+            }
+            Self::TooManyRequests { rate, retry_after } => {
+                headers.insert(
+                    header::RETRY_AFTER,
+                    HeaderValue::from(retry_after.as_secs().max(1)),
+                );
+                let message = format!(
+                    "too many requests: at most {} per {}; try again in {}",
+                    rate.tests,
+                    period(rate.per),
+                    wait(retry_after)
+                );
+                (StatusCode::TOO_MANY_REQUESTS, "too_many_requests", message)
             }
             Self::InvalidRequest(message) => (StatusCode::BAD_REQUEST, "invalid_request", message),
             Self::Unauthorized => (

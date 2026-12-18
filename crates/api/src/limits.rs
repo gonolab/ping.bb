@@ -22,6 +22,10 @@
 //!
 //! A measurement that breaks either limit is refused as a whole and costs
 //! nothing.
+//!
+//! A third limit is counted in requests, of any kind: reading a result or
+//! the list of probes puts no load on a probe, but it does on the API, and
+//! nothing above keeps a caller from asking a thousand times a second.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -44,6 +48,8 @@ pub struct Limits {
     pub anonymous: Rate,
     /// For each target, over all callers together.
     pub target: Rate,
+    /// For each caller, in requests to the API, whatever they ask.
+    pub requests: Rate,
 }
 
 impl Default for Limits {
@@ -52,6 +58,8 @@ impl Default for Limits {
             client: Rate::per_hour(1000),
             anonymous: Rate::per_hour(100),
             target: Rate::per_minute(100),
+            // A page that follows a measurement asks twice a second.
+            requests: Rate::per_minute(600),
         }
     }
 }
@@ -159,6 +167,8 @@ pub(crate) struct Limiter {
     clients: Buckets<String>,
     anonymous: Buckets<IpAddr>,
     targets: Buckets<String>,
+    client_requests: Buckets<String>,
+    anonymous_requests: Buckets<IpAddr>,
 }
 
 impl Limiter {
@@ -167,7 +177,32 @@ impl Limiter {
             clients: Buckets::new(limits.client),
             anonymous: Buckets::new(limits.anonymous),
             targets: Buckets::new(limits.target),
+            client_requests: Buckets::new(limits.requests),
+            anonymous_requests: Buckets::new(limits.requests),
         }
+    }
+
+    /// Counts one request of `caller`, or says how long it has to wait. A
+    /// request that is turned away is not counted, so a caller that keeps
+    /// asking gets through at the pace the limit allows.
+    pub fn admit_request(&mut self, caller: &Caller, now: Instant) -> Result<(), Duration> {
+        let taken = match caller {
+            Caller::Client(name) => self.client_requests.take(name.clone(), 1, now),
+            Caller::Anonymous(address) => {
+                let requests = &mut self.anonymous_requests;
+                if !requests.contains(address) && requests.len() >= MAX_TRACKED {
+                    requests.sweep(now);
+                    // A request is cheap, and an entry lasts a fraction of
+                    // a second: with this many addresses at once, counting
+                    // them is no longer what protects the API.
+                    if requests.len() >= MAX_TRACKED {
+                        return Ok(());
+                    }
+                }
+                requests.take(*address, 1, now)
+            }
+        };
+        taken.map_err(|shortfall| shortfall.retry_after.unwrap_or(Duration::from_secs(1)))
     }
 
     /// Says which clients have an allowance of their own, by name, in
@@ -286,11 +321,17 @@ impl Limiter {
         self.clients.sweep(now);
         self.anonymous.sweep(now);
         self.targets.sweep(now);
+        self.client_requests.sweep(now);
+        self.anonymous_requests.sweep(now);
     }
 
     #[cfg(test)]
     fn tracked(&self) -> usize {
-        self.clients.len() + self.anonymous.len() + self.targets.len()
+        self.clients.len()
+            + self.anonymous.len()
+            + self.targets.len()
+            + self.client_requests.len()
+            + self.anonymous_requests.len()
     }
 }
 
@@ -329,7 +370,41 @@ mod tests {
             client: Rate::per_hour(20),
             anonymous: Rate::per_hour(10),
             target: Rate::per_minute(12),
+            requests: Rate::per_minute(6),
         }
+    }
+
+    #[test]
+    fn a_caller_can_only_ask_so_often() {
+        let now = Instant::now();
+        let mut limiter = Limiter::new(limits());
+        let (website, visitor) = (client("website"), address("192.0.2.1"));
+
+        for _ in 0..6 {
+            assert_eq!(limiter.admit_request(&website, now), Ok(()));
+            assert_eq!(limiter.admit_request(&visitor, now), Ok(()));
+        }
+        // Six a minute: the next one is ten seconds away.
+        assert_eq!(
+            limiter.admit_request(&website, now),
+            Err(Duration::from_secs(10))
+        );
+        assert_eq!(
+            limiter.admit_request(&visitor, now),
+            Err(Duration::from_secs(10))
+        );
+        // Each caller is counted by itself, and asking in vain costs nothing.
+        assert_eq!(limiter.admit_request(&client("other"), now), Ok(()));
+        assert_eq!(limiter.admit_request(&address("192.0.2.2"), now), Ok(()));
+        let later = now + Duration::from_secs(10);
+        assert_eq!(limiter.admit_request(&website, later), Ok(()));
+        assert!(limiter.admit_request(&website, later).is_err());
+
+        // Requests take nothing from the allowance of tests.
+        assert_eq!(limiter.quota(&website, later).remaining, 20);
+        // And are forgotten once they are a minute old.
+        limiter.sweep(later + Duration::from_secs(60));
+        assert_eq!(limiter.tracked(), 0);
     }
 
     fn client(name: &str) -> Caller {

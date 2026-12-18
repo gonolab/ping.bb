@@ -367,6 +367,12 @@ impl AppState {
         (measurements, storage.tests(), storage.interrupted())
     }
 
+    /// Counts one request of `caller`, or says how long it has to wait.
+    pub(crate) fn admit_request(&self, caller: &Caller) -> Result<(), Duration> {
+        self.limiter()
+            .admit_request(caller, Instant::now().into_std())
+    }
+
     /// What `caller` may still ask for.
     pub fn quota(&self, caller: &Caller) -> Quota {
         self.limiter().quota(caller, Instant::now().into_std())

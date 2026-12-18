@@ -1151,6 +1151,7 @@ fn tight(client: u32, anonymous: u32, target: u32) -> Config {
             client: Rate::per_hour(client),
             anonymous: Rate::per_hour(anonymous),
             target: Rate::per_minute(target),
+            ..Limits::default()
         },
         ..Config::default()
     }
@@ -1709,6 +1710,55 @@ async fn a_client_whose_line_sets_an_allowance_has_that_allowance() {
     // Without it the client is back on what everybody gets.
     assert_eq!(tokens.replace(&lines("")), Some(0));
     assert_eq!(limit().await, (json!(1000), json!(999)));
+}
+
+#[tokio::test]
+async fn a_caller_that_asks_too_often_is_told_to_slow_down() {
+    let mut config = open_to_everyone(Config::default());
+    config.limits.requests = Rate::per_minute(3);
+    let api = TestApi::start_with_tokens_and(config).await;
+    let read = async |from: Option<&str>, token: Option<&str>, path: &str| {
+        api.request_from(from, token, "GET", path, None).await
+    };
+
+    // Reading costs no tests, and used to be free altogether.
+    for path in [
+        "/v1/probes",
+        "/v1/limits",
+        "/v1/measurements/0123456789abcdef",
+    ] {
+        let (status, _headers, _body) = read(Some("192.0.2.1"), None, path).await;
+        assert_ne!(status, StatusCode::TOO_MANY_REQUESTS, "{path}");
+    }
+    let (status, headers, body) = read(Some("192.0.2.1"), None, "/v1/probes").await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(body["error"]["type"], "too_many_requests");
+    assert_eq!(
+        body["error"]["message"],
+        "too many requests: at most 3 per minute; try again in 20 seconds"
+    );
+    assert_eq!(number(&headers, "retry-after"), Some(20));
+    // Creating a measurement is a request like any other.
+    let (status, _headers, body) = api.create_from("192.0.2.1", ping()).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+    assert_eq!(body["error"]["type"], "too_many_requests");
+
+    // Another address, and a client with a token, are other callers.
+    let (status, _headers, _body) = read(Some("192.0.2.2"), None, "/v1/probes").await;
+    assert_eq!(status, StatusCode::OK);
+    let token = api.client_token.as_deref();
+    for _ in 0..3 {
+        let (status, _headers, _body) = read(Some("192.0.2.1"), token, "/v1/probes").await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    let (status, _headers, _body) = read(Some("192.0.2.1"), token, "/v1/probes").await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+
+    // The pages are not part of the API and are not counted.
+    for path in ["/", "/app.js", "/abuse"] {
+        let (status, _headers, _body) = read(Some("192.0.2.1"), None, path).await;
+        assert_eq!(status, StatusCode::OK, "{path}");
+    }
 }
 
 #[tokio::test]

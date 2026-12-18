@@ -106,6 +106,11 @@ struct ServeArgs {
     #[arg(long, value_name = "TESTS", default_value_t = 100, value_parser = clap::value_parser!(u32).range(1..))]
     target_limit: u32,
 
+    /// Requests per minute each client token, or each address without one,
+    /// may send to the API, whatever they ask
+    #[arg(long, value_name = "REQUESTS", default_value_t = 600, value_parser = clap::value_parser!(u32).range(1..))]
+    request_limit: u32,
+
     /// Where people can reach whoever runs this API: an email address or an
     /// https:// URL. It is shown on the terms, privacy and abuse pages, which
     /// is where someone who is measured through this API looks for it
@@ -245,6 +250,7 @@ async fn main() -> ExitCode {
             client: Rate::per_hour(serve_args.client_limit),
             anonymous: Rate::per_hour(serve_args.anonymous_limit),
             target: Rate::per_minute(serve_args.target_limit),
+            requests: Rate::per_minute(serve_args.request_limit),
         },
         // Without authentication nobody has a token to present.
         anonymous: serve_args.anonymous || serve_args.no_auth,
@@ -394,6 +400,7 @@ fn describe_limits(config: &Config, args: &ServeArgs) {
         per_client_per_hour = limits.client.tests,
         per_address_per_hour = limits.anonymous.tests,
         per_target_per_minute = limits.target.tests,
+        requests_per_caller_per_minute = limits.requests.tests,
         anonymous = config.anonymous,
         "rate limits"
     );

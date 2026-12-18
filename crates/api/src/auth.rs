@@ -362,6 +362,13 @@ impl FromRequestParts<AppState> for ClientAccess {
             Some(name) => Caller::Client(name),
             None => Caller::anonymous(client_address(parts, config.client_ip_header.as_ref())),
         };
+        // Counted here, so that no endpoint a client can call is left out.
+        state
+            .admit_request(&caller)
+            .map_err(|retry_after| ApiError::TooManyRequests {
+                rate: config.limits.requests,
+                retry_after,
+            })?;
         Ok(Self { caller })
     }
 }

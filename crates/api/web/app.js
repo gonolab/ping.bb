@@ -89,7 +89,12 @@ async function api(method, path, body) {
   const data = await response.json().catch(() => null);
   if (!response.ok) {
     const message = data?.error?.message || `The API answered ${response.status}.`;
-    throw Object.assign(new Error(message), { status: response.status, kind: data?.error?.type });
+    throw Object.assign(new Error(message), {
+      status: response.status,
+      kind: data?.error?.type,
+      // Seconds, when the API says how long to wait.
+      retryAfter: Number(response.headers.get('Retry-After')) || 0,
+    });
   }
   return data;
 }
@@ -425,6 +430,12 @@ async function poll(id) {
     measurement = await api('GET', `/v1/measurements/${id}`);
   } catch (error) {
     if (shown.id !== id) return;
+    if (error.kind === 'too_many_requests') {
+      // Asked too often, perhaps together with others behind the same
+      // address: the result is still there, so ask again when the API says.
+      setTimeout(() => poll(id), Math.max(error.retryAfter, 1) * 1000);
+      return;
+    }
     if (needsToken(error)) {
       askForToken(error);
     }

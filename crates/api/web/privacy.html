@@ -12,7 +12,7 @@
       <ul>
         <li><strong>The measurement</strong> – its type, target and options, and what each probe reported – is stored for {{retention}} and then deleted. Who asked for it is not stored with it. Anyone who has its link can read it.</li>
         <li><strong>A log entry</strong> records the time, the type and the target of the measurement, and who asked: the name of the token, or for a request without a token the address it came from (for IPv6, the /64 network of that address). A request that is refused is logged the same way. This is what lets a complaint about a probe's traffic be traced to whoever caused it. The operator keeps the log for as long as it is needed for that.</li>
-        <li><strong>The count for your limit</strong> holds the same address or token name and how much of its allowance is used. It is dropped as soon as the allowance is full again, which is an hour at most after your last measurement.</li>
+        <li><strong>The count for your limit</strong> holds the same address or token name and how much of its allowance is used. It is dropped as soon as the allowance is full again, which is an hour at most after your last measurement. A second count, of how many requests the same address or token has sent, is kept the same way and dropped within a minute.</li>
       </ul>
 
       <h2>What others get to see</h2>

@@ -161,6 +161,7 @@ target is about the same, and the rest goes to the routers on the way.
 | Each client token | 1000 tests per hour | `--client-limit`, or `limit=` on the token's line |
 | Each address without a token | 100 tests per hour | `--anonymous-limit` |
 | Each target, over all callers together | 100 tests per minute | `--target-limit` |
+| Each caller, in requests of any kind | 600 requests per minute | `--request-limit` |
 
 - An allowance refills evenly: with 100 per hour, one test comes back every
   36 seconds. There is no window that has to end first.
@@ -195,6 +196,14 @@ target is about the same, and the rest goes to the routers on the way.
 - Each probe also refuses to measure one address more than 30 times a
   minute, whatever the API asks. Only the probe sees the address behind a
   name, so this is where many names for one address are caught.
+
+The last of these is not about the probes but about the API itself:
+reading a result costs no test, and without it nothing would keep a caller
+from asking a thousand times a second. Every request to a `/v1` endpoint
+counts, by client token or by address; one too many is answered `429` with
+the error type `too_many_requests` and a `Retry-After` header, and is not
+counted itself. The web page waits that long and asks again. The pages and
+their files are not counted: that is the reverse proxy's to limit.
 
 A response to `POST /v1/measurements` says where the caller stands:
 `RateLimit-Limit`, `RateLimit-Remaining` and `RateLimit-Reset`, the seconds
