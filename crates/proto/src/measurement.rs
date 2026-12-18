@@ -63,6 +63,21 @@ impl MeasurementRequest {
         }
     }
 
+    /// What one probe running this measurement takes from a caller's
+    /// allowance, in tests.
+    ///
+    /// Most measurements are a handful of packets and count as one test. A
+    /// traceroute sends up to 150 and keeps a probe busy for much longer, so
+    /// it counts as two. An MTR is a traceroute repeated: two for up to four
+    /// rounds, and one more for every four rounds beyond that.
+    pub fn cost(&self) -> u32 {
+        match self {
+            Self::Ping(_) | Self::Dns(_) | Self::Http(_) => 1,
+            Self::Traceroute(_) => 2,
+            Self::Mtr(options) => 1 + u32::from(options.packets).div_ceil(4).max(1),
+        }
+    }
+
     /// Every name and address the request mentions, as it spells them: all
     /// that the blocklist has to be asked about.
     ///
@@ -205,6 +220,32 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn heavier_measurements_cost_more() {
+        let cost = |request: serde_json::Value| {
+            serde_json::from_value::<MeasurementRequest>(request)
+                .unwrap()
+                .cost()
+        };
+
+        assert_eq!(
+            cost(json!({ "type": "ping", "target": "ping.bb", "packets": 16 })),
+            1
+        );
+        assert_eq!(cost(json!({ "type": "dns", "target": "ping.bb" })), 1);
+        assert_eq!(cost(json!({ "type": "http", "target": "ping.bb" })), 1);
+        assert_eq!(
+            cost(json!({ "type": "traceroute", "target": "ping.bb" })),
+            2
+        );
+        // The default of three rounds, then a step every four.
+        assert_eq!(cost(json!({ "type": "mtr", "target": "ping.bb" })), 2);
+        for (packets, expected) in [(1, 2), (4, 2), (5, 3), (8, 3), (9, 4), (16, 5)] {
+            let request = json!({ "type": "mtr", "target": "ping.bb", "packets": packets });
+            assert_eq!(cost(request), expected, "{packets} rounds");
+        }
+    }
 
     #[test]
     fn every_spelling_of_a_target_is_counted_as_one() {

@@ -128,7 +128,7 @@ async function loadLimits() {
     : '';
   quota.title =
     `${whose} can run ${limits.limit} tests per ${span(limits.windowSeconds)}. ` +
-    `One test is one probe running one measurement.${back}`;
+    `One test is one probe running one measurement; a traceroute counts as two, an MTR as two to five.${back}`;
   // Where nobody needs a token, one can still be entered for its allowance.
   $('token-button').hidden = false;
 }

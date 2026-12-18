@@ -2,7 +2,12 @@
 //!
 //! Two limits apply to every measurement, both counted in tests: one test
 //! is one probe running one measurement, so a measurement on five probes
-//! costs five.
+//! costs five. The heavier kinds of measurement count as more than one test
+//! each against the caller's allowance; see
+//! [`pingbb_proto::measurement::MeasurementRequest::cost`]. Against the
+//! target every test counts as one, since what reaches the target is about
+//! the same whatever the kind: the extra packets of a traceroute go to the
+//! routers on the way.
 //!
 //! - **Per caller.** A client token has an allowance, and so has every
 //!   address that calls without a token. This bounds what one caller can
@@ -102,6 +107,23 @@ pub enum Refusal {
     Overloaded,
 }
 
+/// What a measurement takes from the two limits, in tests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cost {
+    pub caller: u32,
+    pub target: u32,
+}
+
+/// A measurement of which every test counts as one.
+impl From<u32> for Cost {
+    fn from(tests: u32) -> Self {
+        Self {
+            caller: tests,
+            target: tests,
+        }
+    }
+}
+
 /// The kinds of caller, as a saved allowance names them.
 const CLIENT: &str = "client";
 const ANONYMOUS: &str = "anonymous";
@@ -128,18 +150,19 @@ impl Limiter {
         }
     }
 
-    /// Charges `cost` tests against `target` to the caller and to the
-    /// target, or neither. Returns what the caller has left.
+    /// Charges a measurement against `target` to the caller and to the
+    /// target, or to neither. Returns what the caller has left.
     pub fn admit(
         &mut self,
         caller: &Caller,
         target: &str,
-        cost: u32,
+        cost: impl Into<Cost>,
         now: Instant,
     ) -> Result<Quota, Refusal> {
+        let cost = cost.into();
         let checked = match caller {
-            Caller::Client(name) => self.clients.check(name, cost, now),
-            Caller::Anonymous(address) => self.anonymous.check(address, cost, now),
+            Caller::Client(name) => self.clients.check(name, cost.caller, now),
+            Caller::Anonymous(address) => self.anonymous.check(address, cost.caller, now),
         };
         if let Err(shortfall) = checked {
             let quota = self.quota(caller, now);
@@ -147,7 +170,7 @@ impl Limiter {
         }
 
         let target = target.to_owned();
-        if let Err(shortfall) = self.targets.check(&target, cost, now) {
+        if let Err(shortfall) = self.targets.check(&target, cost.target, now) {
             return Err(Refusal::Target {
                 target,
                 rate: self.targets.rate(),
@@ -174,10 +197,10 @@ impl Limiter {
         }
 
         match caller {
-            Caller::Client(name) => self.clients.charge(name.clone(), cost, now),
-            Caller::Anonymous(address) => self.anonymous.charge(*address, cost, now),
+            Caller::Client(name) => self.clients.charge(name.clone(), cost.caller, now),
+            Caller::Anonymous(address) => self.anonymous.charge(*address, cost.caller, now),
         }
-        self.targets.charge(target, cost, now);
+        self.targets.charge(target, cost.target, now);
         Ok(self.quota(caller, now))
     }
 
@@ -293,6 +316,42 @@ mod tests {
         assert_eq!(quota.reset, Duration::from_secs(15 * 60));
         assert_eq!(limiter.quota(&client("website"), now), quota);
         assert_eq!(limiter.quota(&client("other"), now).remaining, 20);
+    }
+
+    #[test]
+    fn a_heavier_measurement_takes_more_from_the_caller_than_from_the_target() {
+        let now = Instant::now();
+        let mut limiter = Limiter::new(limits());
+        // Four probes running something that counts as three tests each.
+        let cost = Cost {
+            caller: 12,
+            target: 4,
+        };
+
+        let quota = limiter
+            .admit(&client("website"), "ping.bb", cost, now)
+            .unwrap();
+        assert_eq!(quota.remaining, 8);
+
+        // The target has room for two more of these, the caller for none.
+        let refusal = limiter
+            .admit(&client("website"), "ping.bb", cost, now)
+            .unwrap_err();
+        assert!(matches!(refusal, Refusal::Caller { .. }), "{refusal:?}");
+        assert!(
+            limiter
+                .admit(&client("other"), "ping.bb", cost, now)
+                .is_ok()
+        );
+        assert!(
+            limiter
+                .admit(&client("third"), "ping.bb", cost, now)
+                .is_ok()
+        );
+        let refusal = limiter
+            .admit(&client("fourth"), "ping.bb", cost, now)
+            .unwrap_err();
+        assert!(matches!(refusal, Refusal::Target { .. }), "{refusal:?}");
     }
 
     #[test]

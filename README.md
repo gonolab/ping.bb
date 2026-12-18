@@ -144,6 +144,18 @@ so a measurement that five probes run costs five. A measurement is charged
 for the probes it found, not for those it asked for, and one that is refused
 costs nothing.
 
+The heavier measurements take more from a caller's allowance, for every
+probe that runs them:
+
+| Measurement | Counts as |
+|---|---|
+| `ping`, `dns`, `http` | 1 test |
+| `traceroute` | 2 tests |
+| `mtr` | 2 tests for up to 4 rounds (`packets`), one more for every 4 rounds beyond: 5 for the largest, 16 |
+
+Against the limit of a target each of them counts as one: what reaches the
+target is about the same, and the rest goes to the routers on the way.
+
 | Limit | Default | Flag |
 |---|---|---|
 | Each client token | 1000 tests per hour | `--client-limit` |

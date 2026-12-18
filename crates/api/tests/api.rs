@@ -1607,6 +1607,49 @@ impl Tokens {
 }
 
 #[tokio::test]
+async fn a_heavier_measurement_takes_more_of_the_allowance() {
+    let config = Config {
+        limits: Limits {
+            client: Rate::per_hour(20),
+            ..Limits::default()
+        },
+        ..Config::default()
+    };
+    let (api, _probes) = TestApi::start_with_fleet_and(config).await;
+    let remaining = async |body: Value| {
+        let (status, headers, body) = api
+            .request_as(
+                api.client_token.as_deref(),
+                "POST",
+                "/v1/measurements",
+                Some(body),
+            )
+            .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        headers["ratelimit-remaining"].to_str().unwrap().to_owned()
+    };
+
+    // One test for each of three probes.
+    let ping = json!({ "type": "ping", "target": "example.com", "limit": 3 });
+    assert_eq!(remaining(ping).await, "17");
+    // Two for each.
+    let traceroute = json!({ "type": "traceroute", "target": "example.com", "limit": 3 });
+    assert_eq!(remaining(traceroute).await, "11");
+    // Sixteen rounds count as five tests, and there are eleven left.
+    let mtr = json!({ "type": "mtr", "target": "example.com", "packets": 16, "limit": 3 });
+    let (status, body) = api.create(mtr.clone()).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+    let message = body["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("takes 15 tests and 11 of your 20"),
+        "{message}"
+    );
+    let mut on_two = mtr;
+    on_two["limit"] = json!(2);
+    assert_eq!(remaining(on_two).await, "1");
+}
+
+#[tokio::test]
 async fn a_token_added_while_the_api_runs_is_accepted() {
     let tokens = Tokens::start().await;
     let api = &tokens.api;

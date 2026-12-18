@@ -23,7 +23,7 @@ use tracing::{error, info, warn};
 use uuid::Uuid;
 
 use crate::auth::{Auth, Role, TokenDigest, TokenSet};
-use crate::limits::{Caller, Limiter, Limits, Quota, Refusal};
+use crate::limits::{Caller, Cost, Limiter, Limits, Quota, Refusal};
 use crate::locations::ProbeLocations;
 use crate::selection;
 use crate::storage::{NewMeasurement, Storage, StorageError, unix_now};
@@ -452,9 +452,10 @@ impl AppState {
     /// `locations`, or among all of them if no location is given; how many is
     /// explained at [`selection::select`].
     ///
-    /// The measurement costs `caller` one test per chosen probe and is
-    /// refused as a whole if that breaks a limit; see [`crate::limits`]. On
-    /// success, returns what the caller has left as well.
+    /// The measurement costs `caller` its [`MeasurementRequest::cost`] for
+    /// every chosen probe and is refused as a whole if that breaks a limit;
+    /// see [`crate::limits`]. On success, returns what the caller has left
+    /// as well.
     ///
     /// A measurement that names a target on the blocklist is refused before
     /// anything else, and costs nothing. One that cannot be stored has been
@@ -489,14 +490,14 @@ impl AppState {
         }
 
         // Charged for the probes that were found, not for those asked for.
+        let tests = chosen.len() as u32;
+        let cost = Cost {
+            caller: tests * request.cost(),
+            target: tests,
+        };
         let quota = self
             .limiter()
-            .admit(
-                caller,
-                &request.aim(),
-                chosen.len() as u32,
-                Instant::now().into_std(),
-            )
+            .admit(caller, &request.aim(), cost, Instant::now().into_std())
             .map_err(CreateError::Refused)?;
 
         let id = new_id();
