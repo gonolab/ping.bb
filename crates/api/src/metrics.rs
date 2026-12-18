@@ -25,7 +25,7 @@ const REFUSALS: [&str; 6] = [
     "storage",
 ];
 /// Why a probe was turned away, in the order of [`ProbeRefusal`].
-const PROBE_REFUSALS: [&str; 7] = [
+const PROBE_REFUSALS: [&str; 8] = [
     "banned",
     "attempts",
     "full",
@@ -33,6 +33,7 @@ const PROBE_REFUSALS: [&str; 7] = [
     "network",
     "outdated",
     "wrong_result",
+    "browser",
 ];
 /// How a probe's test can end without the probe saying so.
 const LOSSES: [&str; 2] = ["probe_disconnected", "timed_out"];
@@ -68,6 +69,8 @@ pub(crate) enum ProbeRefusal {
     Outdated,
     /// It answered a measurement with the result of another kind.
     WrongResult,
+    /// It was no probe but a web page, opening the socket from a browser.
+    Browser,
 }
 
 /// Why the API gave up on a test itself.

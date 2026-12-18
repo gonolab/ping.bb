@@ -21,13 +21,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use axum::extract::{ConnectInfo, FromRequestParts};
 use axum::http::HeaderName;
-use axum::http::header::AUTHORIZATION;
+use axum::http::header::{AUTHORIZATION, ORIGIN};
 use axum::http::request::Parts;
 use sha2::{Digest, Sha256};
 use tracing::warn;
 
 use crate::error::ApiError;
 use crate::limits::Caller;
+use crate::metrics::ProbeRefusal;
 use crate::state::{AppState, Config};
 
 /// Tokens are random, so a plain digest is enough: there is no low-entropy
@@ -533,6 +534,15 @@ impl FromRequestParts<AppState> for ProbeAccess {
 
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
         let config = state.config();
+        // A browser names the page a WebSocket is opened from, and cannot be
+        // kept from doing so; a probe names none. Without this, any page
+        // could open the socket from its visitors' browsers, which send no
+        // token either, and each visitor would be taken for a probe at their
+        // own address, reporting whatever the page likes.
+        if parts.headers.contains_key(ORIGIN) {
+            state.count_probe_refusal(ProbeRefusal::Browser);
+            return Err(ApiError::ProbeFromBrowser);
+        }
         let without_token = config.public_probes.is_some()
             && !parts.headers.contains_key(AUTHORIZATION)
             && matches!(*state.auth(), Auth::Tokens(_));

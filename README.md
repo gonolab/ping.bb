@@ -600,7 +600,7 @@ curl -s http://127.0.0.1:9100/metrics
 | `pingbb_start_time_seconds` | When the API started. |
 | `pingbb_probes_connected` | Probes connected right now. |
 | `pingbb_public_probes_connected` | Those of them that came without a token. |
-| `pingbb_probes_refused_total{reason}` | Probes turned away: `banned`, `attempts` (connecting too often), `full`, `address`, `network` (no room), `outdated`; and `wrong_result`, results that were not of the kind asked for. |
+| `pingbb_probes_refused_total{reason}` | Probes turned away: `banned`, `attempts` (connecting too often), `full`, `address`, `network` (no room), `outdated`, `browser` (a web page opened the probes' socket); and `wrong_result`, results that were not of the kind asked for. |
 | `pingbb_probe_connections_total` | Times a probe connected; a probe that keeps reconnecting shows here. |
 | `pingbb_measurements_created_total{type}` | Measurements accepted, by type. |
 | `pingbb_tests_created_total{type}` | Tests handed to probes: one for each probe of a measurement. |

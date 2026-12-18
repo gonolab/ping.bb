@@ -2488,6 +2488,47 @@ async fn a_banned_address_is_turned_away_and_its_probe_dropped() {
 }
 
 #[tokio::test]
+async fn a_web_page_cannot_open_the_probes_socket() {
+    let api = TestApi::start_with_tokens_and(open_to_probes(PublicProbes::default())).await;
+    // What a browser sends when a page opens the socket: where the page is
+    // from, and no token, which a page has no way to add.
+    let from_a_page = |token: Option<&str>| {
+        let url = format!("ws://{}/v1/probes/ws", api.address);
+        let mut request = url.into_client_request().unwrap();
+        let headers = request.headers_mut();
+        headers.insert(header::ORIGIN, "https://page.example".parse().unwrap());
+        headers.insert("x-forwarded-for", "198.51.100.7".parse().unwrap());
+        if let Some(token) = token {
+            let value = format!("Bearer {token}").parse().unwrap();
+            headers.insert(header::AUTHORIZATION, value);
+        }
+        tokio_tungstenite::connect_async(request)
+    };
+
+    match from_a_page(None).await {
+        Err(tungstenite::Error::Http(response)) => {
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            let body: Value = serde_json::from_slice(response.body().as_deref().unwrap()).unwrap();
+            assert_eq!(body["error"]["type"], "not_a_probe");
+        }
+        other => panic!("a page was let in as a probe: {other:?}"),
+    }
+    // Nor with a token, which only something other than a browser could
+    // have sent along.
+    let token = api.probe_token.clone();
+    assert!(matches!(
+        from_a_page(token.as_deref()).await,
+        Err(tungstenite::Error::Http(response)) if response.status() == StatusCode::FORBIDDEN
+    ));
+    api.wait_for_probes(0).await;
+
+    // The same address is taken as a probe when it comes as one.
+    let mut probe = api.open_socket_from("198.51.100.7").await.unwrap();
+    probe.say_hello().await;
+    api.wait_for_probes(1).await;
+}
+
+#[tokio::test]
 async fn a_probe_older_than_the_api_accepts_is_told_to_upgrade() {
     let config = Config {
         min_probe_version: Some("0.2.0".parse().unwrap()),

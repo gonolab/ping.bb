@@ -23,6 +23,8 @@ pub enum ApiError {
     /// A probe without a token came from an address the operator takes no
     /// probes from.
     ProbeBanned,
+    /// The probes' socket was opened by a web page, not by a probe.
+    ProbeFromBrowser,
     NotFound,
     /// The request body is larger than any measurement request.
     TooLarge,
@@ -161,6 +163,11 @@ impl IntoResponse for ApiError {
                 StatusCode::FORBIDDEN,
                 "forbidden",
                 "this token is not allowed to do that".to_owned(),
+            ),
+            Self::ProbeFromBrowser => (
+                StatusCode::FORBIDDEN,
+                "not_a_probe",
+                "probes connect with the probe program, not from a web page".to_owned(),
             ),
             Self::ProbeBanned => (
                 StatusCode::FORBIDDEN,
