@@ -52,7 +52,10 @@ pub async fn connect(
         }
     }
     upgrade
+        // Both: a frame is held in memory before the message it belongs to
+        // is measured, and may otherwise be megabytes.
         .max_message_size(MAX_PROBE_MESSAGE_BYTES)
+        .max_frame_size(MAX_PROBE_MESSAGE_BYTES)
         .on_upgrade(|socket| serve_probe(socket, state, access))
 }
 
