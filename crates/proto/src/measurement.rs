@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::dns::{self, DnsOptions, DnsResult};
 use crate::http::{self, HttpOptions, HttpResult};
 use crate::location::{self, LocationFilter, ProbeLocation, SelectionError};
-use crate::mtr::{self, MtrOptions, MtrResult};
+use crate::mtr::{self, MtrHop, MtrOptions, MtrResult};
 use crate::ping::{self, PingOptions, PingResult};
 use crate::traceroute::{self, TracerouteOptions, TracerouteResult};
 
@@ -144,6 +144,45 @@ impl MeasurementResult {
             Self::Mtr(_) => "mtr",
         }
     }
+
+    /// What keeps this from being the result of `request`, if anything
+    /// does. Whether what it says is true is not something that can be
+    /// told from here; only that it has the shape of an answer.
+    pub fn mismatch(&self, request: &MeasurementRequest) -> Option<Mismatch> {
+        let too_much = match (self, request) {
+            (Self::Ping(result), MeasurementRequest::Ping(options)) => {
+                result.packets.len() > usize::from(options.packets)
+            }
+            (Self::Traceroute(result), MeasurementRequest::Traceroute(options)) => {
+                let queries = usize::from(options.queries);
+                result.hops.len() > usize::from(options.max_hops)
+                    || result.hops.iter().any(|hop| hop.probes.len() > queries)
+            }
+            (Self::Mtr(result), MeasurementRequest::Mtr(options)) => {
+                let packets = usize::from(options.packets);
+                let too_much =
+                    |hop: &MtrHop| hop.rtts_ms.len() > packets || hop.hosts.len() > packets;
+                result.hops.len() > usize::from(options.max_hops)
+                    || result.hops.iter().any(too_much)
+            }
+            // What these hold is the target's to decide, within what a
+            // probe may send at all.
+            (Self::Dns(_), MeasurementRequest::Dns(_))
+            | (Self::Http(_), MeasurementRequest::Http(_)) => false,
+            _ => return Some(Mismatch::Kind),
+        };
+        too_much.then_some(Mismatch::Size)
+    }
+}
+
+/// Why a result cannot be the result of a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum Mismatch {
+    #[error("the probe answered with the result of another kind of measurement")]
+    Kind,
+    /// More packets or hops than were asked for.
+    #[error("the probe answered with more than the measurement asked for")]
+    Size,
 }
 
 /// Where one probe stands with a measurement. A probe runs each measurement

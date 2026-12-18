@@ -19,7 +19,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use pingbb_proto::measurement::{
     Measurement, MeasurementRequest, MeasurementStatus, ProbeInfo, ProbeReport, TestState,
 };
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 /// Marks the file as ours ("pbb1"), so that some other SQLite database
 /// passed by mistake is not written to.
@@ -61,6 +61,10 @@ const SCHEMA: &str = "
     ) WITHOUT ROWID;
 ";
 
+/// What a test takes of the room there is, in bytes of the text it is
+/// stored as.
+const TEST_BYTES: &str = "LENGTH(CAST(state AS BLOB)) + LENGTH(CAST(probe AS BLOB))";
+
 /// What a test that the API stopped under is failed with.
 const INTERRUPTED: &str = "the API restarted before the probe reported";
 
@@ -91,6 +95,13 @@ pub struct Storage {
     /// Tests of all stored measurements together; kept here because
     /// counting rows is not something to do on every insert.
     tests: i64,
+    /// What all stored measurements take together: the bytes of their
+    /// requests, of who ran them and of what the probes reported, as the
+    /// text they are stored as. The file is larger by what SQLite keeps
+    /// around them, about a third.
+    bytes: i64,
+    /// What `bytes` may come to; see [`Storage::limit_bytes`].
+    max_bytes: i64,
     /// Tests that were failed when the database was opened.
     interrupted: usize,
 }
@@ -180,9 +191,23 @@ impl Storage {
         let mut storage = Self {
             db,
             tests: 0,
+            bytes: 0,
+            max_bytes: i64::MAX,
             interrupted: 0,
         };
         storage.interrupted = storage.fail_where("1", params![], INTERRUPTED)?;
+        // Read once; from here on it is kept up with every change.
+        let requests: i64 = storage.db.query_row(
+            "SELECT COALESCE(SUM(LENGTH(CAST(request AS BLOB))), 0) FROM measurements",
+            [],
+            |row| row.get(0),
+        )?;
+        let tests: i64 = storage.db.query_row(
+            &format!("SELECT COALESCE(SUM({TEST_BYTES}), 0) FROM tests"),
+            [],
+            |row| row.get(0),
+        )?;
+        storage.bytes = requests + tests;
         storage.tests = storage.db.query_row(
             "SELECT COALESCE(SUM(tests), 0) FROM measurements",
             [],
@@ -195,6 +220,22 @@ impl Storage {
     /// Tests of all stored measurements together.
     pub fn tests(&self) -> usize {
         self.tests as usize
+    }
+
+    /// What all stored measurements take together, in bytes of text.
+    pub fn bytes(&self) -> u64 {
+        self.bytes.max(0) as u64
+    }
+
+    /// Bounds what the stored measurements may take together. Past `max`
+    /// bytes the oldest are forgotten, as they are past the number of
+    /// tests: a result is as large as a probe makes it, up to what a probe
+    /// may send at all, and a count of tests does not bound that.
+    ///
+    /// The file does not shrink when measurements are forgotten. The room
+    /// they took is used again, so it does not grow past this either.
+    pub fn limit_bytes(&mut self, max: u64) {
+        self.max_bytes = i64::try_from(max).unwrap_or(i64::MAX);
     }
 
     pub fn measurements(&self) -> Result<usize, StorageError> {
@@ -222,7 +263,8 @@ impl Storage {
     }
 
     /// Stores a new measurement, then forgets the oldest ones until no more
-    /// than `max_tests` tests are stored. The new one always stays.
+    /// than `max_tests` tests are stored, in no more room than there is.
+    /// The new one always stays.
     pub fn insert(
         &mut self,
         new: &NewMeasurement<'_>,
@@ -231,6 +273,7 @@ impl Storage {
         let request = serde_json::to_string(new.request)?;
         let in_progress = serde_json::to_string(&TestState::InProgress)?;
         let mut stored = self.tests + new.probes.len() as i64;
+        let mut bytes = self.bytes + request.len() as i64;
 
         let tx = self.db.transaction()?;
         tx.prepare_cached(
@@ -252,6 +295,7 @@ impl Storage {
             )?;
             for (position, probe) in new.probes.iter().enumerate() {
                 let described = serde_json::to_string(probe)?;
+                bytes += (described.len() + in_progress.len()) as i64;
                 insert.execute(params![
                     seq,
                     position as i64,
@@ -261,22 +305,15 @@ impl Storage {
                 ])?;
             }
         }
-        while stored > max_tests as i64 {
-            let oldest: Option<(i64, i64)> = tx
-                .prepare_cached(
-                    "SELECT seq, tests FROM measurements WHERE seq < ?1 ORDER BY seq LIMIT 1",
-                )?
-                .query_row(params![seq], |row| Ok((row.get(0)?, row.get(1)?)))
-                .optional()?;
-            let Some((oldest, tests)) = oldest else {
-                break;
-            };
-            tx.prepare_cached("DELETE FROM measurements WHERE seq = ?1")?
-                .execute(params![oldest])?;
-            stored -= tests;
-        }
+        let max_tests = i64::try_from(max_tests).unwrap_or(i64::MAX);
+        make_room(
+            &tx,
+            seq,
+            (&mut stored, max_tests),
+            (&mut bytes, self.max_bytes),
+        )?;
         tx.commit()?;
-        self.tests = stored;
+        (self.tests, self.bytes) = (stored, bytes);
         Ok(())
     }
 
@@ -301,20 +338,43 @@ impl Storage {
                    AND measurement = (SELECT seq FROM measurements WHERE id = ?3)",
             )?
             .execute(params![state, probe_id, measurement_id])?;
-        Ok(changed == 1)
+        if changed != 1 {
+            return Ok(false);
+        }
+        self.bytes += state.len() as i64 - in_progress_bytes()?;
+        if self.bytes > self.max_bytes {
+            // A result is where the room goes. The newest measurement
+            // stays, as it does when one is stored: if this report is for
+            // an older one, it may be what goes.
+            let (mut tests, mut bytes) = (self.tests, self.bytes);
+            let tx = self.db.transaction()?;
+            let newest: i64 = tx
+                .prepare_cached("SELECT COALESCE(MAX(seq), 0) FROM measurements")?
+                .query_row([], |row| row.get(0))?;
+            make_room(
+                &tx,
+                newest,
+                (&mut tests, i64::MAX),
+                (&mut bytes, self.max_bytes),
+            )?;
+            tx.commit()?;
+            (self.tests, self.bytes) = (tests, bytes);
+        }
+        Ok(true)
     }
 
-    /// The type of a measurement, as its request names it, or `None` if
-    /// there is no such measurement, or no longer.
-    pub fn kind_of(&self, measurement_id: &str) -> Result<Option<String>, StorageError> {
-        let kind = self
+    /// What a measurement asked for, or `None` if there is no such
+    /// measurement, or no longer.
+    pub fn request_of(
+        &self,
+        measurement_id: &str,
+    ) -> Result<Option<MeasurementRequest>, StorageError> {
+        let request: Option<String> = self
             .db
-            .prepare_cached(
-                "SELECT json_extract(request, '$.type') FROM measurements WHERE id = ?1",
-            )?
+            .prepare_cached("SELECT request FROM measurements WHERE id = ?1")?
             .query_row(params![measurement_id], |row| row.get(0))
             .optional()?;
-        Ok(kind)
+        Ok(request.as_deref().map(serde_json::from_str).transpose()?)
     }
 
     /// Fails the tests `probe_id` has not reported on, in every measurement.
@@ -352,7 +412,9 @@ impl Storage {
         let sql = format!(
             "UPDATE tests SET state = ?1, in_progress = 0 WHERE in_progress = 1 AND {condition}"
         );
-        Ok(self.db.prepare_cached(&sql)?.execute(all.as_slice())?)
+        let changed = self.db.prepare_cached(&sql)?.execute(all.as_slice())?;
+        self.bytes += changed as i64 * (failed.len() as i64 - in_progress_bytes()?);
+        Ok(changed)
     }
 
     pub fn measurement(&self, id: &str) -> Result<Option<Measurement>, StorageError> {
@@ -398,16 +460,24 @@ impl Storage {
     /// Forgets the measurements past their retention. Returns how many.
     pub fn expire(&mut self, now: u64) -> Result<usize, StorageError> {
         let tx = self.db.transaction()?;
-        let tests: i64 = tx
+        let (tests, requests): (i64, i64) = tx
             .prepare_cached(
-                "SELECT COALESCE(SUM(tests), 0) FROM measurements WHERE expires_at <= ?1",
+                "SELECT COALESCE(SUM(tests), 0), COALESCE(SUM(LENGTH(CAST(request AS BLOB))), 0)
+                 FROM measurements WHERE expires_at <= ?1",
             )?
+            .query_row(params![now as i64], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        let results: i64 = tx
+            .prepare_cached(&format!(
+                "SELECT COALESCE(SUM({TEST_BYTES}), 0) FROM tests
+                 WHERE measurement IN (SELECT seq FROM measurements WHERE expires_at <= ?1)"
+            ))?
             .query_row(params![now as i64], |row| row.get(0))?;
         let forgotten = tx
             .prepare_cached("DELETE FROM measurements WHERE expires_at <= ?1")?
             .execute(params![now as i64])?;
         tx.commit()?;
         self.tests -= tests;
+        self.bytes -= requests + results;
         Ok(forgotten)
     }
 
@@ -447,6 +517,43 @@ impl Storage {
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
+}
+
+/// What a test that no probe has reported on takes, in bytes: what a
+/// report is stored in place of.
+fn in_progress_bytes() -> Result<i64, StorageError> {
+    Ok(serde_json::to_string(&TestState::InProgress)?.len() as i64)
+}
+
+/// Forgets the oldest measurements until what is left is within both
+/// bounds, each given as what is stored now and what may be. The measurement
+/// `newest` and any after it stay, whatever they take.
+fn make_room(
+    tx: &Transaction<'_>,
+    newest: i64,
+    (tests, max_tests): (&mut i64, i64),
+    (bytes, max_bytes): (&mut i64, i64),
+) -> Result<(), StorageError> {
+    while *tests > max_tests || *bytes > max_bytes {
+        let oldest: Option<(i64, i64, i64)> = tx
+            .prepare_cached(&format!(
+                "SELECT seq, tests, LENGTH(CAST(request AS BLOB)) + COALESCE(
+                     (SELECT SUM({TEST_BYTES}) FROM tests WHERE measurement = seq), 0)
+                 FROM measurements WHERE seq < ?1 ORDER BY seq LIMIT 1"
+            ))?
+            .query_row(params![newest], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .optional()?;
+        let Some((oldest, its_tests, its_bytes)) = oldest else {
+            break;
+        };
+        tx.prepare_cached("DELETE FROM measurements WHERE seq = ?1")?
+            .execute(params![oldest])?;
+        *tests -= its_tests;
+        *bytes -= its_bytes;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -652,6 +759,47 @@ mod tests {
         );
         assert_eq!(storage.tests(), 2);
         assert_eq!(storage.measurements().unwrap(), 1);
+    }
+
+    #[test]
+    fn the_room_that_is_taken_is_counted_the_same_as_it_is_read_from_a_file() {
+        let file = TempFile::new("bytes");
+        let counted = {
+            let mut storage = Storage::open(&file.0, 100).unwrap();
+            assert_eq!(storage.bytes(), 0);
+            // Everything that changes what is stored, once.
+            insert(&mut storage, "m1", &["p1", "p2"], 100);
+            insert(&mut storage, "m2", &["p1", "p2", "p3"], 100);
+            insert(&mut storage, "m3", &["p3"], 100);
+            storage.record("m1", "p1", &failed("no route")).unwrap();
+            storage
+                .record("m2", "p2", &failed("\u{fc}ber \u{1f600}"))
+                .unwrap();
+            storage.fail_probe("p3", "the probe disconnected").unwrap();
+            storage.fail_measurement("m1", "timed out").unwrap();
+            let soon = NewMeasurement {
+                id: "m4",
+                request: &request(),
+                probes: &[probe("p1")],
+                created_at: 100,
+                expires_at: 150,
+            };
+            storage.insert(&soon, 6).unwrap();
+            // That pushed out the oldest, and this forgets the newest.
+            assert_eq!(storage.measurement("m1").unwrap(), None);
+            assert_eq!(storage.expire(200).unwrap(), 1);
+            assert_eq!(storage.tests(), 4);
+            storage.bytes()
+        };
+        assert!(counted > 0);
+
+        // Read from the file it is the same, but for the one test that was
+        // still in progress, which opening the file fails.
+        let storage = Storage::open(&file.0, 200).unwrap();
+        assert_eq!(storage.interrupted(), 1);
+        let reopened = storage.bytes();
+        let interrupted = INTERRUPTED.len() as u64 + 7;
+        assert_eq!(reopened, counted + interrupted);
     }
 
     #[cfg(unix)]

@@ -34,10 +34,6 @@ use crate::selection::{self, Candidate};
 use crate::storage::{NewMeasurement, Storage, StorageError, unix_now};
 use crate::web::{Contact, Pages, PublicUrl};
 
-/// What a test is failed with when its probe answered something else than
-/// it was asked.
-const WRONG_RESULT: &str = "the probe answered with the result of another kind of measurement";
-
 /// Requests that may wait for one probe's connection. A probe that falls this
 /// far behind is not given more work.
 const PROBE_OUTBOX_CAPACITY: usize = 32;
@@ -53,8 +49,12 @@ pub struct Config {
     pub retention: Duration,
     /// How many tests are kept at most, over all measurements together.
     /// Past this the oldest measurements are forgotten before their
-    /// retention is over, which bounds the room results can take.
+    /// retention is over.
     pub max_stored_tests: usize,
+    /// How many bytes the stored measurements take at most, as the text
+    /// they are stored as; see [`Storage::limit_bytes`]. This, not the
+    /// number of tests, is what bounds the room results can take.
+    pub max_stored_bytes: u64,
     /// How much callers may ask for.
     pub limits: Limits,
     /// Whether clients may call without a token, at the anonymous limit of
@@ -140,6 +140,7 @@ impl Default for Config {
             test_timeout: Duration::from_secs(60),
             retention: Duration::from_secs(60 * 60),
             max_stored_tests: 50_000,
+            max_stored_bytes: 256 * 1024 * 1024,
             limits: Limits::default(),
             anonymous: false,
             client_ip_header: None,
@@ -279,8 +280,9 @@ impl AppState {
         config: Config,
         auth: Auth,
         locations: ProbeLocations,
-        storage: Storage,
+        mut storage: Storage,
     ) -> Self {
+        storage.limit_bytes(config.max_stored_bytes);
         let clock = Clock::start();
         let mut limiter = Limiter::new(config.limits);
         if let Auth::Tokens(tokens) = &auth {
@@ -573,6 +575,12 @@ impl AppState {
         stored(saved, "saving the allowances");
     }
 
+    /// How many bytes the stored measurements take, as the text they are
+    /// stored as.
+    pub fn stored_bytes(&self) -> u64 {
+        self.storage().bytes()
+    }
+
     /// How many measurements and tests are stored, and how many of those
     /// tests were failed because the API had stopped under them.
     pub fn stored(&self) -> (usize, usize, usize) {
@@ -616,11 +624,12 @@ impl AppState {
 
     /// What the API counts about itself, as text for Prometheus.
     pub fn metrics_text(&self) -> String {
-        let (stored_measurements, stored_tests, storage_up) = {
+        let (stored_measurements, stored_tests, stored_bytes, storage_up) = {
             let storage = self.storage();
             let measurements = storage.measurements();
             let up = measurements.is_ok();
-            (measurements.unwrap_or_default(), storage.tests(), up)
+            let (tests, bytes) = (storage.tests(), storage.bytes());
+            (measurements.unwrap_or_default(), tests, bytes, up)
         };
         self.0.metrics.render(&Gauges {
             started_at: self.0.clock.started_at,
@@ -628,6 +637,7 @@ impl AppState {
             public_probes_connected: self.public_probe_count(),
             stored_measurements,
             stored_tests,
+            stored_bytes,
             storage_up,
         })
     }
@@ -927,20 +937,21 @@ impl AppState {
     pub fn record_report(&self, probe_id: &str, measurement_id: &str, state: TestState) -> bool {
         let state = match state {
             TestState::Finished { result } => {
-                let asked = self.storage().kind_of(measurement_id);
-                match stored(asked, "reading what a measurement asked for") {
-                    Some(asked) if asked != result.kind() => {
+                let asked = self.storage().request_of(measurement_id);
+                let asked = stored(asked, "reading what a measurement asked for");
+                match asked.and_then(|asked| Some((result.mismatch(&asked)?, asked))) {
+                    Some((mismatch, asked)) => {
                         warn!(
                             probe = probe_id,
                             measurement = measurement_id,
-                            asked,
+                            asked = asked.kind(),
                             answered = result.kind(),
-                            "a probe answered with the result of another kind of measurement"
+                            "a probe did not answer what it was asked: {mismatch}"
                         );
                         self.0.metrics.probe_refused(ProbeRefusal::WrongResult);
-                        failed(WRONG_RESULT)
+                        failed(&mismatch.to_string())
                     }
-                    _ => TestState::Finished { result },
+                    None => TestState::Finished { result },
                 }
             }
             other => other,
@@ -1265,6 +1276,131 @@ mod tests {
         // A report for the forgotten one is ignored like any stray report.
         let probe = state.probes_info().remove(0);
         assert!(!state.record_report(&probe.id, &ids[0], finished()));
+    }
+
+    #[tokio::test]
+    async fn the_oldest_measurements_make_room_when_results_take_too_much() {
+        let config = Config {
+            max_stored_bytes: 3000,
+            ..Config::default()
+        };
+        let state = AppState::new(config, Auth::Disabled);
+        let (probe, _inbox) = state.register_probe(None, "0.1.0".into());
+        let report = |bytes: usize| TestState::Failed {
+            error: "x".repeat(bytes),
+        };
+
+        // Three measurements fit while nothing is reported.
+        let ids: Vec<String> = (0..3)
+            .map(|_| create(&state, None, &[]).unwrap().id)
+            .collect();
+        let empty = state.stored_bytes();
+        assert!((300..1500).contains(&empty), "{empty}");
+        assert!(ids.iter().all(|id| read(&state, id).is_some()));
+
+        // The second and the last get results that fit together.
+        assert!(state.record_report(&probe.id, &ids[1], report(1000)));
+        assert!(state.record_report(&probe.id, &ids[2], report(1000)));
+        // A failure is seven bytes longer than its message is, next to the
+        // test in progress it takes the place of.
+        assert_eq!(state.stored_bytes(), empty + 2 * (1000 + 7));
+        assert!(ids.iter().all(|id| read(&state, id).is_some()));
+
+        // The first gets one that does not: the oldest go until it does,
+        // and the oldest is the one it was for.
+        assert!(state.record_report(&probe.id, &ids[0], report(1000)));
+        assert_eq!(read(&state, &ids[0]), None);
+        assert!(read(&state, &ids[1]).is_some() && read(&state, &ids[2]).is_some());
+        assert!(state.stored_bytes() <= 3000);
+
+        // A new measurement stays, whatever it pushes out.
+        let newest = create(&state, None, &[]).unwrap().id;
+        assert!(state.record_report(&probe.id, &newest, report(2900)));
+        assert_eq!((read(&state, &ids[1]), read(&state, &ids[2])), (None, None));
+        assert!(read(&state, &newest).is_some());
+        // Even when it alone is more than there is room for.
+        assert!(state.stored_bytes() > 2900);
+        let text = state.metrics_text();
+        assert!(text.contains("\npingbb_stored_measurements 1\n"), "{text}");
+        assert!(text.contains("\npingbb_stored_tests 1\n"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn a_result_with_more_in_it_than_was_asked_for_is_not_stored() {
+        let state = AppState::new(Config::default(), Auth::Disabled);
+        let (probe, _inbox) = state.register_probe(None, "0.1.0".into());
+        let ask = |request: serde_json::Value| {
+            let request = serde_json::from_value(request).unwrap();
+            let created = state.create_measurement(&caller(), request, None, &[]);
+            created.unwrap().0.id
+        };
+        let answer = |id: &str, result: serde_json::Value| {
+            let result = serde_json::from_value(result).unwrap();
+            assert!(state.record_report(&probe.id, id, TestState::Finished { result }));
+            read(&state, id).unwrap().results.remove(0).state
+        };
+        let too_much = TestState::Failed {
+            error: "the probe answered with more than the measurement asked for".to_owned(),
+        };
+        let reply = serde_json::json!({ "status": "reply", "rttMs": 1.0 });
+        let stats = serde_json::json!({
+            "sent": 1, "received": 1, "lossPercent": 0.0,
+            "rtt": { "minMs": 1.0, "avgMs": 1.0, "maxMs": 1.0, "mdevMs": 0.0 },
+        });
+
+        // A ping of two packets, answered with two and with three.
+        let ping = |packets: usize| {
+            let packet = |seq: usize| serde_json::json!({ "seq": seq, "status": "reply", "rttMs": 1.0, "ttl": 64, "bytes": 64 });
+            serde_json::json!({
+                "type": "ping", "target": "ping.bb", "resolvedAddress": "192.0.2.1",
+                "packets": (0..packets).map(packet).collect::<Vec<_>>(), "stats": stats,
+            })
+        };
+        let asked = serde_json::json!({ "type": "ping", "target": "ping.bb", "packets": 2 });
+        let stored = answer(&ask(asked.clone()), ping(2));
+        assert!(matches!(stored, TestState::Finished { .. }), "{stored:?}");
+        assert_eq!(answer(&ask(asked), ping(3)), too_much);
+
+        // A traceroute of at most three hops and two packets to each.
+        let trace = |hops: usize, queries: usize| {
+            let hop = |ttl: usize| serde_json::json!({ "ttl": ttl + 1, "probes": vec![reply.clone(); queries] });
+            serde_json::json!({
+                "type": "traceroute", "target": "ping.bb", "resolvedAddress": "192.0.2.1",
+                "reached": false, "hops": (0..hops).map(hop).collect::<Vec<_>>(),
+            })
+        };
+        let asked = serde_json::json!({
+            "type": "traceroute", "target": "ping.bb", "maxHops": 3, "queries": 2,
+        });
+        let stored = answer(&ask(asked.clone()), trace(3, 2));
+        assert!(matches!(stored, TestState::Finished { .. }), "{stored:?}");
+        assert_eq!(answer(&ask(asked.clone()), trace(4, 2)), too_much);
+        assert_eq!(answer(&ask(asked), trace(3, 3)), too_much);
+
+        // An MTR of at most two hops and two rounds.
+        let mtr = |hops: usize, rounds: usize| {
+            let hop = |ttl: usize| {
+                serde_json::json!({
+                    "ttl": ttl + 1, "hosts": [], "stats": stats, "rttsMs": vec![1.0; rounds],
+                })
+            };
+            serde_json::json!({
+                "type": "mtr", "target": "ping.bb", "resolvedAddress": "192.0.2.1",
+                "reached": false, "hops": (0..hops).map(hop).collect::<Vec<_>>(),
+            })
+        };
+        let asked =
+            serde_json::json!({ "type": "mtr", "target": "ping.bb", "maxHops": 2, "packets": 2 });
+        let stored = answer(&ask(asked.clone()), mtr(2, 2));
+        assert!(matches!(stored, TestState::Finished { .. }), "{stored:?}");
+        assert_eq!(answer(&ask(asked.clone()), mtr(3, 2)), too_much);
+        assert_eq!(answer(&ask(asked), mtr(2, 3)), too_much);
+
+        let text = state.metrics_text();
+        assert!(
+            text.contains("pingbb_probes_refused_total{reason=\"wrong_result\"} 5"),
+            "{text}"
+        );
     }
 
     #[tokio::test]
@@ -1687,7 +1823,10 @@ mod tests {
         let TestState::Failed { error } = &measurement.results[0].state else {
             panic!("the result was stored: {:?}", measurement.results[0].state);
         };
-        assert_eq!(error, WRONG_RESULT);
+        assert_eq!(
+            error,
+            "the probe answered with the result of another kind of measurement"
+        );
         let text = state.metrics_text();
         assert!(
             text.contains("pingbb_probes_refused_total{reason=\"wrong_result\"} 1"),

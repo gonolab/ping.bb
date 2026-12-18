@@ -28,6 +28,8 @@ const KEPT_IN_MEMORY_HOURS: u32 = 1;
 const KEPT_IN_MEMORY_TESTS: u32 = 50_000;
 const KEPT_ON_DISK_HOURS: u32 = 7 * 24;
 const KEPT_ON_DISK_TESTS: u32 = 1_000_000;
+const KEPT_IN_MEMORY_MEBIBYTES: u32 = 256;
+const KEPT_ON_DISK_MEBIBYTES: u32 = 4096;
 
 #[derive(Parser)]
 #[command(
@@ -84,6 +86,12 @@ struct ServeArgs {
     /// --database]
     #[arg(long, value_name = "TESTS", value_parser = clap::value_parser!(u32).range(1..))]
     max_stored_tests: Option<u32>,
+
+    /// Mebibytes the kept measurements take at most, as the text they are
+    /// stored as; past this the oldest go first as well. The database file
+    /// is about a third larger [default: 256, or 4096 with --database]
+    #[arg(long, value_name = "MEBIBYTES", value_parser = clap::value_parser!(u32).range(1..))]
+    max_stored_mb: Option<u32>,
 
     /// File listing the targets that must not be measured, one hostname, IP
     /// address or network ('192.0.2.0/24') per line. A hostname covers every
@@ -342,10 +350,19 @@ async fn main() -> ExitCode {
     };
 
     // A disk holds more than memory should, and holds it for longer.
-    let (default_hours, default_tests) = match &cli.serve.database {
-        Some(_) => (KEPT_ON_DISK_HOURS, KEPT_ON_DISK_TESTS),
-        None => (KEPT_IN_MEMORY_HOURS, KEPT_IN_MEMORY_TESTS),
+    let (default_hours, default_tests, default_mebibytes) = match &cli.serve.database {
+        Some(_) => (
+            KEPT_ON_DISK_HOURS,
+            KEPT_ON_DISK_TESTS,
+            KEPT_ON_DISK_MEBIBYTES,
+        ),
+        None => (
+            KEPT_IN_MEMORY_HOURS,
+            KEPT_IN_MEMORY_TESTS,
+            KEPT_IN_MEMORY_MEBIBYTES,
+        ),
     };
+    let max_stored_mb = cli.serve.max_stored_mb.unwrap_or(default_mebibytes);
     let retention_hours = cli.serve.retention_hours.unwrap_or(default_hours);
     let max_stored_tests = cli.serve.max_stored_tests.unwrap_or(default_tests);
     let (storage, database) = match &cli.serve.database {
@@ -410,6 +427,7 @@ async fn main() -> ExitCode {
         min_probe_version: serve_args.min_probe_version,
         retention: Duration::from_secs(u64::from(retention_hours) * 60 * 60),
         max_stored_tests: max_stored_tests as usize,
+        max_stored_bytes: u64::from(max_stored_mb) * 1024 * 1024,
         ..Config::default()
     };
     describe_limits(&config, serve_args);
@@ -421,8 +439,10 @@ async fn main() -> ExitCode {
         database = %database,
         measurements,
         tests,
+        megabytes = state.stored_bytes() / (1024 * 1024),
         retention_hours,
         max_stored_tests,
+        max_stored_mb,
         "storage ready"
     );
     if interrupted > 0 {

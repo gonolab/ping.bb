@@ -88,6 +88,7 @@ pub(crate) struct Gauges {
     pub public_probes_connected: usize,
     pub stored_measurements: usize,
     pub stored_tests: usize,
+    pub stored_bytes: u64,
     pub storage_up: bool,
 }
 
@@ -189,6 +190,11 @@ impl Metrics {
             gauges.stored_tests as u64,
         );
         gauge(
+            "pingbb_stored_bytes",
+            "Bytes the kept measurements take, as the text they are stored as.",
+            gauges.stored_bytes,
+        );
+        gauge(
             "pingbb_storage_up",
             "Whether the API can read its storage: 1 or 0.",
             u64::from(gauges.storage_up),
@@ -284,6 +290,7 @@ mod tests {
             public_probes_connected: 2,
             stored_measurements: 5,
             stored_tests: 12,
+            stored_bytes: 3456,
             storage_up: true,
         }
     }
@@ -330,6 +337,7 @@ mod tests {
             "pingbb_public_probes_connected 2",
             "pingbb_stored_measurements 5",
             "pingbb_stored_tests 12",
+            "pingbb_stored_bytes 3456",
             "pingbb_storage_up 1",
             "pingbb_start_time_seconds 1700000000",
             "pingbb_measurements_created_total{type=\"ping\"} 2",

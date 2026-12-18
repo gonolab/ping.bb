@@ -621,7 +621,7 @@ curl -s http://127.0.0.1:9100/metrics
 | `pingbb_tests_reported_total{status}` | Tests a probe reported on, `finished` or `failed`. |
 | `pingbb_tests_lost_total{reason}` | Tests the API failed itself: `probe_disconnected` or `timed_out`. |
 | `pingbb_requests_refused_total` | Requests answered `429` for coming too fast. |
-| `pingbb_stored_measurements`, `pingbb_stored_tests` | What is kept right now. |
+| `pingbb_stored_measurements`, `pingbb_stored_tests`, `pingbb_stored_bytes` | What is kept right now, and the room it takes. |
 | `pingbb_storage_up` | `1` while the API can read its storage. |
 
 Nothing in them names a caller or a target.
@@ -641,11 +641,16 @@ cargo run -p pingbb-api -- --tokens tokens.txt --database /var/lib/pingbb/api.db
 |---|---|---|---|
 | A measurement stays readable for | 1 hour | 7 days | `--retention-hours` |
 | Tests kept at most | 50,000 | 1,000,000 | `--max-stored-tests` |
+| Room they take at most | 256 MiB | 4 GiB | `--max-stored-mb` |
 
-- Past the number of tests, the oldest measurements are forgotten before
-  their time is up. A test takes from under 1 KB for a ping to some 10 KB
-  for an HTTP response with a full body, so a million of them are a few
-  gigabytes at most.
+- Past the number of tests, or the room, the oldest measurements are
+  forgotten before their time is up. A test takes from under 1 KB for a
+  ping to some 10 KB for an HTTP response with a full body, so a million
+  of them are a few gigabytes as a rule. It is the room that bounds what
+  the disk has to hold: a result is as large as a probe makes it, up to
+  64 KiB. The room is counted as the text that is stored; the file is
+  about a third larger, and does not shrink when measurements are
+  forgotten, though it does not grow past that either.
 - Every report of a probe is written as it arrives. A test that was still
   running when the API stopped can never be reported on, since its probe
   was asked over a connection that is gone; when the API starts again the
