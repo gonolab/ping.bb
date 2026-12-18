@@ -1487,6 +1487,37 @@ impl TestApi {
 }
 
 #[tokio::test]
+async fn what_the_api_answers_is_not_guessed_at_and_not_kept() {
+    let api = TestApi::start_with_tokens().await;
+    let token = api.client_token.as_deref();
+    let header = |headers: &HeaderMap, name: &str| {
+        let value = headers
+            .get(name)
+            .map(|value| value.to_str().unwrap().to_owned());
+        value.unwrap_or_default()
+    };
+
+    // An answer, an error, and the answer to something there is not.
+    for (token, path) in [
+        (token, "/v1/probes"),
+        (None, "/v1/limits"),
+        (token, "/nowhere"),
+    ] {
+        let (_status, headers, _body) = api.request_as(token, "GET", path, None).await;
+        assert_eq!(
+            header(&headers, "x-content-type-options"),
+            "nosniff",
+            "{path}"
+        );
+        assert_eq!(header(&headers, "cache-control"), "no-store", "{path}");
+    }
+    // What a route says about itself stands.
+    let (_status, headers, _body) = api.request_as(None, "GET", "/v1/credits", None).await;
+    assert_eq!(header(&headers, "cache-control"), "max-age=300");
+    assert_eq!(header(&headers, "x-content-type-options"), "nosniff");
+}
+
+#[tokio::test]
 async fn a_measurement_says_what_is_left_of_the_allowance() {
     let api = TestApi::start_with_tokens().await;
     let _probe = api.connect_probe().await;

@@ -25,6 +25,9 @@ mod web;
 
 use axum::Router;
 use axum::extract::DefaultBodyLimit;
+use axum::http::HeaderValue;
+use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, X_CONTENT_TYPE_OPTIONS};
+use axum::response::Response;
 use axum::routing::{get, post};
 use pingbb_proto::wire::PROBE_WS_PATH;
 
@@ -67,5 +70,29 @@ pub fn router(state: AppState) -> Router {
         .route(PROBE_WS_PATH, get(probe_ws::connect))
         .fallback(routes::not_found)
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+        .layer(axum::middleware::map_response(set_headers))
         .with_state(state)
+}
+
+/// Adds to every response what a browser, or a cache on the way to it,
+/// should know about it and is not told by the route itself.
+///
+/// - The type a response states is its type. A result holds text that a
+///   measured server chose, and a browser left to guess might take it for
+///   a page.
+/// - What the API answers in JSON is not to be kept: a result is read by
+///   whoever knows its ID, and a cache shared by several people would hand
+///   one of them what another was told about their allowance.
+async fn set_headers(mut response: Response) -> Response {
+    let headers = response.headers_mut();
+    let is_json = headers
+        .get(CONTENT_TYPE)
+        .is_some_and(|kind| kind.as_bytes().starts_with(b"application/json"));
+    if !headers.contains_key(X_CONTENT_TYPE_OPTIONS) {
+        headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    }
+    if is_json && !headers.contains_key(CACHE_CONTROL) {
+        headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
+    response
 }
