@@ -418,6 +418,8 @@ pingbb-probe run --api wss://api.example.com --token-file /etc/pingbb/token
   where anyone on the path could read it. `--allow-plaintext` lifts this for
   a network you trust.
 - When the connection drops, the probe reconnects with exponential backoff.
+- Stopped with Ctrl-C or `SIGTERM`, the probe closes its connection first, so
+  the API knows that it left and did not just lose its network.
 - The probe runs at most 8 tests at once and measures one address at most 30
   times a minute, whatever the API asks. The traffic leaves from the network
   of whoever hosts the probe, so these caps do not depend on the API.

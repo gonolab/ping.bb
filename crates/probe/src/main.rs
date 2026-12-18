@@ -32,6 +32,9 @@ use pingbb_proto::mtr::{self as mtr_proto, MtrHop, MtrOptions, MtrResult};
 use pingbb_proto::ping::{self as proto, IpVersion, PacketOutcome, PingOptions, PingResult};
 use pingbb_proto::traceroute::{self as trace, HopProbe, TracerouteOptions, TracerouteResult};
 
+use tokio::signal::unix::{SignalKind, signal};
+use tokio::sync::watch;
+
 use crate::admission::Admission;
 use crate::agent::AgentConfig;
 use crate::target::TargetPolicy;
@@ -298,7 +301,8 @@ fn parse_method(method: &str) -> Result<HttpMethod, String> {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
-    match Cli::parse().command {
+    let command = Cli::parse().command;
+    match command {
         Command::Run(args) => run_agent(args).await,
         Command::Ping(args) => run_ping(args).await,
         Command::Traceroute(args) => run_traceroute(args).await,
@@ -335,7 +339,30 @@ async fn run_agent(args: RunArgs) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    match agent::run(config).await {}
+    let (stop, stopping) = watch::channel(false);
+    tokio::spawn(async move {
+        stop_signal().await;
+        // Fails only once the agent is gone, which is what was asked for.
+        let _ = stop.send(true);
+    });
+    agent::run(config, stopping).await;
+    ExitCode::SUCCESS
+}
+
+/// Resolves on Ctrl-C or on the signal a service manager stops a process
+/// with.
+async fn stop_signal() {
+    let mut terminate = match signal(SignalKind::terminate()) {
+        Ok(terminate) => terminate,
+        Err(error) => {
+            eprintln!("pingbb-probe: cannot wait for the stop signal: {error}");
+            return std::future::pending().await;
+        }
+    };
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = terminate.recv() => {}
+    }
 }
 
 fn agent_config(args: &RunArgs) -> Result<AgentConfig, String> {

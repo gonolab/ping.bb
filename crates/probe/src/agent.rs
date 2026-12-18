@@ -13,12 +13,14 @@ use pingbb_proto::wire::{
     ProbeMessage,
 };
 use rustls::ClientConfig;
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::{Semaphore, mpsc, watch};
 use tokio::time::Instant;
 use tokio_tungstenite::Connector;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::header::AUTHORIZATION;
 use tokio_tungstenite::tungstenite::http::{HeaderValue, StatusCode, Uri};
+use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::{self, Message};
 
 use crate::admission::Admission;
@@ -40,6 +42,19 @@ const MIN_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
 /// A session that lasted this long counts as healthy and resets the backoff.
 const STABLE_SESSION: Duration = Duration::from_secs(60);
+/// How long a probe that is stopping waits for the API to take its goodbye.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Turns `true` once, when the probe is asked to stop.
+pub type Stop = watch::Receiver<bool>;
+
+/// Resolves when the probe is asked to stop.
+async fn stopped(stop: &mut Stop) {
+    // A sender that is gone can no longer ask for anything.
+    if stop.wait_for(|stop| *stop).await.is_err() {
+        std::future::pending::<()>().await;
+    }
+}
 
 pub struct AgentConfig {
     /// Full WebSocket URL of the API's probe endpoint.
@@ -148,6 +163,8 @@ enum SessionEnd {
     Closed(String),
     #[error("the API stopped responding")]
     Silent,
+    #[error("asked to stop")]
+    Stopped,
 }
 
 impl From<tungstenite::Error> for SessionEnd {
@@ -166,13 +183,17 @@ impl From<tungstenite::Error> for SessionEnd {
     }
 }
 
-/// Keeps a session with the API open forever, reconnecting with exponential
-/// backoff whenever it ends.
-pub async fn run(config: AgentConfig) -> Infallible {
+/// Keeps a session with the API open, reconnecting with exponential backoff
+/// whenever it ends, until `stop` says to stop.
+pub async fn run(config: AgentConfig, mut stop: Stop) {
     let mut backoff = MIN_BACKOFF;
     loop {
         let started = Instant::now();
-        let Err(end) = session(&config).await;
+        let Err(end) = session(&config, &mut stop).await;
+        if matches!(end, SessionEnd::Stopped) {
+            eprintln!("pingbb-probe: stopped");
+            return;
+        }
         if started.elapsed() >= STABLE_SESSION {
             backoff = MIN_BACKOFF;
         }
@@ -189,13 +210,17 @@ pub async fn run(config: AgentConfig) -> Infallible {
             "pingbb-probe: {end}; reconnecting in {:.1}s",
             delay.as_secs_f64()
         );
-        tokio::time::sleep(delay).await;
+        tokio::select! {
+            () = tokio::time::sleep(delay) => {}
+            () = stopped(&mut stop) => return,
+        }
         backoff = (backoff * 2).min(MAX_BACKOFF);
     }
 }
 
-/// Runs one connection to the API. It only returns once the connection ends.
-async fn session(config: &AgentConfig) -> Result<Infallible, SessionEnd> {
+/// Runs one connection to the API. It only returns once the connection ends
+/// or the probe is asked to stop.
+async fn session(config: &AgentConfig, stop: &mut Stop) -> Result<Infallible, SessionEnd> {
     let mut request = config.url.as_str().into_client_request()?;
     if let Some(authorization) = &config.authorization {
         request
@@ -206,9 +231,12 @@ async fn session(config: &AgentConfig) -> Result<Infallible, SessionEnd> {
     let connector = Connector::Rustls(Arc::clone(&config.tls));
     let connecting =
         tokio_tungstenite::connect_async_tls_with_config(request, None, false, Some(connector));
-    let (socket, _response) = tokio::time::timeout(CONNECT_TIMEOUT, connecting)
-        .await
-        .map_err(|_elapsed| SessionEnd::ConnectTimeout)??;
+    let (socket, _response) = tokio::select! {
+        connected = tokio::time::timeout(CONNECT_TIMEOUT, connecting) => {
+            connected.map_err(|_elapsed| SessionEnd::ConnectTimeout)??
+        }
+        () = stopped(stop) => return Err(SessionEnd::Stopped),
+    };
     let (mut sink, mut stream) = socket.split();
 
     let hello = ProbeMessage::Hello {
@@ -270,6 +298,29 @@ async fn session(config: &AgentConfig) -> Result<Infallible, SessionEnd> {
                 if last_seen.elapsed() > HEARTBEAT_TIMEOUT {
                     return Err(SessionEnd::Silent);
                 }
+            }
+
+            () = stopped(stop) => {
+                // Saying goodbye lets the API tell a probe that was stopped
+                // from one whose connection broke. The tests still running
+                // are lost either way: the API fails them when the probe
+                // leaves.
+                let frame = CloseFrame {
+                    code: CloseCode::Away,
+                    reason: "the probe is stopping".into(),
+                };
+                let goodbye = async {
+                    sink.send(Message::Close(Some(frame))).await?;
+                    // The close is done once the API has answered it.
+                    while let Some(message) = stream.next().await {
+                        if message?.is_close() {
+                            break;
+                        }
+                    }
+                    Ok::<_, tungstenite::Error>(())
+                };
+                let _ = tokio::time::timeout(CLOSE_TIMEOUT, goodbye).await;
+                return Err(SessionEnd::Stopped);
             }
         }
     }
@@ -493,6 +544,65 @@ mod tests {
         }
     }
 
+    /// A session that runs until the API ends it.
+    async fn endless_session(config: &AgentConfig) -> Result<Infallible, SessionEnd> {
+        let (_stop, mut stopping) = watch::channel(false);
+        session(config, &mut stopping).await
+    }
+
+    #[tokio::test]
+    async fn a_probe_asked_to_stop_says_goodbye_to_the_api() {
+        let server = TlsServer::start().await;
+        let config = server.agent_config(server.roots.clone());
+        let (stop, mut stopping) = watch::channel(false);
+
+        let api = async {
+            let (tcp, _peer) = server.listener.accept().await.unwrap();
+            let tls = server.acceptor.accept(tcp).await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(tls).await.unwrap();
+            assert_eq!(next_json(&mut socket).await["type"], "hello");
+
+            stop.send(true).unwrap();
+            loop {
+                match socket.next().await.unwrap().unwrap() {
+                    Message::Close(frame) => break frame.unwrap(),
+                    Message::Ping(_) | Message::Pong(_) => {}
+                    other => panic!("unexpected message from the probe: {other:?}"),
+                }
+            }
+        };
+
+        let (frame, session) = tokio::time::timeout(Duration::from_secs(20), async {
+            tokio::join!(api, session(&config, &mut stopping))
+        })
+        .await
+        .expect("a probe that is told to stop should not linger");
+
+        assert_eq!(frame.code, CloseCode::Away);
+        assert_eq!(frame.reason.as_str(), "the probe is stopping");
+        let Err(end) = session;
+        assert!(matches!(end, SessionEnd::Stopped), "{end}");
+    }
+
+    #[tokio::test]
+    async fn a_probe_asked_to_stop_while_it_waits_to_reconnect_stops_at_once() {
+        // Nothing listens here, so every session fails and the probe waits.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let config = config(&format!("ws://127.0.0.1:{port}"), None).unwrap();
+        let (stop, stopping) = watch::channel(false);
+
+        let running = tokio::spawn(run(config, stopping));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        stop.send(true).unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), running)
+            .await
+            .expect("the probe should stop without waiting out its backoff")
+            .unwrap();
+    }
+
     async fn next_json<S>(socket: &mut S) -> Value
     where
         S: StreamExt<Item = Result<Message, tungstenite::Error>> + Unpin,
@@ -560,7 +670,7 @@ mod tests {
         };
 
         let (_, session) = tokio::time::timeout(Duration::from_secs(20), async {
-            tokio::join!(api, session(&config))
+            tokio::join!(api, endless_session(&config))
         })
         .await
         .expect("the session should end once the server hangs up");
@@ -633,7 +743,7 @@ mod tests {
         };
 
         let (_, session) = tokio::time::timeout(Duration::from_secs(20), async {
-            tokio::join!(api, session(&config))
+            tokio::join!(api, endless_session(&config))
         })
         .await
         .expect("the session should end once the server hangs up");
@@ -707,7 +817,7 @@ mod tests {
             assert!(server.acceptor.accept(tcp).await.is_err());
         };
 
-        let (_, session) = tokio::join!(api, session(&config));
+        let (_, session) = tokio::join!(api, endless_session(&config));
         let Err(end) = session;
         assert!(end.to_string().contains("certificate"), "{end}");
     }
@@ -732,7 +842,7 @@ mod tests {
             );
         };
 
-        let (_, session) = tokio::join!(server, session(&config));
+        let (_, session) = tokio::join!(server, endless_session(&config));
         let Err(end) = session;
         assert!(
             matches!(end, SessionEnd::TokenRefused(StatusCode::UNAUTHORIZED)),
