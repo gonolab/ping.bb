@@ -943,6 +943,9 @@ impl AppState {
     /// The measurement and what its probes have reported so far, or `None`
     /// if there is none with that ID, or no longer.
     pub fn measurement(&self, id: &str) -> Result<Option<Measurement>, Unavailable> {
+        if !is_measurement_id(id) {
+            return Ok(None);
+        }
         self.storage().measurement(id).map_err(|error| {
             error!(%error, measurement = id, "a measurement could not be read");
             Unavailable
@@ -995,6 +998,16 @@ fn stored<T: Default>(result: Result<T, StorageError>, doing: &str) -> T {
 /// not be guessable.
 fn new_id() -> String {
     Uuid::new_v4().simple().to_string()
+}
+
+/// Whether `id` is written like the IDs the API hands out. Nothing else is
+/// looked up or logged as one: an ID arrives from a caller or a probe, who
+/// may write anything in its place.
+pub(crate) fn is_measurement_id(id: &str) -> bool {
+    id.len() == 32
+        && id
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn failed(error: &str) -> TestState {

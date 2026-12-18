@@ -408,6 +408,56 @@ async fn a_measurement_travels_to_a_probe_and_its_result_back() {
 }
 
 #[tokio::test]
+async fn a_probe_reports_once_on_what_it_was_asked_and_on_nothing_else() {
+    let api = TestApi::start().await;
+    let unasked = "the probe reported on a measurement it was not asked for";
+    let report = |id: &str| {
+        json!({
+            "type": "report",
+            "measurementId": id,
+            "state": { "status": "failed", "error": "boom" },
+        })
+    };
+
+    // Nothing was asked of this one.
+    let mut probe = api.connect_probe().await;
+    probe.send(report("0123456789abcdef0123456789abcdef")).await;
+    assert_eq!(probe.close_reason().await, unasked);
+    api.wait_for_probes(0).await;
+
+    // What is no ID is not taken for one, whatever was asked.
+    let mut probe = api.connect_probe().await;
+    let (_status, created) = api
+        .create(json!({ "type": "ping", "target": "ping.bb" }))
+        .await;
+    probe.receive().await;
+    probe.send(report("m1\nprobe=forged")).await;
+    assert_eq!(probe.close_reason().await, unasked);
+    api.wait_for_probes(0).await;
+
+    // One report for one measurement, and no second.
+    let mut probe = api.connect_probe().await;
+    let (_status, created_again) = api
+        .create(json!({ "type": "ping", "target": "ping.bb" }))
+        .await;
+    probe.receive().await;
+    let id = created_again["id"].as_str().unwrap();
+    probe.send(report(id)).await;
+    let path = format!("/v1/measurements/{id}");
+    let finished = api
+        .eventually(&path, |measurement| measurement["status"] == "finished")
+        .await;
+    assert_eq!(finished["results"][0]["error"], "boom");
+    probe.send(report(id)).await;
+    assert_eq!(probe.close_reason().await, unasked);
+
+    // What the first probe was asked failed when it was dropped.
+    let path = format!("/v1/measurements/{}", created["id"].as_str().unwrap());
+    let (_status, lost) = api.get(&path).await;
+    assert_eq!(lost["results"][0]["error"], "the probe disconnected");
+}
+
+#[tokio::test]
 async fn a_probe_that_disconnects_fails_its_test() {
     let api = TestApi::start().await;
     let mut probe = api.connect_probe().await;

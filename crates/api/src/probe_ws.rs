@@ -28,7 +28,7 @@ use crate::auth::ProbeAccess;
 use crate::error::ApiError;
 use crate::metrics::ProbeRefusal;
 use crate::redact;
-use crate::state::AppState;
+use crate::state::{AppState, is_measurement_id};
 
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 /// The version is shown to API clients, so keep it short and printable.
@@ -225,6 +225,7 @@ async fn close(socket: &mut WebSocket, code: u16, reason: &str) {
 const REPLACED: &str = "replaced by a newer connection with the same token";
 const TOKEN_REMOVED: &str = "the probe's token is no longer accepted";
 const BANNED: &str = "the API takes no probes from this address";
+const UNASKED: &str = "the probe reported on a measurement it was not asked for";
 
 /// Relays measurement requests to the probe and its reports into the state
 /// until the connection ends. Returns why it ended.
@@ -242,6 +243,12 @@ async fn run_session(
     let mut heartbeat = tokio::time::interval(HEARTBEAT_INTERVAL);
     heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut last_seen = Instant::now();
+    // The reports the probe may still send: one for every measurement it
+    // was asked for over this connection. A probe has no other reason to
+    // report, and each report is work for the storage that every caller
+    // waits on, so this is what keeps a probe from sending them as fast as
+    // the connection takes them.
+    let mut owed: usize = 0;
 
     loop {
         tokio::select! {
@@ -251,6 +258,9 @@ async fn run_session(
                 let Some(message) = message else {
                     return REPLACED;
                 };
+                if matches!(message, ApiMessage::Measure { .. }) {
+                    owed += 1;
+                }
                 if send(socket, &message).await.is_err() {
                     return "sending to the probe failed";
                 }
@@ -278,6 +288,13 @@ async fn run_session(
                 match message {
                     Message::Text(text) => match serde_json::from_str(text.as_str()) {
                         Ok(ProbeMessage::Report { measurement_id, state: mut test_state }) => {
+                            // The ID is the probe's to write, and goes into
+                            // the log below: nothing but an ID is let that
+                            // far.
+                            if owed == 0 || !is_measurement_id(&measurement_id) {
+                                return UNASKED;
+                            }
+                            owed -= 1;
                             // Before it is stored, and so before anyone can
                             // read it.
                             if let TestState::Finished { result } = &mut test_state {
