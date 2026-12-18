@@ -13,10 +13,28 @@ The steps are run as root. The two services were set up this way on Debian
 13 (arm64) with systemd 257. The nginx site has passed `nginx -t` on nginx
 1.31 but has not carried traffic yet.
 
-## Build
+## The binaries
 
-On the server, or on a machine with the same architecture and a C library
-that is not newer than the server's:
+Each [release](https://github.com/gonolab/ping.bb/releases) carries an
+archive for x86_64 and one for aarch64, with both binaries and the files of
+this directory. The binaries are linked statically and run on any Linux of
+their architecture. Check the archive against the release's `SHA256SUMS`
+before unpacking it:
+
+```bash
+sha256sum --check --ignore-missing SHA256SUMS
+```
+
+```bash
+tar -xzf pingbb-linux-x86_64.tar.gz && cd pingbb-linux-x86_64
+```
+
+```bash
+install -m 0755 pingbb-api pingbb-probe /usr/local/bin/
+```
+
+Or build them: on the server, or on a machine with the same architecture
+and a C library that is not newer than the server's:
 
 ```bash
 cargo build --release --locked

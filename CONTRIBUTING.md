@@ -87,6 +87,26 @@ fix: keep the reply box open after a failed post
 The body, if there is one, says why the change was needed and anything a
 reader of the diff would not guess.
 
+## Releases
+
+A release is a tag. Set `version` in the workspace's `Cargo.toml`, run
+`cargo check` so that `Cargo.lock` follows, commit, and push a tag that
+names the same version with a `v` in front:
+
+```bash
+git tag v0.2.0 && git push origin v0.2.0
+```
+
+`.github/workflows/release.yml` then builds both binaries for Linux on
+x86_64 and aarch64, linked statically against musl, runs the smoke test on
+what it packed, and publishes a release with the two archives and their
+`SHA256SUMS`. It refuses a tag that does not name the version in
+`Cargo.toml`. Started by hand from the Actions tab it only builds, which is
+how to try a change to the workflow or to `scripts/package.sh`.
+
+`scripts/install-probe.sh` installs from these archives, by the names the
+workflow gives them: rename one and the script has to follow.
+
 ## License
 
 The project is licensed under either of the [Apache License, Version

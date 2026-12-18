@@ -1,0 +1,93 @@
+name: Release
+
+# Pushing a tag like v0.1.0 builds the binaries for Linux and publishes a
+# release that carries them. Run by hand from the Actions tab, it only builds
+# them, which is the way to try a change to this file or to the packaging.
+on:
+  push:
+    tags: ["v[0-9]*"]
+  workflow_dispatch:
+
+# Only the job that publishes gets to write.
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  build:
+    name: Build (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    env:
+      # Linked against musl, the binaries bring their C library along and run
+      # on any Linux of their architecture, whatever its distribution or age.
+      TARGET: ${{ matrix.arch }}-unknown-linux-musl
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check that the tag names the version in Cargo.toml
+        if: github.ref_type == 'tag'
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 --locked |
+            jq -r '.packages[] | select(.name == "pingbb-probe") | .version')
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::the tag is $GITHUB_REF_NAME, but Cargo.toml says $version"
+            exit 1
+          fi
+      - name: Install Rust and the musl C compiler
+        run: |
+          rustup toolchain install stable --profile minimal --target "$TARGET"
+          rustup default stable
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends musl-tools
+      - name: Build
+        run: cargo build --release --locked --target "$TARGET"
+      - name: Package
+        run: scripts/package.sh "target/$TARGET/release" "${{ matrix.arch }}" dist
+      # What is tested is what was packed, not what was built.
+      - name: Smoke test
+        run: |
+          tar -xzf "dist/pingbb-linux-${{ matrix.arch }}.tar.gz" -C "$RUNNER_TEMP"
+          packed="$RUNNER_TEMP/pingbb-linux-${{ matrix.arch }}"
+          sudo setcap cap_net_raw+ep "$packed/pingbb-probe"
+          scripts/smoke.sh "$packed"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: pingbb-linux-${{ matrix.arch }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    name: Publish
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        working-directory: dist
+        run: |
+          sha256sum -- *.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "$GITHUB_REF_NAME" \
+            --generate-notes \
+            --verify-tag

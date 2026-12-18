@@ -48,6 +48,8 @@ temp/
 
 # Rust build output and tooling leftovers
 /target/
+# Release archives packed by scripts/package.sh
+/dist/
 **/*.rs.bk
 *.profraw
 
