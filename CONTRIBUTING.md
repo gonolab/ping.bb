@@ -104,8 +104,10 @@ what it packed, and publishes a release with the two archives and their
 `Cargo.toml`. Started by hand from the Actions tab it only builds, which is
 how to try a change to the workflow or to `scripts/package.sh`.
 
-`scripts/install-probe.sh` installs from these archives, by the names the
-workflow gives them: rename one and the script has to follow.
+`scripts/install-probe.sh`, `scripts/update-api.sh` and
+`scripts/update-probes.sh` install from these archives, by the names the
+workflow gives them and the files `scripts/package.sh` puts in them: rename
+one and the scripts have to follow.
 
 ## License
 

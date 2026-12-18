@@ -432,8 +432,53 @@ script above installs.
 
 ## Updating
 
-A probe installed by the script is updated by running the script again.
-Otherwise download the new release, check it as under "The binaries",
+Two scripts do it. On the API's machine, `scripts/update-api.sh` downloads
+the latest release and checks it, runs the backup service if it is
+installed, replaces the API and whatever units and scripts of this
+directory the release changed, restarts the API and waits for it to answer.
+If it does not, everything is put back and the old API started again:
+
+```bash
+curl -fsSLO https://raw.githubusercontent.com/gonolab/ping.bb/main/scripts/update-api.sh
+```
+
+```bash
+sh update-api.sh --check
+```
+
+```bash
+sh update-api.sh
+```
+
+`--check` says what would change and changes nothing; `--version v0.2.1`
+installs that release and not the latest. Only what is installed is
+replaced, and drop-ins, `/etc/pingbb` and the database are left alone.
+
+A probe installed by `install-probe.sh` is updated by running that script
+again, which keeps its token and the address of its API. For probes on
+many machines, `scripts/update-probes.sh` does that over SSH from your own
+machine, given a file that names them:
+
+```
+root@tokyo-1.example
+root@192.0.2.7 port=2222
+root@198.51.100.9 offline    # does not reach GitHub: the release is copied to it
+```
+
+```bash
+scripts/update-probes.sh --check probes.txt
+```
+
+```bash
+scripts/update-probes.sh --api https://api.example.com probes.txt
+```
+
+It asks every machine what it runs, updates the first one alone and stops
+there if that fails, then updates the rest several at a time, and with
+`--api` ends by counting the probes the API lists by version. The file is
+yours to keep, and not in the repository: it says where your probes are.
+
+By hand, download the new release, check it as under "The binaries",
 install the new binaries over the old ones and restart:
 
 ```bash
