@@ -288,11 +288,19 @@ done <"$machines"
 
 # --- Updating ---------------------------------------------------------------
 
+# How this machine's tar is told to write root as the owner of what it packs.
+if tar --version 2>/dev/null | grep -q GNU; then
+    AS_ROOT="--owner=0 --group=0 --numeric-owner"
+else
+    AS_ROOT="--uid 0 --gid 0 --uname root --gname root"
+fi
+
 UPDATE='
 set -eu
 dir=$(mktemp -d)
 trap "rm -rf \"$dir\"" EXIT
-tar -xf - -C "$dir"
+# Owned by root here, whoever the archive says the files belonged to.
+tar -xof - -C "$dir"
 if [ -f "$dir/release.tar.gz" ]; then
     set -- --archive "$dir/release.tar.gz"
 else
@@ -315,9 +323,15 @@ update() {
             *) files="$work/offline-aarch64" ;;
         esac
     fi
+    members=install-probe.sh
+    [ ! -f "$files/release.tar.gz" ] || members="$members release.tar.gz"
     # In the oldest format there is, which every tar reads, and without the
-    # files macOS adds to an archive.
-    COPYFILE_DISABLE=1 tar -cf - --format ustar -C "$files" . |
+    # files macOS adds to an archive. The files are named, not their
+    # directory, and are root's in the archive: unpacking as root would
+    # otherwise hand the directory the installer runs from, and the
+    # installer, to whoever has this machine's user ID over there.
+    # shellcheck disable=SC2086 # split into words on purpose
+    COPYFILE_DISABLE=1 tar -cf - --format ustar $AS_ROOT -C "$files" $members |
         on "$2" "$3" "sh -c '$UPDATE' sh $version" || echo "failed=yes"
 }
 
