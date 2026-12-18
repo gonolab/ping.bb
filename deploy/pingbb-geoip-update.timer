@@ -1,0 +1,14 @@
+# Once a week, at a time that differs from machine to machine so that the
+# servers of the databases' makers are not asked by everyone at once. DB-IP
+# publishes monthly; a weekly look finds the new month within days.
+[Unit]
+Description=Update the ping.bb databases of addresses weekly
+
+[Timer]
+OnCalendar=Mon 04:30
+RandomizedDelaySec=6h
+# A run that was missed while the machine was off is made up for.
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,12 @@
+# Every night, at a quiet hour.
+[Unit]
+Description=Back up the ping.bb database and configuration daily
+
+[Timer]
+OnCalendar=*-*-* 03:40
+RandomizedDelaySec=30m
+# A run that was missed while the machine was off is made up for.
+Persistent=true
+
+[Install]
+WantedBy=timers.target

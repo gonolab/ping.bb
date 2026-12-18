@@ -8,6 +8,8 @@ The files next to this one are what the steps install:
 | `pingbb-api.service` | The API, as its own user, listening on `127.0.0.1:8080`. |
 | `pingbb-probe.service` | A probe, with the one privilege it needs. |
 | `nginx-site.conf` | An nginx site that puts the API behind HTTPS. |
+| `pingbb-geoip-update.sh`, `.service`, `.timer` | Fetches the free databases of addresses once a week. |
+| `pingbb-backup.sh`, `.service`, `.timer` | Backs up the database and the configuration every night. |
 
 The steps are run as root. The two services were set up this way on Debian
 13 (arm64) with systemd 257. The nginx site has passed `nginx -t` on nginx
@@ -229,6 +231,31 @@ The IPv6 file takes about 200 MB of memory; leave its option out on a
 small machine, and IPv6 addresses in China stay as the first database has
 them.
 
+**Keeping them up to date.** DB-IP publishes its Lite databases every
+month and ip2region changes its files in place. `pingbb-geoip-update.sh`
+fetches the four files named above into `/etc/pingbb/geoip` and replaces
+one only when it has changed and the download is whole; the API then reads
+it within a minute. Install it with its timer, which runs it once a week:
+
+```bash
+install -m 0755 pingbb-geoip-update.sh /usr/local/sbin/pingbb-geoip-update
+```
+
+```bash
+install -m 0644 pingbb-geoip-update.service pingbb-geoip-update.timer /etc/systemd/system/
+```
+
+```bash
+systemctl daemon-reload && systemctl enable --now pingbb-geoip-update.timer
+```
+
+The unit names all four databases; take out the ones the API is not given.
+Run it once by hand to fetch them the first time, and read what it did:
+
+```bash
+systemctl start pingbb-geoip-update && journalctl -u pingbb-geoip-update -n 10
+```
+
 Public probes are told apart by address, so all of this depends on the
 proxy's secret above: without it every probe seems to come from
 `127.0.0.1`, and only one gets in.
@@ -339,11 +366,20 @@ script above installs.
 ## Updating
 
 A probe installed by the script is updated by running the script again.
-Otherwise install the new binaries over the old ones and restart:
+Otherwise download the new release, check it as under "The binaries",
+install the new binaries over the old ones and restart:
+
+```bash
+install -m 0755 pingbb-api pingbb-probe /usr/local/bin/
+```
 
 ```bash
 systemctl restart pingbb-api pingbb-probe
 ```
+
+Compare the units in the archive's `deploy` directory with the ones in
+`/etc/systemd/system` as well: a release may change them, and then they are
+installed again, followed by `systemctl daemon-reload`.
 
 Stopping the API fails the tests that are running at that moment; finished
 measurements and used allowances are kept (see "Storage" in the README).
@@ -351,8 +387,96 @@ Probes reconnect by themselves.
 
 ## Backup
 
-Everything worth keeping is `/etc/pingbb` and the database:
+Everything worth keeping is `/etc/pingbb` and the database.
+`pingbb-backup.sh` writes both into one archive in `/var/backups/pingbb`
+and deletes the archives older than 14 days. The database is copied through
+SQLite while the API runs, so the `sqlite3` program has to be installed,
+and the databases of addresses are left out, as they can be fetched again.
+The archive holds the tokens and the proxy's secret, so it and its
+directory are readable by root alone:
 
 ```bash
-sqlite3 /var/lib/pingbb/api.db ".backup /root/pingbb-api.db"
+install -d -m 0700 /var/backups/pingbb
+```
+
+```bash
+install -m 0755 pingbb-backup.sh /usr/local/sbin/pingbb-backup
+```
+
+```bash
+install -m 0644 pingbb-backup.service pingbb-backup.timer /etc/systemd/system/
+```
+
+```bash
+systemctl daemon-reload && systemctl enable --now pingbb-backup.timer
+```
+
+The timer runs it every night; run it once by hand and look at what it
+wrote:
+
+```bash
+systemctl start pingbb-backup && ls -l /var/backups/pingbb
+```
+
+This protects against a mistake and a damaged file, not against losing
+the machine: for that, copy the archives somewhere else. To restore, stop
+the API, unpack an archive, put `api.db` back as `/var/lib/pingbb/api.db`
+owned by `pingbb` (removing the `api.db-wal` and `api.db-shm` next to it)
+and the files of `etc/pingbb` back where they were, and start the API.
+
+## Logs
+
+Both services log to the journal. The API's log names who asked for each
+measurement, by token or by address, and the address of every probe that
+connects without a token; the privacy page tells people so. The journal
+keeps entries until it runs out of its share of the disk, which can be a
+long time. To keep the ping.bb log for a time of its own without changing
+how long the rest of the system's log is kept, give the two services a
+journal namespace:
+
+```ini
+# /etc/systemd/journald@pingbb.conf
+[Journal]
+Storage=persistent
+MaxFileSec=1day
+MaxRetentionSec=7day
+```
+
+```ini
+# /etc/systemd/system/pingbb-api.service.d/logs.conf, and the same for pingbb-probe
+[Service]
+LogNamespace=pingbb
+```
+
+```bash
+systemctl daemon-reload && systemctl restart pingbb-api pingbb-probe
+```
+
+A file is started every day and files with entries older than a week are
+deleted. The log is then read with the namespace named, also where this
+page says `journalctl -u pingbb-api`:
+
+```bash
+journalctl --namespace pingbb -u pingbb-api -f
+```
+
+What was logged before the change stays in the system's journal until that
+lets go of it. The web server in front of the API keeps an access log of
+its own, with every caller's address, and how long is set there.
+
+## The clock
+
+Measurements are stamped with the server's time, and allowances and the
+retention of measurements are counted by it. Check that the clock is
+synchronized:
+
+```bash
+timedatectl show -p NTPSynchronized
+```
+
+If it says `no` and the machine has no time service, `systemd-timesyncd` is
+the smallest one:
+
+```bash
+apt install systemd-timesyncd && timedatectl set-ntp true
 ```

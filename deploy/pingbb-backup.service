@@ -1,0 +1,34 @@
+# Backs up the API's database and configuration; see pingbb-backup.sh for
+# what that covers, and pingbb-backup.timer for when.
+#
+# Install the script as /usr/local/sbin/pingbb-backup and create the
+# directory the archives go to:
+#
+#   install -d -m 0700 /var/backups/pingbb
+[Unit]
+Description=Back up the ping.bb database and configuration
+Documentation=https://github.com/gonolab/ping.bb
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/pingbb-backup --database /var/lib/pingbb/api.db --config /etc/pingbb --to /var/backups/pingbb --keep-days 14
+
+# It runs as root, to read the secrets it backs up and to read the database
+# as its owner, and is allowed little else: no network, and nothing to write
+# but the archives and SQLite's own files next to the database.
+ProtectSystem=strict
+ReadWritePaths=/var/backups/pingbb /var/lib/pingbb
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_CHOWN CAP_FOWNER CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH
+RestrictAddressFamilies=AF_UNIX
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native

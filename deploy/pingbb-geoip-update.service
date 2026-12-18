@@ -1,0 +1,33 @@
+# Fetches the databases of addresses the API reads; see
+# pingbb-geoip-update.sh for which, and pingbb-geoip-update.timer for when.
+#
+# Install the script as /usr/local/sbin/pingbb-geoip-update, and name here
+# only the databases the API is given: with GeoLite2 for the countries,
+# leave the two of DB-IP out.
+[Unit]
+Description=Update the ping.bb databases of addresses
+Documentation=https://github.com/gonolab/ping.bb
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/pingbb-geoip-update --dir /etc/pingbb/geoip dbip-city dbip-asn ip2region-v4 ip2region-v6
+
+# It runs as root, to write files the API's group may read, and is allowed
+# to do little else: fetch over the network and write that one directory.
+ProtectSystem=strict
+ReadWritePaths=/etc/pingbb/geoip
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_CHOWN CAP_FOWNER
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
