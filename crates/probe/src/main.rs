@@ -10,6 +10,7 @@ compile_error!("pingbb-probe currently supports Unix-like systems only");
 mod admission;
 mod agent;
 mod dns;
+mod dns_trace;
 mod http;
 mod icmp;
 mod measure;
@@ -238,8 +239,8 @@ struct DnsArgs {
     /// Name to look up; with '-t PTR' also an IP address
     target: String,
 
-    /// Record type to ask for: A, AAAA, CAA, CNAME, HTTPS, MX, NS, PTR, SOA,
-    /// SRV, SVCB or TXT
+    /// Record type to ask for: A, AAAA, CAA, CNAME, DNSKEY, DS, HTTPS, MX,
+    /// NS, NSEC, NSEC3PARAM, PTR, RRSIG, SOA, SRV, SVCB or TXT
     #[arg(short = 't', long = "type", value_name = "TYPE", default_value_t = QueryType::A)]
     query_type: QueryType,
 
@@ -247,11 +248,25 @@ struct DnsArgs {
     #[arg(short, long, value_name = "HOST")]
     resolver: Option<String>,
 
+    /// Port the resolver named with --resolver listens on, if not 53
+    #[arg(short, long, value_name = "PORT", requires = "resolver")]
+    port: Option<u16>,
+
     /// Ask over TCP instead of UDP
     #[arg(long)]
     tcp: bool,
 
-    /// How long to wait for the answer
+    /// Ask for the DNSSEC records that go with the answer, such as its
+    /// signatures
+    #[arg(long)]
+    dnssec: bool,
+
+    /// Follow the delegations from a root server to the answer instead of
+    /// asking a resolver, and show every server on the way
+    #[arg(long, conflicts_with = "resolver")]
+    trace: bool,
+
+    /// How long to wait for the answer; with --trace, for each one
     #[arg(
         short = 'W',
         long,
@@ -730,11 +745,14 @@ async fn run_dns(args: DnsArgs) -> ExitCode {
         target: args.target,
         query_type: args.query_type,
         resolver: args.resolver,
+        port: args.port,
         protocol: if args.tcp {
             DnsProtocol::Tcp
         } else {
             DnsProtocol::Udp
         },
+        dnssec: args.dnssec,
+        trace: args.trace,
         timeout_ms: args.timeout,
         ip_version: ip_version(args.ipv4, args.ipv6),
     };
@@ -762,7 +780,35 @@ async fn run_dns(args: DnsArgs) -> ExitCode {
     }
 }
 
+/// Prints the servers a trace asked, each with the zone it was asked for
+/// and, unless it is the last, the name servers it referred to.
+fn print_trace_steps(result: &DnsResult) {
+    for (index, step) in result.trace.iter().enumerate() {
+        let server = step.server_name.as_deref().unwrap_or("a server");
+        // The last step is the answer, which is printed in full below.
+        let Some(next) = result.trace.get(index + 1) else {
+            println!("{:<12} {server} ({}) answers:", step.zone, step.server);
+            break;
+        };
+        let mut referred: Vec<&str> = step
+            .authority
+            .iter()
+            .filter(|record| record.record_type == "NS")
+            .map(|record| record.value.as_str())
+            .collect();
+        referred.sort_unstable();
+        println!(
+            "{:<12} {server} ({}) in {:.3} ms: ask the servers of {}",
+            step.zone, step.server, step.rtt_ms, next.zone
+        );
+        println!("{:<12} {}", "", referred.join(" "));
+    }
+}
+
 fn print_answer(result: &DnsResult) {
+    if !result.trace.is_empty() {
+        print_trace_steps(result);
+    }
     let resolver = result.resolver.map_or_else(
         || "the system resolver".to_owned(),
         |address| address.to_string(),

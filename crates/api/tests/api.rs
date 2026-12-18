@@ -439,6 +439,12 @@ async fn invalid_requests_are_rejected_before_reaching_a_probe() {
         json!({ "type": "dns", "target": "ping.bb", "queryType": "ANY" }),
         json!({ "type": "dns", "target": "ping.bb", "resolver": "1.1.1.1/53" }),
         json!({ "type": "dns", "target": "ping.bb", "timeoutMs": 60000 }),
+        // A port needs a resolver to be the port of, and not that of SSH.
+        json!({ "type": "dns", "target": "ping.bb", "port": 5353 }),
+        json!({ "type": "dns", "target": "ping.bb", "resolver": "1.1.1.1", "port": 22 }),
+        json!({ "type": "dns", "target": "ping.bb", "resolver": "1.1.1.1", "port": 0 }),
+        // A trace starts at the roots.
+        json!({ "type": "dns", "target": "ping.bb", "trace": true, "resolver": "1.1.1.1" }),
         json!({ "type": "mtr", "target": "ping.bb", "packets": 17 }),
         json!({ "type": "mtr", "target": "ping.bb", "maxHops": 0 }),
         json!({ "type": "mtr", "target": "ping.bb", "timeoutMs": 5000 }),
@@ -734,6 +740,75 @@ async fn a_path_can_be_traced_with_udp_or_tcp_packets() {
     let (_, stored) = api.get(&format!("/v1/measurements/{id}")).await;
     assert_eq!(stored["request"]["protocol"], "tcp");
     assert_eq!(stored["request"]["port"], 443);
+}
+
+#[tokio::test]
+async fn a_dns_trace_travels_to_a_probe_and_its_steps_back() {
+    let api = TestApi::start().await;
+    let mut probe = api.connect_probe().await;
+
+    let (status, created) = api
+        .create(json!({
+            "type": "dns", "target": "ping.bb", "queryType": "DNSKEY",
+            "trace": true, "dnssec": true,
+        }))
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let id = created["id"].as_str().unwrap();
+
+    let measure = probe.receive().await;
+    assert_eq!(measure["request"]["queryType"], "DNSKEY");
+    assert_eq!(measure["request"]["trace"], true);
+    assert_eq!(measure["request"]["dnssec"], true);
+    assert!(measure["request"].get("port").is_none());
+
+    let flags = json!({
+        "authoritative": false, "truncated": false,
+        "recursionAvailable": false, "authenticData": false,
+    });
+    let key =
+        json!({ "name": "ping.bb.", "type": "DNSKEY", "ttl": 3600, "value": "257 3 13 a2V5" });
+    let result = json!({
+        "type": "dns",
+        "target": "ping.bb",
+        "queryName": "ping.bb.",
+        "queryType": "DNSKEY",
+        "resolver": "192.0.2.3",
+        "protocol": "udp",
+        "rttMs": 9.5,
+        "rcode": "NOERROR",
+        "flags": flags,
+        "answers": [key],
+        "authority": [],
+        "trace": [
+            {
+                "zone": ".", "server": "198.41.0.4", "serverName": "a.root-servers.net.",
+                "protocol": "udp", "rttMs": 20.0, "rcode": "NOERROR", "flags": flags,
+                "answers": [],
+                "authority": [{ "name": "bb.", "type": "NS", "ttl": 172800, "value": "ns1.nic.bb." }],
+            },
+            {
+                "zone": "bb.", "server": "192.0.2.3", "serverName": "ns1.nic.bb.",
+                "protocol": "udp", "rttMs": 9.5, "rcode": "NOERROR", "flags": flags,
+                "answers": [key], "authority": [],
+            },
+        ],
+    });
+    probe
+        .send(json!({
+            "type": "report",
+            "measurementId": id,
+            "state": { "status": "finished", "result": result },
+        }))
+        .await;
+
+    let finished = api
+        .eventually(&format!("/v1/measurements/{id}"), |measurement| {
+            measurement["status"] == "finished"
+        })
+        .await;
+    assert_eq!(finished["results"][0]["result"], result);
+    assert_eq!(finished["request"]["trace"], true);
 }
 
 #[tokio::test]

@@ -5,7 +5,7 @@
       <p>People use this service to see how a host looks from other places. A probe then sends that host one small measurement:</p>
       <ul>
         <li>a <strong>ping</strong>, <strong>traceroute</strong> or <strong>MTR</strong>: ICMP echo requests, a few hundred small packets at the very most. A traceroute or an MTR can be asked to send UDP datagrams to port 33434 instead, or TCP connection attempts to one port, each of which is closed the moment it is answered and carries no data;</li>
-        <li>a <strong>DNS</strong> measurement: one query, to the resolver it names;</li>
+        <li>a <strong>DNS</strong> measurement: one query, to the resolver it names. Asked to trace a name, the probe sends that query to one of the root servers instead, and then to one server of each zone on the way down to the name's own, as every resolver does;</li>
         <li>an <strong>HTTP</strong> measurement: one <code>HEAD</code>, <code>GET</code> or <code>OPTIONS</code> request without a body, whose <code>User-Agent</code> begins with <code>pingbb-probe/</code> and, where the service has an address, names this page. Redirects are not followed, and no more than the first 8 KiB of the answer is read.</li>
       </ul>
       <p>Probes do not scan ports, do not log in anywhere and do not send anything a visitor could not. A path traced with TCP does not show whether the port was open: a connection that is accepted and one that is refused are reported alike. Probes refuse to measure private addresses.</p>

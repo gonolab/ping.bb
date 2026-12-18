@@ -72,6 +72,8 @@ impl MeasurementRequest {
     /// rounds, and one more for every four rounds beyond that.
     pub fn cost(&self) -> u32 {
         match self {
+            // A trace asks a handful of servers instead of one.
+            Self::Dns(options) if options.trace => 2,
             Self::Ping(_) | Self::Dns(_) | Self::Http(_) => 1,
             Self::Traceroute(_) => 2,
             Self::Mtr(options) => 1 + u32::from(options.packets).div_ceil(4).max(1),
@@ -234,6 +236,10 @@ mod tests {
             1
         );
         assert_eq!(cost(json!({ "type": "dns", "target": "ping.bb" })), 1);
+        assert_eq!(
+            cost(json!({ "type": "dns", "target": "ping.bb", "trace": true })),
+            2
+        );
         assert_eq!(cost(json!({ "type": "http", "target": "ping.bb" })), 1);
         assert_eq!(
             cost(json!({ "type": "traceroute", "target": "ping.bb" })),

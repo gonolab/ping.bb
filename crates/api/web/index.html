@@ -59,13 +59,33 @@
           <span>Record type</span>
           <select id="query-type">
             <option>A</option><option>AAAA</option><option>CAA</option><option>CNAME</option>
-            <option>HTTPS</option><option>MX</option><option>NS</option><option>PTR</option>
-            <option>SOA</option><option>SRV</option><option>SVCB</option><option>TXT</option>
+            <option>DNSKEY</option><option>DS</option><option>HTTPS</option><option>MX</option>
+            <option>NS</option><option>NSEC</option><option>NSEC3PARAM</option><option>PTR</option>
+            <option>RRSIG</option><option>SOA</option><option>SRV</option><option>SVCB</option>
+            <option>TXT</option>
           </select>
         </label>
-        <label class="field grow" data-for="dns">
+        <label class="field" data-for="dns">
+          <span>Ask</span>
+          <select id="dns-mode">
+            <option value="resolver">A resolver</option>
+            <option value="trace">The root servers, and on from there</option>
+          </select>
+        </label>
+        <label class="field grow" data-for="dns" data-when="dns-mode=resolver">
           <span>Resolver</span>
           <input id="resolver" type="text" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="each probe's own resolver">
+        </label>
+        <label class="field narrow" data-for="dns" data-when="dns-mode=resolver">
+          <span>Port</span>
+          <input id="dns-port" type="number" min="1" max="65535" inputmode="numeric" placeholder="53">
+        </label>
+        <label class="field" data-for="dns">
+          <span>DNSSEC records</span>
+          <select id="dnssec">
+            <option value="">Leave out</option>
+            <option value="yes">Include</option>
+          </select>
         </label>
         <label class="field" data-for="dns">
           <span>Transport</span>
@@ -92,7 +112,7 @@
             <option value="tcp">TCP</option>
           </select>
         </label>
-        <label class="field narrow" data-for="traceroute mtr" data-when="tcp">
+        <label class="field narrow" data-for="traceroute mtr" data-when="trace-protocol=tcp">
           <span>Port</span>
           <input id="trace-port" type="number" min="1" max="65535" inputmode="numeric" placeholder="80">
         </label>

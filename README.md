@@ -59,7 +59,7 @@ token (see "Rate limits").
 | `ping` | `packets` (3, at most 16), `intervalMs` (500), `timeoutMs` (2000), `payloadSize` (56), `ttl` (64), `ipVersion` (`v4` or `v6`) | One entry per packet, and loss and round-trip statistics. |
 | `traceroute` | `maxHops` (30, the maximum), `queries` per hop (3, at most 5), `timeoutMs` per hop (1000, at most 1500), `protocol` (`icmp`; also `udp`, `tcp`), `port` (with `tcp` only: 80), `ipVersion` | One entry per hop with who answered each packet (address and, where a reverse lookup finds one, hostname) and how fast, and `reached`: whether the target itself answered. |
 | `mtr` | `packets` per hop (3, at most 16), `maxHops` (30, the maximum), `timeoutMs` per round (1000, at most 1500), `protocol` and `port` as for a traceroute, `ipVersion` | One entry per hop with who answered, loss and round-trip statistics, and the round-trip time of every packet, and `reached`. |
-| `dns` | `queryType` (`A`; also `AAAA`, `CAA`, `CNAME`, `HTTPS`, `MX`, `NS`, `PTR`, `SOA`, `SRV`, `SVCB`, `TXT`), `resolver` (hostname or IP; the probe's system resolver if left out), `protocol` (`udp` or `tcp`), `timeoutMs` (3000, at most 5000), `ipVersion` | The response code, header flags, the answer and authority records, and how long the resolver took. |
+| `dns` | `queryType` (`A`; also `AAAA`, `CAA`, `CNAME`, `DNSKEY`, `DS`, `HTTPS`, `MX`, `NS`, `NSEC`, `NSEC3PARAM`, `PTR`, `RRSIG`, `SOA`, `SRV`, `SVCB`, `TXT`), `resolver` (hostname or IP; the probe's system resolver if left out), `port` (of a named resolver: 53), `protocol` (`udp` or `tcp`), `dnssec` (`false`), `trace` (`false`), `timeoutMs` (3000, at most 5000), `ipVersion` | The response code, header flags, the answer and authority records, and how long the resolver took; for a trace also every server asked on the way. |
 | `http` | `protocol` (`https` or `http`), `port` (the protocol's own), `method` (`HEAD`; also `GET`, `OPTIONS`), `path` (`/`, may carry a query), `host` (the name to ask the server for, if not the target; ports of services that are not HTTP, such as 22 and 25, are refused), `timeoutMs` (10000, at most 15000), `ipVersion` | The status, headers, the start of the body, the TLS version, cipher suite and certificate, and how long resolving, connecting, the TLS handshake, the first byte and the download took. |
 
 Traceroute and MTR send ICMP echo requests unless `protocol` says otherwise,
@@ -81,10 +81,38 @@ usually that router limiting its own ICMP answers, not packets being dropped.
 When the target does not answer, the hops end three silent ones after the
 last that did.
 
-For a DNS `PTR` query the target may be
-an IP address, which is turned into its reverse-lookup name. A DNS query is
-sent once to port 53; a truncated UDP answer is reported as such rather than
-retried over TCP.
+For a DNS `PTR` query the target may be an IP address, which is turned into
+its reverse-lookup name. A DNS query is sent once; a truncated UDP answer is
+reported as such rather than retried over TCP. A resolver that is named can
+be asked on another `port` than 53, though not on the ports of other
+well-known services. With `dnssec` the query asks for the DNSSEC records
+that go with the answer: the signatures over it (`RRSIG`), or the proof that
+there is nothing to answer with. Whether the resolver validated the answer
+is in `flags.authenticData` either way; the probe does not validate anything
+itself.
+
+With `trace` the probe asks no resolver. It does what a resolver does: it
+asks a root server, which names the servers of the top-level domain, asks
+one of those, and so on down to a server that answers for the name's own
+zone. `trace` in the result lists every server asked, with the zone it was
+asked for, how long it took and what it said; the last of them is the
+answer, which the rest of the result repeats. This shows what the zone's own
+servers say rather than what a resolver remembers, and where a delegation is
+broken or slow.
+
+- A trace cannot be given a `resolver`. It uses IPv4 unless `ipVersion` says
+  `v6`.
+- A referral is followed only to a zone below the one just asked that the
+  name lies in, at most ten times, and a trace as a whole may take 30
+  seconds.
+- A server that does not answer is passed over for another of its zone, up
+  to three times. An answer that does not fit a datagram is asked for again
+  over TCP, here only.
+- When a zone's servers are named in another zone, their addresses are not
+  part of the referral, and the probe's own resolver is asked for them.
+- The servers are named by the zones above them, so each one is checked
+  like a target: a private address is never asked, and neither is one on
+  the blocklist.
 
 An HTTP measurement makes one HTTP/1.1 request without a body. Redirects are
 reported, not followed, and at most 8 KiB of the response body is downloaded.
@@ -165,6 +193,7 @@ probe that runs them:
 |---|---|
 | `ping`, `dns`, `http` | 1 test |
 | `traceroute` | 2 tests |
+| `dns` with `trace` | 2 tests |
 | `mtr` | 2 tests for up to 4 rounds (`packets`), one more for every 4 rounds beyond: 5 for the largest, 16 |
 
 Against the limit of a target each of them counts as one: what reaches the
@@ -522,8 +551,9 @@ nginx site, with the steps to set them up on a Linux server.
 - **A single API instance.** The database is a local file and the probes
   are connections to one process, so the API cannot be run as several
   instances, and stopping it drops every probe until it is back.
-- **DNS has no DNSSEC record types** (`DNSKEY`, `DS`, `RRSIG`), no custom
-  port and no trace from the root servers.
+- **DNS answers are not validated.** A measurement can ask for the DNSSEC
+  records and reports whether the resolver validated the answer, but the
+  probe checks no signature itself, in a trace either.
 - **HTTP is HTTP/1.1 only**, without HTTP/2 or HTTP/3, custom request
   headers or compressed responses.
 - **Locations are declared by hand** in the locations file. They are not
@@ -583,6 +613,10 @@ cargo run -p pingbb-probe -- mtr one.one.one.one -c 10
 
 ```bash
 cargo run -p pingbb-probe -- dns one.one.one.one -t AAAA -r 1.1.1.1
+```
+
+```bash
+cargo run -p pingbb-probe -- dns one.one.one.one --trace --dnssec
 ```
 
 ```bash

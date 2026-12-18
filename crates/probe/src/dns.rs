@@ -1,4 +1,5 @@
-//! The DNS measurement: one query to one resolver.
+//! The DNS measurement: one query to one resolver, or a trace from the root
+//! servers (see [`crate::dns_trace`]).
 
 use std::collections::HashMap;
 use std::io;
@@ -7,17 +8,19 @@ use std::time::Duration;
 
 use hickory_proto::op::{Edns, Message, MessageType, Query};
 use hickory_proto::rr::{Name, RData, Record, RecordType};
-use pingbb_proto::dns::{DnsFlags, DnsOptions, DnsProtocol, DnsRecord, DnsResult, QueryType};
+use pingbb_proto::dns::{
+    DNS_PORT, DnsFlags, DnsOptions, DnsProtocol, DnsRecord, DnsResult, QueryType,
+};
 use pingbb_proto::measurement::OptionsError;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::time::Instant;
 
 use crate::admission::Admission;
+use crate::dns_trace;
 use crate::measure::{MeasureError, millis};
 use crate::target::{self, TargetPolicy};
 
-const DNS_PORT: u16 = 53;
 /// The UDP answer size we advertise. Answers up to this size cross the
 /// Internet without being fragmented; larger ones come back truncated.
 const UDP_PAYLOAD_SIZE: u16 = 1232;
@@ -42,6 +45,14 @@ pub enum DnsError {
     Malformed(String),
     #[error("the answer contains a private address")]
     PrivateAnswer,
+    #[error("none of the name servers of {0} has an address this probe may ask")]
+    NoServers(String),
+    #[error("the name servers of {0} did not answer: {1}")]
+    ServersFailed(String, Box<DnsError>),
+    #[error("the trace was referred from zone to zone {0} times without reaching an answer")]
+    TooManyReferrals(usize),
+    #[error("the trace did not reach an answer within {0} s")]
+    TraceTimeout(u64),
 }
 
 /// Runs a complete DNS measurement: validate, pick the resolver, ask, report.
@@ -52,6 +63,9 @@ pub async fn measure(
 ) -> Result<DnsResult, MeasureError> {
     options.validate().map_err(OptionsError::from)?;
     let name = query_name(options, policy)?;
+    if options.trace {
+        return dns_trace::measure(options, name, policy, admission).await;
+    }
 
     let (resolver, whose) = match &options.resolver {
         // A resolver the client names is a target like any other.
@@ -63,7 +77,8 @@ pub async fn measure(
         // The probe's own resolver is its host's to load: it is not counted.
         None => (system_resolver()?, Resolver::System),
     };
-    let server = SocketAddr::new(resolver, DNS_PORT);
+    // Only a named resolver can have a port of its own.
+    let server = SocketAddr::new(resolver, options.port.unwrap_or(DNS_PORT));
     Ok(ask(options, name, server, whose, policy).await?)
 }
 
@@ -86,7 +101,12 @@ async fn ask(
     policy: TargetPolicy,
 ) -> Result<DnsResult, DnsError> {
     let timeout = Duration::from_millis(options.timeout_ms);
-    let query = build_query(name.clone(), options.query_type);
+    let query = build_query(
+        name.clone(),
+        options.query_type,
+        Recursion::Desired,
+        options.dnssec,
+    );
     let (response, rtt) = exchange(&query, server, options.protocol, timeout).await?;
 
     // Neither the system resolver's address nor what it knows about the
@@ -104,15 +124,20 @@ async fn ask(
         protocol: options.protocol,
         rtt_ms: millis(rtt),
         rcode: rcode_name(&response),
-        flags: DnsFlags {
-            authoritative: response.metadata.authoritative,
-            truncated: response.metadata.truncation,
-            recursion_available: response.metadata.recursion_available,
-            authentic_data: response.metadata.authentic_data,
-        },
+        flags: flags(&response),
         answers: response.answers.iter().map(record).collect(),
         authority: response.authorities.iter().map(record).collect(),
+        trace: Vec::new(),
     })
+}
+
+pub(crate) fn flags(response: &Message) -> DnsFlags {
+    DnsFlags {
+        authoritative: response.metadata.authoritative,
+        truncated: response.metadata.truncation,
+        recursion_available: response.metadata.recursion_available,
+        authentic_data: response.metadata.authentic_data,
+    }
 }
 
 /// Looks up the hostnames of `addresses` with the system resolver, all at
@@ -133,7 +158,12 @@ async fn reverse_names_from(
     timeout: Duration,
 ) -> HashMap<IpAddr, String> {
     let lookups = addresses.iter().map(|&address| async move {
-        let query = build_query(Name::from(address), QueryType::Ptr);
+        let query = build_query(
+            Name::from(address),
+            QueryType::Ptr,
+            Recursion::Desired,
+            false,
+        );
         let (response, _rtt) = exchange(&query, server, DnsProtocol::Udp, timeout)
             .await
             .ok()?;
@@ -186,10 +216,15 @@ fn record_type(query_type: QueryType) -> RecordType {
         QueryType::Aaaa => RecordType::AAAA,
         QueryType::Caa => RecordType::CAA,
         QueryType::Cname => RecordType::CNAME,
+        QueryType::Dnskey => RecordType::DNSKEY,
+        QueryType::Ds => RecordType::DS,
         QueryType::Https => RecordType::HTTPS,
         QueryType::Mx => RecordType::MX,
         QueryType::Ns => RecordType::NS,
+        QueryType::Nsec => RecordType::NSEC,
+        QueryType::Nsec3param => RecordType::NSEC3PARAM,
         QueryType::Ptr => RecordType::PTR,
+        QueryType::Rrsig => RecordType::RRSIG,
         QueryType::Soa => RecordType::SOA,
         QueryType::Srv => RecordType::SRV,
         QueryType::Svcb => RecordType::SVCB,
@@ -197,21 +232,38 @@ fn record_type(query_type: QueryType) -> RecordType {
     }
 }
 
-/// A recursive query with a random ID.
-fn build_query(name: Name, query_type: QueryType) -> Message {
+/// Whether the server is asked to find the answer or only to say what it
+/// knows itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Recursion {
+    /// What a client asks of its resolver.
+    Desired,
+    /// What a resolver asks of the servers of a zone.
+    NotDesired,
+}
+
+/// A query with a random ID. With `dnssec` it asks for the DNSSEC records
+/// that go with the answer.
+pub(crate) fn build_query(
+    name: Name,
+    query_type: QueryType,
+    recursion: Recursion,
+    dnssec: bool,
+) -> Message {
     let mut query = Message::query();
-    query.metadata.recursion_desired = true;
+    query.metadata.recursion_desired = recursion == Recursion::Desired;
     query.add_query(Query::query(name, record_type(query_type)));
 
     let mut edns = Edns::new();
     edns.set_version(0);
     edns.set_max_payload(UDP_PAYLOAD_SIZE);
+    edns.set_dnssec_ok(dnssec);
     query.set_edns(edns);
     query
 }
 
 /// The first resolver the system is configured with.
-fn system_resolver() -> Result<IpAddr, DnsError> {
+pub(crate) fn system_resolver() -> Result<IpAddr, DnsError> {
     let config = std::fs::read_to_string(RESOLV_CONF).unwrap_or_default();
     parse_resolv_conf(&config)
         .into_iter()
@@ -237,7 +289,7 @@ fn parse_resolv_conf(config: &str) -> Vec<IpAddr> {
 
 /// Sends `query` to `server` and waits for the matching response. Returns it
 /// with the time it took.
-async fn exchange(
+pub(crate) async fn exchange(
     query: &Message,
     server: SocketAddr,
     protocol: DnsProtocol,
@@ -309,11 +361,11 @@ fn decode(bytes: &[u8]) -> Result<Message, DnsError> {
 
 /// The response code by its conventional name. The name comes from the
 /// variant, which follows the IANA mnemonics (`NXDomain`, `ServFail`).
-fn rcode_name(response: &Message) -> String {
+pub(crate) fn rcode_name(response: &Message) -> String {
     format!("{:?}", response.metadata.response_code).to_uppercase()
 }
 
-fn record(record: &Record) -> DnsRecord {
+pub(crate) fn record(record: &Record) -> DnsRecord {
     DnsRecord {
         name: record.name.to_string(),
         record_type: record.record_type().to_string(),
@@ -428,9 +480,10 @@ mod tests {
 
     #[test]
     fn the_query_asks_for_recursion_and_advertises_edns() {
-        let query = build_query(name("ping.bb."), QueryType::Aaaa);
+        let query = build_query(name("ping.bb."), QueryType::Aaaa, Recursion::Desired, false);
 
         assert!(query.metadata.recursion_desired);
+        assert!(!query.edns.as_ref().unwrap().flags().dnssec_ok);
         assert_eq!(query.queries.len(), 1);
         assert_eq!(query.queries[0].query_type(), RecordType::AAAA);
         assert_eq!(query.max_payload(), UDP_PAYLOAD_SIZE);
@@ -491,7 +544,7 @@ nameserver not-an-address
 
     #[test]
     fn response_codes_use_their_conventional_names() {
-        let query = build_query(name("ping.bb."), QueryType::A);
+        let query = build_query(name("ping.bb."), QueryType::A, Recursion::Desired, false);
         let mut response = response_to(&query, Vec::new());
 
         assert_eq!(rcode_name(&response), "NOERROR");
@@ -503,7 +556,7 @@ nameserver not-an-address
 
     #[test]
     fn private_addresses_in_an_answer_are_noticed() {
-        let query = build_query(name("nas.lan."), QueryType::A);
+        let query = build_query(name("nas.lan."), QueryType::A, Recursion::Desired, false);
         let public = response_to(&query, vec![a_record("ping.bb.", [1, 1, 1, 1])]);
         let private = response_to(&query, vec![a_record("nas.lan.", [192, 168, 1, 5])]);
         let private_v6 = response_to(
@@ -547,7 +600,7 @@ nameserver not-an-address
             vec![response_to(query, vec![a_record("ping.bb.", [1, 1, 1, 1])])]
         })
         .await;
-        let query = build_query(name("ping.bb."), QueryType::A);
+        let query = build_query(name("ping.bb."), QueryType::A, Recursion::Desired, false);
 
         let (response, rtt) = exchange(&query, server, DnsProtocol::Udp, TIMEOUT)
             .await
@@ -569,7 +622,7 @@ nameserver not-an-address
             ]
         })
         .await;
-        let query = build_query(name("ping.bb."), QueryType::A);
+        let query = build_query(name("ping.bb."), QueryType::A, Recursion::Desired, false);
 
         let (response, _rtt) = exchange(&query, server, DnsProtocol::Udp, TIMEOUT)
             .await
@@ -588,7 +641,12 @@ nameserver not-an-address
             vec![response]
         })
         .await;
-        let query = build_query(name("nope.ping.bb."), QueryType::A);
+        let query = build_query(
+            name("nope.ping.bb."),
+            QueryType::A,
+            Recursion::Desired,
+            false,
+        );
 
         let (response, _rtt) = exchange(&query, server, DnsProtocol::Udp, TIMEOUT)
             .await
@@ -602,7 +660,7 @@ nameserver not-an-address
     #[tokio::test]
     async fn a_silent_resolver_times_out() {
         let server = udp_resolver(|_query| Vec::new()).await;
-        let query = build_query(name("ping.bb."), QueryType::A);
+        let query = build_query(name("ping.bb."), QueryType::A, Recursion::Desired, false);
 
         let result = exchange(&query, server, DnsProtocol::Udp, Duration::from_millis(100)).await;
 
@@ -618,7 +676,7 @@ nameserver not-an-address
             let (_len, client) = socket.recv_from(&mut buffer).await.unwrap();
             socket.send_to(b"\x00\x01garbage", client).await.unwrap();
         });
-        let query = build_query(name("ping.bb."), QueryType::A);
+        let query = build_query(name("ping.bb."), QueryType::A, Recursion::Desired, false);
 
         let result = exchange(&query, server, DnsProtocol::Udp, TIMEOUT).await;
 
@@ -755,7 +813,7 @@ nameserver not-an-address
             stream.flush().await.unwrap();
             stream.write_all(&packet).await.unwrap();
         });
-        let query = build_query(name("ping.bb."), QueryType::A);
+        let query = build_query(name("ping.bb."), QueryType::A, Recursion::Desired, false);
 
         let (response, _rtt) = exchange(&query, server, DnsProtocol::Tcp, TIMEOUT)
             .await
@@ -772,7 +830,7 @@ nameserver not-an-address
             .unwrap()
             .local_addr()
             .unwrap();
-        let query = build_query(name("ping.bb."), QueryType::A);
+        let query = build_query(name("ping.bb."), QueryType::A, Recursion::Desired, false);
 
         let result = exchange(&query, server, DnsProtocol::Tcp, TIMEOUT).await;
 

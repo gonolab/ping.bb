@@ -17,7 +17,7 @@ clap = { version = "4", features = ["derive"] }
 fastrand = "2"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 getrandom = "0.4"
-hickory-proto = "0.26"
+hickory-proto = { version = "0.26", features = ["dnssec-aws-lc-rs"] }
 http-body-util = "0.1"
 hyper = { version = "1", default-features = false, features = ["client", "http1"] }
 hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }

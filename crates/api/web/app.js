@@ -133,7 +133,7 @@ async function loadLimits() {
     : '';
   quota.title =
     `${whose} can run ${limits.limit} tests per ${span(limits.windowSeconds)}. ` +
-    `One test is one probe running one measurement; a traceroute counts as two, an MTR as two to five.${back}`;
+    `One test is one probe running one measurement; a traceroute or a DNS trace counts as two, an MTR as two to five.${back}`;
   // Where nobody needs a token, one can still be entered for its allowance.
   $('token-button').hidden = false;
 }
@@ -298,10 +298,10 @@ function selectedType() {
 
 function showOptionsFor(type) {
   for (const field of form.querySelectorAll('[data-for]')) {
-    // A field can also depend on the kind of packet a path is traced with.
-    const when = field.dataset.when;
+    // A field can also depend on what another one is set to: 'id=value'.
+    const [other, value] = (field.dataset.when || '').split('=');
     field.hidden = !field.dataset.for.split(' ').includes(type)
-      || (when !== undefined && when !== $('trace-protocol').value);
+      || (other !== '' && $(other).value !== value);
   }
   const [label, placeholder] = TARGET_HINTS[type];
   $('target-label').textContent = label;
@@ -370,8 +370,18 @@ function buildRequest() {
   if (type === 'dns') {
     body.queryType = $('query-type').value;
     body.protocol = $('dns-protocol').value;
+    if ($('dnssec').value) body.dnssec = true;
     const resolver = $('resolver').value.trim();
-    if (resolver) body.resolver = hostOf(resolver);
+    const port = Number($('dns-port').value);
+    if ($('dns-mode').value === 'trace') {
+      body.trace = true;
+    } else if (resolver) {
+      body.resolver = hostOf(resolver);
+      // Only a resolver that is named can listen somewhere else.
+      if (port) body.port = port;
+    } else if (port) {
+      throw new Error('Name the resolver that listens on that port.');
+    }
   } else if ($('ip-version').value) {
     body.ipVersion = $('ip-version').value;
   }
@@ -479,7 +489,9 @@ function urlOf(request) {
 
 function titleOf(request) {
   const name = TYPE_NAMES[request.type] || request.type;
-  if (request.type === 'dns') return `${name} ${request.queryType} ${request.target}`;
+  if (request.type === 'dns') {
+    return `${name} ${request.queryType} ${request.target}${request.trace ? ' · trace' : ''}`;
+  }
   if (request.type === 'http') return `${name} ${request.method} ${urlOf(request)}`;
   return `${name} ${request.target}${packetsOf(request)}`;
 }
@@ -501,9 +513,16 @@ function fillForm(request) {
     $('trace-protocol').value = request.protocol || 'icmp';
     $('trace-port').value = request.port || '';
   }
+  if (request.type === 'dns') {
+    $('query-type').value = request.queryType;
+    $('dns-mode').value = request.trace ? 'trace' : 'resolver';
+    $('dnssec').value = request.dnssec ? 'yes' : '';
+    $('resolver').value = request.resolver || '';
+    $('dns-port').value = request.port || '';
+    $('dns-protocol').value = request.protocol;
+  }
   showOptionsFor(request.type);
   $('target').value = request.type === 'http' ? urlOf(request) : request.target;
-  if (request.type === 'dns') $('query-type').value = request.queryType;
   if (request.type === 'http') $('method').value = request.method;
 }
 
@@ -517,7 +536,7 @@ function drawMeasurement(measurement) {
   } else {
     setBadge($('result-status'), '', `Finished on ${plural(results.length, 'probe')}`);
   }
-  $('cards').classList.toggle('wide', ['traceroute', 'mtr', 'http'].includes(request.type));
+  $('cards').classList.toggle('wide', ['traceroute', 'mtr', 'http'].includes(request.type) || request.trace === true);
   $('raw').textContent = JSON.stringify(measurement, null, 2);
 
   // Only the cards whose report changed are drawn again, so that whatever
@@ -681,6 +700,25 @@ function recordRows(records) {
   );
 }
 
+/// The servers a DNS trace asked on its way from the root, one per row: the
+/// zone each was asked for and where it sent the probe next.
+function traceTable(steps) {
+  const rows = steps.map((step, index) => {
+    const next = steps[index + 1];
+    let said;
+    if (next) said = `ask the servers of ${next.zone}`;
+    else if (step.rcode !== 'NOERROR') said = step.rcode;
+    else said = plural(step.answers.length, 'answer');
+    return el('tr', null,
+      el('td', { text: step.zone }),
+      el('td', { class: 'wrap', text: hostLabel(step.server, step.serverName) }),
+      el('td', { class: 'num', text: ms(step.rttMs) }),
+      el('td', { class: next ? 'wrap dim' : 'wrap', text: said }),
+    );
+  });
+  return table([['Zone'], ['Server asked'], ['Time', 'num'], ['It said']], rows);
+}
+
 function drawDns(result, card, badge) {
   if (result.rcode !== 'NOERROR') setBadge(badge, 'bad', result.rcode);
   else if (result.answers.length) setBadge(badge, 'good', result.rcode);
@@ -696,6 +734,7 @@ function drawDns(result, card, badge) {
     headline(ms(result.rttMs), plural(result.answers.length, 'answer')),
     el('p', { class: 'note', text: [`${resolver} over ${result.protocol.toUpperCase()}`, ...flags].join(' · ') }),
   );
+  if (result.trace?.length) card.append(traceTable(result.trace));
 
   const headers = [['Name'], ['TTL', 'num'], ['Type'], ['Value']];
   if (result.answers.length) card.append(table(headers, recordRows(result.answers)));
@@ -814,7 +853,9 @@ function start() {
   for (const radio of form.elements.type) {
     radio.addEventListener('change', () => showOptionsFor(selectedType()));
   }
-  $('trace-protocol').addEventListener('change', () => showOptionsFor(selectedType()));
+  for (const id of ['trace-protocol', 'dns-mode']) {
+    $(id).addEventListener('change', () => showOptionsFor(selectedType()));
+  }
   showOptionsFor(selectedType());
   renderChips();
   form.addEventListener('submit', submit);
