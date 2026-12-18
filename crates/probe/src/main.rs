@@ -302,6 +302,19 @@ fn parse_method(method: &str) -> Result<HttpMethod, String> {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
     let command = Cli::parse().command;
+    if !matches!(command, Command::Run(_)) {
+        // Rust ignores SIGPIPE, which turns `pingbb-probe ... | head` into a
+        // panic on the first line nobody reads. A command that prints one
+        // result should end quietly there, like any other filter. The agent
+        // keeps the default: its output is a log, and losing the reader of
+        // a log is no reason to stop measuring.
+        //
+        // SAFETY: this only resets a signal to its default action, before
+        // anything else in the process could depend on it.
+        unsafe {
+            libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+        }
+    }
     match command {
         Command::Run(args) => run_agent(args).await,
         Command::Ping(args) => run_ping(args).await,
