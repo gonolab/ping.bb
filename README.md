@@ -184,6 +184,14 @@ target is about the same, and the rest goes to the routers on the way.
   cannot aim more than that at one target. The target is the host a
   measurement sends traffic to; for a DNS measurement that names a
   `resolver`, it is the resolver.
+- A name is counted as the domain it was registered under: `a.example.com`
+  and `b.example.com` are both `example.com`, and `www.example.co.uk` is
+  `example.co.uk`. Otherwise a caller could get around the limit with names
+  made up on the spot, which all end up at the same name servers. Where a
+  registered domain starts is read off the
+  [Public Suffix List](https://publicsuffix.org/), which is compiled in; it
+  also knows the services that give their users names, so `alice.github.io`
+  and `bob.github.io` are two targets. An address is a target of its own.
 - Each probe also refuses to measure one address more than 30 times a
   minute, whatever the API asks. Only the probe sees the address behind a
   name, so this is where many names for one address are caught.

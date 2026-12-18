@@ -11,7 +11,7 @@
       <p>Probes do not scan ports, do not log in anywhere and do not send anything a visitor could not. They refuse to measure private addresses.</p>
 
       <h2>How much of it there can be</h2>
-      <p>All callers together can aim {{target_limit}} tests a minute at one target, and each probe measures any one address at most {{probe_limit}} times a minute, whoever asks. If you see more than that from one probe, the service is at fault, and the operator will want to know.</p>
+      <p>All callers together can aim {{target_limit}} tests a minute at one target, where a domain and all the names under it are one target, and each probe measures any one address at most {{probe_limit}} times a minute, whoever asks. If you see more than that from one probe, the service is at fault, and the operator will want to know.</p>
 
       <h2>Having it stopped</h2>
       <p>Say which hostnames, addresses or networks must not be measured. They are put on a list that the service checks before it accepts a measurement and that every probe checks before it sends a packet. A hostname on the list covers every name under it.</p>

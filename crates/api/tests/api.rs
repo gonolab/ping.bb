@@ -1407,16 +1407,19 @@ async fn a_target_is_limited_over_all_callers_together() {
     assert_eq!(body["error"]["type"], "target_rate_limited");
     assert_eq!(
         body["error"]["message"],
-        "ping.bb is being measured too often: one target gets at most 2 tests per minute, from \
-         everyone together; try again in 30 seconds"
+        "ping.bb is being measured too often: a domain and all the names under it get at most 2 \
+         tests per minute, from everyone together; try again in 30 seconds"
     );
     assert_eq!(number(&headers, "retry-after"), Some(30));
     // It cost that caller nothing.
     assert_eq!(number(&headers, "ratelimit-remaining"), Some(100));
 
-    // Another spelling, or another kind of measurement, is the same target.
+    // Another spelling, another kind of measurement or a name made up
+    // under the same domain is the same target.
     for body in [
         json!({ "type": "ping", "target": "PING.BB." }),
+        json!({ "type": "ping", "target": "x7f3a.cdn.ping.bb" }),
+        json!({ "type": "dns", "target": "nothing-here.ping.bb" }),
         json!({ "type": "http", "target": "ping.bb" }),
         json!({ "type": "dns", "target": "example.com", "resolver": "ping.bb" }),
     ] {
@@ -1428,6 +1431,20 @@ async fn a_target_is_limited_over_all_callers_together() {
     let other = json!({ "type": "ping", "target": "example.com" });
     let (status, _headers, _body) = api.create_from("192.0.2.3", other).await;
     assert_eq!(status, StatusCode::ACCEPTED);
+
+    // An address is a target of its own, and is told so.
+    let address = || json!({ "type": "ping", "target": "192.0.2.80" });
+    for caller in ["192.0.2.4", "192.0.2.5"] {
+        let (status, _headers, _body) = api.create_from(caller, address()).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+    }
+    let (status, _headers, body) = api.create_from("192.0.2.6", address()).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    let message = body["error"]["message"].as_str().unwrap();
+    assert!(
+        message.starts_with("192.0.2.80 is being measured too often: one target gets at most 2"),
+        "{message}"
+    );
 }
 
 #[tokio::test]

@@ -1,5 +1,6 @@
 //! Errors as the HTTP API reports them.
 
+use std::net::IpAddr;
 use std::time::Duration;
 
 use axum::Json;
@@ -80,10 +81,15 @@ fn describe(refusal: &Refusal) -> (&'static str, String, Option<Duration>) {
             ..
         } => {
             let (limit, per) = (rate.tests, period(rate.per));
+            // A name is counted together with every name under its domain.
+            let counted = match target.parse::<IpAddr>() {
+                Ok(_) => "one target gets",
+                Err(_) => "a domain and all the names under it get",
+            };
             let message = match shortfall.retry_after {
                 Some(after) => format!(
-                    "{target} is being measured too often: one target gets at most {limit} \
-                     tests per {per}, from everyone together; try again in {}",
+                    "{target} is being measured too often: {counted} at most {limit} tests \
+                     per {per}, from everyone together; try again in {}",
                     wait(after)
                 ),
                 None => format!(

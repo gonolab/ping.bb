@@ -16,6 +16,9 @@
 //!   target. This is what keeps the probes from being turned into a flood
 //!   against somebody: without it, many callers, or one caller with many
 //!   addresses, could each stay within their own allowance and still do it.
+//!   A name counts as the domain it was registered under, see
+//!   [`target_key`]: the names under a domain are its owner's to make up,
+//!   and anyone can make up as many as they like in a request.
 //!
 //! A measurement that breaks either limit is refused as a whole and costs
 //! nothing.
@@ -99,6 +102,7 @@ pub enum Refusal {
     Caller { quota: Quota, shortfall: Shortfall },
     /// The target has been measured too much, by anyone.
     Target {
+        /// What the limit was counted against; see [`target_key`].
         target: String,
         rate: Rate,
         shortfall: Shortfall,
@@ -106,6 +110,28 @@ pub enum Refusal {
     },
     /// Too many callers or targets are being kept track of.
     Overloaded,
+}
+
+/// What the limit of a target is counted against, given where a
+/// measurement sends its traffic
+/// ([`pingbb_proto::measurement::MeasurementRequest::aim`]).
+///
+/// An address stands for itself. A name stands for its registered domain,
+/// the part somebody pays for: `a.example.com` and `b.example.com` are both
+/// `example.com`, and `www.example.co.uk` is `example.co.uk`. Every name
+/// under a domain usually leads to the same servers, the domain's name
+/// servers at the very least, so counting each on its own would let a
+/// caller get around the limit by inventing names.
+///
+/// Where a registered domain starts is read off the Public Suffix List,
+/// which also knows the services that hand out names to their users:
+/// `alice.github.io` and `bob.github.io` are two targets. A name the list
+/// has nothing to say about, such as `localhost`, stands for itself.
+pub fn target_key(aim: &str) -> &str {
+    if aim.parse::<IpAddr>().is_ok() {
+        return aim;
+    }
+    psl::domain_str(aim).unwrap_or(aim)
 }
 
 /// What a measurement takes from the two limits, in tests.
@@ -182,7 +208,7 @@ impl Limiter {
             return Err(Refusal::Caller { quota, shortfall });
         }
 
-        let target = target.to_owned();
+        let target = target_key(target).to_owned();
         if let Err(shortfall) = self.targets.check(&target, cost.target, now) {
             return Err(Refusal::Target {
                 target,
@@ -396,6 +422,58 @@ mod tests {
         limiter.set_client_limits(HashMap::new());
         let quota = limiter.quota(&client("monitoring"), now);
         assert_eq!((quota.rate, quota.remaining), (Rate::per_hour(20), 0));
+    }
+
+    #[test]
+    fn a_name_is_counted_as_the_domain_it_was_registered_under() {
+        for (aim, key) in [
+            ("example.com", "example.com"),
+            ("www.example.com", "example.com"),
+            ("a.b.c.example.com", "example.com"),
+            ("www.example.co.uk", "example.co.uk"),
+            // Services that hand out names to their users.
+            ("alice.github.io", "alice.github.io"),
+            ("www.alice.github.io", "alice.github.io"),
+            // Nothing is registered under these.
+            ("localhost", "localhost"),
+            ("co.uk", "co.uk"),
+            ("com", "com"),
+            // A suffix the list does not know is taken to be one label.
+            ("db.corp.internal", "corp.internal"),
+            ("192.0.2.1", "192.0.2.1"),
+            ("2001:db8::1", "2001:db8::1"),
+        ] {
+            assert_eq!(target_key(aim), key, "{aim}");
+        }
+    }
+
+    #[test]
+    fn made_up_names_under_one_domain_share_its_limit() {
+        let now = Instant::now();
+        let mut limiter = Limiter::new(limits());
+
+        // Twelve callers, twelve names nobody has seen before.
+        for index in 0..12 {
+            let caller = address(&format!("192.0.2.{index}"));
+            let target = format!("x{index}.victim.example.com");
+            limiter.admit(&caller, &target, 1, now).unwrap();
+        }
+
+        let refusal = limiter
+            .admit(&address("192.0.2.200"), "another.example.com", 1, now)
+            .unwrap_err();
+        let Refusal::Target { target, .. } = refusal else {
+            panic!("expected the target's limit, got {refusal:?}");
+        };
+        assert_eq!(target, "example.com");
+        // Its neighbor under the same suffix is somebody else.
+        assert!(
+            limiter
+                .admit(&address("192.0.2.200"), "www.example.org", 1, now)
+                .is_ok()
+        );
+        // One entry for all of the names, and one for the neighbor.
+        assert_eq!(limiter.targets.len(), 2);
     }
 
     #[test]
