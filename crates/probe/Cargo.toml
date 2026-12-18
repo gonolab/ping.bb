@@ -30,4 +30,6 @@ webpki-roots.workspace = true
 x509-parser.workspace = true
 
 [dev-dependencies]
+# A server to test the HTTP/2 client against.
+hyper = { workspace = true, features = ["server"] }
 rcgen.workspace = true

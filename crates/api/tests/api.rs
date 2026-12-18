@@ -453,6 +453,9 @@ async fn invalid_requests_are_rejected_before_reaching_a_probe() {
         json!({ "type": "http", "target": "ping.bb", "protocol": "ftp" }),
         json!({ "type": "http", "target": "ping.bb", "port": 0 }),
         json!({ "type": "http", "target": "ping.bb", "port": 70000 }),
+        json!({ "type": "http", "target": "ping.bb", "httpVersion": "3" }),
+        // HTTP/2 needs TLS to be agreed on.
+        json!({ "type": "http", "target": "ping.bb", "protocol": "http", "httpVersion": "2" }),
         // The SSH port: not something to send HTTP requests to.
         json!({ "type": "http", "target": "ping.bb", "port": 22 }),
         json!({ "type": "http", "target": "ping.bb", "path": "/a b" }),
@@ -883,6 +886,7 @@ async fn an_http_request_travels_to_a_probe_and_its_response_back() {
     assert_eq!(measure["request"]["protocol"], "https");
     assert_eq!(measure["request"]["method"], "GET");
     assert_eq!(measure["request"]["path"], "/status");
+    assert_eq!(measure["request"]["httpVersion"], "auto");
     assert_eq!(measure["request"]["timeoutMs"], 10000);
 
     let result = json!({

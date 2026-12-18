@@ -60,7 +60,7 @@ token (see "Rate limits").
 | `traceroute` | `maxHops` (30, the maximum), `queries` per hop (3, at most 5), `timeoutMs` per hop (1000, at most 1500), `protocol` (`icmp`; also `udp`, `tcp`), `port` (with `tcp` only: 80), `ipVersion` | One entry per hop with who answered each packet (address and, where a reverse lookup finds one, hostname) and how fast, and `reached`: whether the target itself answered. |
 | `mtr` | `packets` per hop (3, at most 16), `maxHops` (30, the maximum), `timeoutMs` per round (1000, at most 1500), `protocol` and `port` as for a traceroute, `ipVersion` | One entry per hop with who answered, loss and round-trip statistics, and the round-trip time of every packet, and `reached`. |
 | `dns` | `queryType` (`A`; also `AAAA`, `CAA`, `CNAME`, `DNSKEY`, `DS`, `HTTPS`, `MX`, `NS`, `NSEC`, `NSEC3PARAM`, `PTR`, `RRSIG`, `SOA`, `SRV`, `SVCB`, `TXT`), `resolver` (hostname or IP; the probe's system resolver if left out), `port` (of a named resolver: 53), `protocol` (`udp` or `tcp`), `dnssec` (`false`), `trace` (`false`), `timeoutMs` (3000, at most 5000), `ipVersion` | The response code, header flags, the answer and authority records, and how long the resolver took; for a trace also every server asked on the way. |
-| `http` | `protocol` (`https` or `http`), `port` (the protocol's own), `method` (`HEAD`; also `GET`, `OPTIONS`), `path` (`/`, may carry a query), `host` (the name to ask the server for, if not the target; ports of services that are not HTTP, such as 22 and 25, are refused), `timeoutMs` (10000, at most 15000), `ipVersion` | The status, headers, the start of the body, the TLS version, cipher suite and certificate, and how long resolving, connecting, the TLS handshake, the first byte and the download took. |
+| `http` | `protocol` (`https` or `http`), `port` (the protocol's own), `method` (`HEAD`; also `GET`, `OPTIONS`), `path` (`/`, may carry a query), `httpVersion` (`auto`; also `1.1`, `2`), `host` (the name to ask the server for, if not the target; ports of services that are not HTTP, such as 22 and 25, are refused), `timeoutMs` (10000, at most 15000), `ipVersion` | The status, the HTTP version, headers, the start of the body, the TLS version, cipher suite, negotiated protocol and certificate, and how long resolving, connecting, the TLS handshake, the first byte and the download took. |
 
 Traceroute and MTR send ICMP echo requests unless `protocol` says otherwise,
 which is worth trying when a path looks cut off: a firewall that drops echo
@@ -114,7 +114,12 @@ broken or slow.
   like a target: a private address is never asked, and neither is one on
   the blocklist.
 
-An HTTP measurement makes one HTTP/1.1 request without a body. Redirects are
+An HTTP measurement makes one request without a body. Over `https` it is
+made in HTTP/2 if the server prefers that and in HTTP/1.1 otherwise, as a
+browser decides it; `httpVersion` settles it beforehand, and with `2` a
+server that does not speak HTTP/2 fails the measurement. Over plain `http`
+the request is always HTTP/1.1. `httpVersion` in the result says what was
+spoken, and `tls.alpn` what the handshake agreed on. Redirects are
 reported, not followed, and at most 8 KiB of the response body is downloaded.
 A certificate that does not verify does not fail the measurement: the request
 is still made, and `tls.verified` and `tls.error` say what was wrong. With
@@ -554,8 +559,8 @@ nginx site, with the steps to set them up on a Linux server.
 - **DNS answers are not validated.** A measurement can ask for the DNSSEC
   records and reports whether the resolver validated the answer, but the
   probe checks no signature itself, in a trace either.
-- **HTTP is HTTP/1.1 only**, without HTTP/2 or HTTP/3, custom request
-  headers or compressed responses.
+- **HTTP has no HTTP/3**, no custom request headers and no compressed
+  responses.
 - **Locations are declared by hand** in the locations file. They are not
   looked up from a probe's address, which opening probes to the public will
   need.
@@ -621,6 +626,10 @@ cargo run -p pingbb-probe -- dns one.one.one.one --trace --dnssec
 
 ```bash
 cargo run -p pingbb-probe -- http https://one.one.one.one/ -X GET
+```
+
+```bash
+cargo run -p pingbb-probe -- http https://one.one.one.one/ --http1.1
 ```
 
 Run any of them with `--help` for all options.

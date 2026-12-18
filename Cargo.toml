@@ -19,7 +19,7 @@ futures-util = { version = "0.3", default-features = false, features = ["sink", 
 getrandom = "0.4"
 hickory-proto = { version = "0.26", features = ["dnssec-aws-lc-rs"] }
 http-body-util = "0.1"
-hyper = { version = "1", default-features = false, features = ["client", "http1"] }
+hyper = { version = "1", default-features = false, features = ["client", "http1", "http2"] }
 hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
 libc = "0.2"
 # The Public Suffix List, compiled in: it says where a registered domain

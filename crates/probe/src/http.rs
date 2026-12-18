@@ -1,4 +1,5 @@
-//! The HTTP measurement: one HTTP/1.1 request, timed stage by stage.
+//! The HTTP measurement: one request in HTTP/1.1 or HTTP/2, timed stage by
+//! stage.
 //!
 //! The connection is made by hand rather than through a ready-made client,
 //! so that each stage can be timed, the request goes to exactly the address
@@ -14,10 +15,10 @@ use http_body_util::{BodyExt, Empty};
 use hyper::body::Bytes;
 use hyper::header::{ACCEPT, CONNECTION, HOST, USER_AGENT};
 use hyper::{Request, Version};
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioExecutor, TokioIo};
 use pingbb_proto::http::{
     CertificateInfo, HttpHeader, HttpMethod, HttpOptions, HttpProtocol, HttpResult, HttpTimings,
-    MAX_BODY_BYTES, MAX_HEADER_BYTES, TlsInfo,
+    HttpVersion, MAX_BODY_BYTES, MAX_HEADER_BYTES, TlsInfo,
 };
 use pingbb_proto::measurement::OptionsError;
 use rustls::client::WebPkiServerVerifier;
@@ -25,7 +26,8 @@ use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, Server
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{
-    ClientConfig, DigitallySignedStruct, ProtocolVersion, RootCertStore, SignatureScheme,
+    AlertDescription, ClientConfig, DigitallySignedStruct, ProtocolVersion, RootCertStore,
+    SignatureScheme,
 };
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -84,6 +86,8 @@ pub enum HttpError {
     TlsSetup(String),
     #[error("TLS handshake failed: {0}")]
     Handshake(#[source] io::Error),
+    #[error("the server does not speak HTTP/2")]
+    NoHttp2,
     #[error("the request could not be built: {0}")]
     Request(#[from] hyper::http::Error),
     #[error("the HTTP exchange failed: {0}")]
@@ -176,6 +180,17 @@ struct Fetch<'a> {
     deadline: Deadline,
 }
 
+/// The names the two versions of HTTP go by in a TLS handshake.
+const ALPN_HTTP1: &[u8] = b"http/1.1";
+const ALPN_HTTP2: &[u8] = b"h2";
+
+/// The version of HTTP a connection is used with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Wire {
+    Http1,
+    Http2,
+}
+
 /// What came back over the connection, before it is put into a result.
 struct Exchanged {
     status: u16,
@@ -202,17 +217,20 @@ impl Fetch<'_> {
         let _ = tcp.set_nodelay(true);
         let tcp_time = connecting.elapsed();
 
-        let request = build_request(options, self.user_agent)?;
         let (exchanged, tls, tls_time) = match options.protocol {
             HttpProtocol::Http => {
-                let exchanged = exchange(tcp, request, options.method, deadline).await?;
+                // Without TLS there is no asking the server what it speaks.
+                let request = build_request(options, self.user_agent, Wire::Http1)?;
+                let exchanged =
+                    exchange(tcp, request, options.method, deadline, Wire::Http1).await?;
                 (exchanged, None, None)
             }
             HttpProtocol::Https => {
                 let handshaking = Instant::now();
-                let (stream, info) = self.handshake(tcp).await?;
+                let (stream, info, wire) = self.handshake(tcp).await?;
                 let tls_time = handshaking.elapsed();
-                let exchanged = exchange(stream, request, options.method, deadline).await?;
+                let request = build_request(options, self.user_agent, wire)?;
+                let exchanged = exchange(stream, request, options.method, deadline, wire).await?;
                 (exchanged, Some(info), Some(tls_time))
             }
         };
@@ -239,13 +257,14 @@ impl Fetch<'_> {
         })
     }
 
-    /// Does the TLS handshake and describes what it settled on. A certificate
-    /// that does not verify is noted, not refused: the request carries
-    /// nothing secret, and what such a server answers is worth reporting.
+    /// Does the TLS handshake and describes what it settled on, the version
+    /// of HTTP included. A certificate that does not verify is noted, not
+    /// refused: the request carries nothing secret, and what such a server
+    /// answers is worth reporting.
     async fn handshake(
         &self,
         tcp: TcpStream,
-    ) -> Result<(TlsStream<TcpStream>, TlsInfo), HttpError> {
+    ) -> Result<(TlsStream<TcpStream>, TlsInfo, Wire), HttpError> {
         let host = self.options.effective_host();
         let name = ServerName::try_from(host.to_owned())
             .map_err(|_| HttpError::ServerName(host.to_owned()))?;
@@ -261,16 +280,40 @@ impl Fetch<'_> {
             .dangerous()
             .with_custom_certificate_verifier(Arc::clone(&verifier) as Arc<dyn ServerCertVerifier>)
             .with_no_client_auth();
-        config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        // In the order of preference: the server picks the first it speaks.
+        let version = self.options.http_version;
+        config.alpn_protocols = match version {
+            HttpVersion::Auto => vec![ALPN_HTTP2.to_vec(), ALPN_HTTP1.to_vec()],
+            HttpVersion::Http1 => vec![ALPN_HTTP1.to_vec()],
+            HttpVersion::Http2 => vec![ALPN_HTTP2.to_vec()],
+        };
 
         let connecting = TlsConnector::from(Arc::new(config)).connect(name, tcp);
         let stream = self
             .deadline
             .stage("in the TLS handshake", connecting)
             .await?
-            .map_err(HttpError::Handshake)?;
+            .map_err(|error| {
+                // Offered nothing but HTTP/2, a server that does not speak
+                // it may end the handshake over that.
+                if version == HttpVersion::Http2 && refuses_every_protocol(&error) {
+                    HttpError::NoHttp2
+                } else {
+                    HttpError::Handshake(error)
+                }
+            })?;
 
         let (_tcp, session) = stream.get_ref();
+        let alpn = session.alpn_protocol();
+        // A server that names no protocol speaks HTTP/1.1, as all did
+        // before there was a choice.
+        let wire = if alpn == Some(ALPN_HTTP2) {
+            Wire::Http2
+        } else if version == HttpVersion::Http2 {
+            return Err(HttpError::NoHttp2);
+        } else {
+            Wire::Http1
+        };
         let failure = verifier.failure();
         let info = TlsInfo {
             version: session
@@ -281,6 +324,7 @@ impl Fetch<'_> {
                 .negotiated_cipher_suite()
                 .map(|suite| format!("{:?}", suite.suite()))
                 .unwrap_or_default(),
+            alpn: alpn.map(|protocol| String::from_utf8_lossy(protocol).into_owned()),
             verified: failure.is_none(),
             error: failure,
             certificate: session
@@ -288,23 +332,45 @@ impl Fetch<'_> {
                 .and_then(|chain| chain.first())
                 .and_then(|certificate| certificate_info(certificate)),
         };
-        Ok((stream, info))
+        Ok((stream, info, wire))
     }
+}
+
+/// Whether a handshake failed because the server speaks none of the
+/// protocols it was offered.
+fn refuses_every_protocol(error: &io::Error) -> bool {
+    let cause = error
+        .get_ref()
+        .and_then(|cause| cause.downcast_ref::<rustls::Error>());
+    matches!(
+        cause,
+        Some(rustls::Error::AlertReceived(
+            AlertDescription::NoApplicationProtocol
+        ))
+    )
 }
 
 fn build_request(
     options: &HttpOptions,
     user_agent: &str,
+    wire: Wire,
 ) -> Result<Request<Empty<Bytes>>, hyper::http::Error> {
-    Request::builder()
+    let request = Request::builder()
         .method(options.method.as_str())
-        .uri(options.path.as_str())
-        .header(HOST, host_header(options))
         .header(USER_AGENT, user_agent)
-        .header(ACCEPT, "*/*")
-        // One request per connection: nothing is kept alive.
-        .header(CONNECTION, "close")
-        .body(Empty::new())
+        .header(ACCEPT, "*/*");
+    let request = match wire {
+        Wire::Http1 => request
+            .uri(options.path.as_str())
+            .header(HOST, host_header(options))
+            // One request per connection: nothing is kept alive.
+            .header(CONNECTION, "close"),
+        // HTTP/2 has the name asked for in the request's address instead of
+        // a header, and no header about the connection, which the client
+        // simply closes.
+        Wire::Http2 => request.uri(url(options)),
+    };
+    request.body(Empty::new())
 }
 
 /// The value of the `Host` header: the name the server is asked for, with the
@@ -340,26 +406,47 @@ async fn exchange<S>(
     request: Request<Empty<Bytes>>,
     method: HttpMethod,
     deadline: Deadline,
+    wire: Wire,
 ) -> Result<Exchanged, HttpError>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let requesting = Instant::now();
-    let (mut sender, connection) = deadline
-        .stage(
-            "sending the request",
-            hyper::client::conn::http1::Builder::new()
-                .max_buf_size(MAX_RESPONSE_HEAD_BYTES)
-                .handshake(TokioIo::new(stream)),
-        )
-        .await??;
+    let stream = TokioIo::new(stream);
     // hyper drives the connection from a task of its own. It is stopped when
     // this function returns, however it returns.
-    let driver = AbortOnDrop(tokio::spawn(connection));
-
-    let response = deadline
-        .stage("waiting for the response", sender.send_request(request))
-        .await??;
+    let (driver, response) = match wire {
+        Wire::Http1 => {
+            let (mut sender, connection) = deadline
+                .stage(
+                    "sending the request",
+                    hyper::client::conn::http1::Builder::new()
+                        .max_buf_size(MAX_RESPONSE_HEAD_BYTES)
+                        .handshake(stream),
+                )
+                .await??;
+            let driver = AbortOnDrop(tokio::spawn(connection));
+            let response = deadline
+                .stage("waiting for the response", sender.send_request(request))
+                .await??;
+            (driver, response)
+        }
+        Wire::Http2 => {
+            let (mut sender, connection) = deadline
+                .stage(
+                    "sending the request",
+                    hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+                        .max_header_list_size(MAX_RESPONSE_HEAD_BYTES as u32)
+                        .handshake(stream),
+                )
+                .await??;
+            let driver = AbortOnDrop(tokio::spawn(connection));
+            let response = deadline
+                .stage("waiting for the response", sender.send_request(request))
+                .await??;
+            (driver, response)
+        }
+    };
     let first_byte = requesting.elapsed();
 
     let (headers, headers_truncated) = reported_headers(response.headers());
@@ -457,6 +544,7 @@ fn version_name(version: Version) -> String {
     match version {
         Version::HTTP_10 => "1.0".to_owned(),
         Version::HTTP_11 => "1.1".to_owned(),
+        Version::HTTP_2 => "2".to_owned(),
         other => format!("{other:?}"),
     }
 }
@@ -634,9 +722,15 @@ fn rfc3339(timestamp: i64) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::convert::Infallible;
+
+    use http_body_util::Full;
+    use hyper::Response;
+    use hyper::body::Incoming;
+    use hyper::service::service_fn;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
-    use tokio::sync::oneshot;
+    use tokio::sync::{mpsc, oneshot};
 
     use super::*;
     use crate::tls::testing::{self, TestIdentity};
@@ -1051,6 +1145,171 @@ mod tests {
         let result = fetch(&options, server).await;
 
         assert!(matches!(result, Err(HttpError::Handshake(_))), "{result:?}");
+    }
+
+    /// An HTTPS server that speaks `protocols` and answers every HTTP/2
+    /// request with `body`. The returned channel yields the head of each
+    /// request it received.
+    async fn http2_server(
+        identity: &TestIdentity,
+        protocols: &[&[u8]],
+        body: Vec<u8>,
+    ) -> (
+        SocketAddr,
+        mpsc::UnboundedReceiver<hyper::http::request::Parts>,
+    ) {
+        let acceptor = identity.acceptor_speaking(protocols);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (sender, received) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            let (tcp, _client) = listener.accept().await.unwrap();
+            // A client that was refused its protocol never gets this far.
+            let Ok(stream) = acceptor.accept(tcp).await else {
+                return;
+            };
+            let answer = service_fn(move |request: Request<Incoming>| {
+                let _ = sender.send(request.into_parts().0);
+                let response = Response::builder()
+                    .header("content-type", "text/plain")
+                    .header("x-served-by", "test")
+                    .body(Full::new(Bytes::from(body.clone())))
+                    .unwrap();
+                async move { Ok::<_, Infallible>(response) }
+            });
+            let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                .serve_connection(TokioIo::new(stream), answer)
+                .await;
+        });
+        (address, received)
+    }
+
+    #[tokio::test]
+    async fn a_server_that_prefers_http2_is_spoken_to_in_http2() {
+        let identity = testing::self_signed(&["localhost"]);
+        let (server, mut requests) =
+            http2_server(&identity, &[ALPN_HTTP2, ALPN_HTTP1], b"hello".to_vec()).await;
+        let mut options = options(HttpProtocol::Https, HttpMethod::Get, server);
+        options.path = "/status?full=1".to_owned();
+
+        let result = fetch_with(&options, server, identity.roots.clone(), TIMEOUT_MS)
+            .await
+            .unwrap();
+
+        assert_eq!(result.status, 200);
+        assert_eq!(result.http_version, "2");
+        assert_eq!(result.body, "hello");
+        assert!(!result.body_truncated);
+        assert_eq!(header(&result, "x-served-by"), ["test"]);
+        let tls = result.tls.unwrap();
+        assert_eq!(tls.alpn.as_deref(), Some("h2"));
+        assert!(tls.verified);
+
+        // The name asked for travels in the request's address, and nothing
+        // is said about the connection.
+        let request = requests.recv().await.unwrap();
+        assert_eq!(request.method, "GET");
+        assert_eq!(request.uri.scheme_str(), Some("https"));
+        let authority = format!("localhost:{}", server.port());
+        assert_eq!(request.uri.authority().unwrap().as_str(), authority);
+        assert_eq!(
+            request.uri.path_and_query().unwrap().as_str(),
+            "/status?full=1"
+        );
+        assert_eq!(request.headers[USER_AGENT], USER_AGENT_VALUE);
+        assert!(!request.headers.contains_key(CONNECTION));
+        assert!(!request.headers.contains_key(HOST));
+    }
+
+    #[tokio::test]
+    async fn a_long_body_is_cut_off_in_http2_as_well() {
+        let identity = testing::self_signed(&["localhost"]);
+        let body = vec![b'x'; MAX_BODY_BYTES * 4];
+        let (server, _requests) = http2_server(&identity, &[ALPN_HTTP2], body).await;
+        let mut options = options(HttpProtocol::Https, HttpMethod::Get, server);
+        options.http_version = HttpVersion::Http2;
+
+        let result = fetch_with(&options, server, identity.roots.clone(), TIMEOUT_MS)
+            .await
+            .unwrap();
+
+        assert_eq!(result.http_version, "2");
+        assert_eq!(result.body.len(), MAX_BODY_BYTES);
+        assert!(result.body_truncated);
+    }
+
+    #[tokio::test]
+    async fn http1_can_be_asked_for_of_a_server_that_prefers_http2() {
+        let identity = testing::self_signed(&["localhost"]);
+        // The server speaks both; this side offers only the one.
+        let acceptor = identity.acceptor_speaking(&[ALPN_HTTP2, ALPN_HTTP1]);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (tcp, _client) = listener.accept().await.unwrap();
+            let stream = acceptor.accept(tcp).await.unwrap();
+            serve_once(stream, b"HTTP/1.1 204 No Content\r\n\r\n".to_vec()).await;
+        });
+        let mut options = options(HttpProtocol::Https, HttpMethod::Head, server);
+        options.http_version = HttpVersion::Http1;
+
+        let result = fetch_with(&options, server, identity.roots.clone(), TIMEOUT_MS)
+            .await
+            .unwrap();
+
+        assert_eq!(result.status, 204);
+        assert_eq!(result.http_version, "1.1");
+        assert_eq!(result.tls.unwrap().alpn.as_deref(), Some("http/1.1"));
+    }
+
+    #[tokio::test]
+    async fn a_server_without_http2_fails_a_measurement_that_asks_for_it() {
+        let identity = testing::self_signed(&["localhost"]);
+
+        // One that says so in the handshake, and one from before servers
+        // named their protocol at all.
+        for protocols in [&[ALPN_HTTP1][..], &[][..]] {
+            let (server, _requests) = http2_server(&identity, protocols, Vec::new()).await;
+            let mut options = options(HttpProtocol::Https, HttpMethod::Head, server);
+            options.http_version = HttpVersion::Http2;
+
+            let result = fetch_with(&options, server, identity.roots.clone(), TIMEOUT_MS).await;
+
+            assert!(matches!(result, Err(HttpError::NoHttp2)), "{result:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_server_that_names_no_protocol_is_spoken_to_in_http1() {
+        let identity = testing::self_signed(&["localhost"]);
+        let (server, _request) =
+            https_server(&identity, "HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n").await;
+        let options = options(HttpProtocol::Https, HttpMethod::Head, server);
+        assert_eq!(options.http_version, HttpVersion::Auto);
+
+        let result = fetch_with(&options, server, identity.roots.clone(), TIMEOUT_MS)
+            .await
+            .unwrap();
+
+        assert_eq!(result.http_version, "1.1");
+        assert_eq!(result.tls.unwrap().alpn, None);
+    }
+
+    #[test]
+    fn an_http2_request_carries_the_name_in_its_address() {
+        let mut options = HttpOptions::new("ping.bb");
+        options.path = "/a?b=1".to_owned();
+        options.host = Some("other.example".to_owned());
+
+        let request = build_request(&options, "agent", Wire::Http2).unwrap();
+        assert_eq!(request.uri().to_string(), "https://other.example/a?b=1");
+        assert!(request.headers().get(HOST).is_none());
+        assert!(request.headers().get(CONNECTION).is_none());
+
+        let request = build_request(&options, "agent", Wire::Http1).unwrap();
+        assert_eq!(request.uri().to_string(), "/a?b=1");
+        assert_eq!(request.headers()[HOST], "other.example");
+        assert_eq!(request.headers()[CONNECTION], "close");
     }
 
     #[test]

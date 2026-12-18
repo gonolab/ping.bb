@@ -355,6 +355,7 @@ function buildRequest() {
   if (type === 'http') {
     Object.assign(body, httpOptions(target));
     body.method = $('method').value;
+    if ($('http-version').value) body.httpVersion = $('http-version').value;
     const host = $('host').value.trim();
     if (host) body.host = host;
   } else {
@@ -523,7 +524,10 @@ function fillForm(request) {
   }
   showOptionsFor(request.type);
   $('target').value = request.type === 'http' ? urlOf(request) : request.target;
-  if (request.type === 'http') $('method').value = request.method;
+  if (request.type === 'http') {
+    $('method').value = request.method;
+    $('http-version').value = request.httpVersion === 'auto' ? '' : request.httpVersion || '';
+  }
 }
 
 function drawMeasurement(measurement) {

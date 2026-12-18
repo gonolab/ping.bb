@@ -73,6 +73,7 @@ pub(crate) mod testing {
         pub certificate: CertificateDer<'static>,
         /// Accepts connections with the certificate.
         pub acceptor: TlsAcceptor,
+        config: ServerConfig,
         /// Trusts exactly this certificate.
         pub roots: RootCertStore,
     }
@@ -97,8 +98,19 @@ pub(crate) mod testing {
 
         TestIdentity {
             certificate,
-            acceptor: TlsAcceptor::from(Arc::new(server_config)),
+            acceptor: TlsAcceptor::from(Arc::new(server_config.clone())),
+            config: server_config,
             roots,
+        }
+    }
+
+    impl TestIdentity {
+        /// Accepts connections like `acceptor`, as a server that speaks
+        /// `protocols`, in the order it prefers them.
+        pub(crate) fn acceptor_speaking(&self, protocols: &[&[u8]]) -> TlsAcceptor {
+            let mut config = self.config.clone();
+            config.alpn_protocols = protocols.iter().map(|name| name.to_vec()).collect();
+            TlsAcceptor::from(Arc::new(config))
         }
     }
 }

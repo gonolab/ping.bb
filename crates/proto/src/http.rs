@@ -1,8 +1,8 @@
 //! The HTTP measurement: its options, limits and result.
 //!
-//! The probe makes one HTTP/1.1 request and reports the response and how long
-//! each stage of getting it took. It never follows redirects and never sends
-//! a request body.
+//! The probe makes one request, in HTTP/1.1 or HTTP/2, and reports the
+//! response and how long each stage of getting it took. It never follows
+//! redirects and never sends a request body.
 
 use std::net::IpAddr;
 
@@ -66,6 +66,33 @@ impl HttpMethod {
     }
 }
 
+/// The version of HTTP a request is made in.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HttpVersion {
+    /// Whichever the server prefers, as a browser asks: HTTP/2 if it speaks
+    /// it, HTTP/1.1 otherwise. Without TLS there is nothing to settle it
+    /// with, and the request is made in HTTP/1.1.
+    #[default]
+    #[serde(rename = "auto")]
+    Auto,
+    #[serde(rename = "1.1")]
+    Http1,
+    /// HTTP/2 or nothing: a server that does not speak it fails the
+    /// measurement.
+    #[serde(rename = "2")]
+    Http2,
+}
+
+impl HttpVersion {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Http1 => "1.1",
+            Self::Http2 => "2",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct HttpOptions {
@@ -81,6 +108,8 @@ pub struct HttpOptions {
     /// handshake, when it differs from the target: for example to see what
     /// one particular server of a site answers.
     pub host: Option<String>,
+    /// The version of HTTP to speak. HTTP/2 needs `https`.
+    pub http_version: HttpVersion,
     /// How long the whole request may take.
     pub timeout_ms: u64,
     /// Restricts a hostname to one address family. Without it IPv4 is preferred.
@@ -96,6 +125,7 @@ impl Default for HttpOptions {
             method: HttpMethod::default(),
             path: "/".to_owned(),
             host: None,
+            http_version: HttpVersion::default(),
             timeout_ms: DEFAULT_TIMEOUT_MS,
             ip_version: None,
         }
@@ -137,6 +167,8 @@ pub enum OptionsError {
         MAX_PATH_LEN
     )]
     Path,
+    #[error("HTTP/2 is only spoken over https here")]
+    Http2WithoutTls,
     #[error("timeout must be between {} and {} ms", MIN_TIMEOUT_MS, MAX_TIMEOUT_MS)]
     Timeout,
 }
@@ -186,6 +218,11 @@ impl HttpOptions {
         if !path_ok {
             return Err(OptionsError::Path);
         }
+        // Without TLS a client would have to know beforehand that a server
+        // speaks HTTP/2, which next to none does.
+        if self.http_version == HttpVersion::Http2 && self.protocol == HttpProtocol::Http {
+            return Err(OptionsError::Http2WithoutTls);
+        }
         if !(MIN_TIMEOUT_MS..=MAX_TIMEOUT_MS).contains(&self.timeout_ms) {
             return Err(OptionsError::Timeout);
         }
@@ -202,7 +239,8 @@ pub struct HttpResult {
     /// The URL that was requested.
     pub url: String,
     pub status: u16,
-    /// The HTTP version of the response, such as `1.1`.
+    /// The HTTP version of the response: `1.1`, `2` or, from an old server,
+    /// `1.0`.
     pub http_version: String,
     /// The response headers in the order received.
     pub headers: Vec<HttpHeader>,
@@ -254,6 +292,10 @@ pub struct TlsInfo {
     /// The protocol version, such as `TLSv1.3`.
     pub version: String,
     pub cipher_suite: String,
+    /// The application protocol the handshake settled on, such as `h2` or
+    /// `http/1.1`. Left out when the server named none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alpn: Option<String>,
     /// Whether the certificate chains to a trusted root and is valid for the
     /// requested name.
     pub verified: bool,
@@ -449,10 +491,44 @@ mod tests {
     }
 
     #[test]
+    fn the_http_version_is_the_servers_choice_unless_the_request_makes_it() {
+        let options: HttpOptions = serde_json::from_value(json!({ "target": "ping.bb" })).unwrap();
+        assert_eq!(options.http_version, HttpVersion::Auto);
+        assert_eq!(
+            serde_json::to_value(&options).unwrap()["httpVersion"],
+            "auto"
+        );
+
+        for (text, version) in [("1.1", HttpVersion::Http1), ("2", HttpVersion::Http2)] {
+            let request = json!({ "target": "ping.bb", "httpVersion": text });
+            let options: HttpOptions = serde_json::from_value(request).unwrap();
+            assert_eq!(options.http_version, version);
+            assert_eq!(options.validate(), Ok(()));
+            assert_eq!(version.as_str(), text);
+        }
+        let unknown = json!({ "target": "ping.bb", "httpVersion": "3" });
+        assert!(serde_json::from_value::<HttpOptions>(unknown).is_err());
+
+        // Without TLS there is no HTTP/2 to be had.
+        let plain = HttpOptions {
+            protocol: HttpProtocol::Http,
+            http_version: HttpVersion::Http2,
+            ..HttpOptions::new("ping.bb")
+        };
+        assert_eq!(plain.validate(), Err(OptionsError::Http2WithoutTls));
+        let plain = HttpOptions {
+            http_version: HttpVersion::Auto,
+            ..plain
+        };
+        assert_eq!(plain.validate(), Ok(()));
+    }
+
+    #[test]
     fn tls_details_use_camel_case_names() {
         let tls = TlsInfo {
             version: "TLSv1.3".into(),
             cipher_suite: "TLS13_AES_256_GCM_SHA384".into(),
+            alpn: Some("h2".into()),
             verified: false,
             error: Some("certificate expired".into()),
             certificate: Some(CertificateInfo {
@@ -468,6 +544,7 @@ mod tests {
         let value = serde_json::to_value(&tls).unwrap();
 
         assert_eq!(value["cipherSuite"], "TLS13_AES_256_GCM_SHA384");
+        assert_eq!(value["alpn"], "h2");
         assert_eq!(value["certificate"]["subjectAltNames"], json!(["ping.bb"]));
         assert_eq!(value["certificate"]["notAfter"], "2026-04-01T00:00:00Z");
         assert_eq!(serde_json::from_value::<TlsInfo>(value).unwrap(), tls);

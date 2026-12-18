@@ -29,7 +29,7 @@ use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
 use pingbb_proto::dns::{DnsOptions, DnsProtocol, DnsRecord, DnsResult, QueryType};
-use pingbb_proto::http::{HttpMethod, HttpOptions, HttpProtocol, HttpResult};
+use pingbb_proto::http::{HttpMethod, HttpOptions, HttpProtocol, HttpResult, HttpVersion};
 use pingbb_proto::mtr::{self as mtr_proto, MtrHop, MtrOptions, MtrResult};
 use pingbb_proto::ping::{self as proto, IpVersion, PacketOutcome, PingOptions, PingResult};
 use pingbb_proto::traceroute::{
@@ -307,6 +307,14 @@ struct HttpArgs {
     /// instead of the one in the URL
     #[arg(long, value_name = "NAME")]
     host: Option<String>,
+
+    /// Speak HTTP/1.1 even if the server prefers HTTP/2
+    #[arg(long = "http1.1", conflicts_with = "http2")]
+    http1: bool,
+
+    /// Speak HTTP/2, and fail if the server does not
+    #[arg(long)]
+    http2: bool,
 
     /// How long the whole request may take
     #[arg(
@@ -909,6 +917,11 @@ async fn run_http(args: HttpArgs) -> ExitCode {
     };
     options.method = args.method;
     options.host = args.host;
+    options.http_version = match (args.http1, args.http2) {
+        (true, _) => HttpVersion::Http1,
+        (_, true) => HttpVersion::Http2,
+        _ => HttpVersion::Auto,
+    };
     options.timeout_ms = args.timeout;
     options.ip_version = ip_version(args.ipv4, args.ipv6);
     let policy = target_policy(args.allow_private);

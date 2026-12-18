@@ -100,6 +100,14 @@
             <option>HEAD</option><option>GET</option><option>OPTIONS</option>
           </select>
         </label>
+        <label class="field" data-for="http">
+          <span>HTTP version</span>
+          <select id="http-version">
+            <option value="">Automatic</option>
+            <option value="1.1">HTTP/1.1</option>
+            <option value="2">HTTP/2</option>
+          </select>
+        </label>
         <label class="field grow" data-for="http">
           <span>Host header and TLS name</span>
           <input id="host" type="text" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="the host in the URL">
