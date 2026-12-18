@@ -188,7 +188,10 @@ const plural = (count, word) => `${count} ${word}${count === 1 ? '' : 's'}`;
 function placeOf(probe) {
   const location = probe.location;
   if (!location) return probe.name || (probe.public ? 'Public probe' : 'Unnamed probe');
-  return [location.city, countryName(location.country)].filter(Boolean).join(', ');
+  // "Mountain View, California, United States"; a city that is its own
+  // region, as Tokyo is, is named once.
+  const region = location.region !== location.city ? location.region : undefined;
+  return [location.city, region, countryName(location.country)].filter(Boolean).join(', ');
 }
 
 function networkOf(location) {
@@ -244,10 +247,16 @@ function renderProbes() {
   );
 }
 
-/// Counts the connected probes by continent, country, city and network, and
+/// Counts the connected probes by continent, country, region, city and network, and
 /// offers each as a place to measure from.
 function renderLocationChoices() {
-  const groups = { Continents: new Map(), Countries: new Map(), Cities: new Map(), Networks: new Map() };
+  const groups = {
+    Continents: new Map(),
+    Countries: new Map(),
+    Regions: new Map(),
+    Cities: new Map(),
+    Networks: new Map(),
+  };
   const count = (group, key, label, filter) => {
     const entry = groups[group].get(key) || { key, label, filter, probes: 0 };
     entry.probes += 1;
@@ -259,6 +268,10 @@ function renderLocationChoices() {
     const country = countryName(location.country);
     count('Continents', `continent:${location.continent}`, CONTINENTS[location.continent], { continent: location.continent });
     count('Countries', `country:${location.country}`, country, { country: location.country });
+    if (location.region) {
+      const key = `region:${location.country}:${location.region.toLowerCase()}`;
+      count('Regions', key, `${location.region}, ${country}`, { country: location.country, region: location.region });
+    }
     if (location.city) {
       const key = `city:${location.country}:${location.city.toLowerCase()}`;
       count('Cities', key, `${location.city}, ${country}`, { country: location.country, city: location.city });

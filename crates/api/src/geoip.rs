@@ -1,28 +1,46 @@
-//! Where an address is, looked up in databases in MaxMind's format.
+//! Where an address is, looked up in databases of addresses.
 //!
 //! A probe that connects with a token is where the operator's locations
 //! file says. One that connects without is a stranger's, and the only thing
 //! known about it is the address it connects from, so that is what its
 //! location is derived from. What a probe says about itself is never used.
 //!
-//! Two databases can be given, as the free ones come split that way: one
-//! that knows the country and city of an address (GeoLite2 City, DB-IP City
-//! Lite) and one that knows whose network it is in (GeoLite2 ASN, DB-IP ASN
-//! Lite). Either is enough to start with, but a probe has a location only
+//! Two databases in MaxMind's format can be given, as the free ones come
+//! split that way: one that knows the country and city of an address
+//! (GeoLite2 City, DB-IP City Lite) and one that knows whose network it is
+//! in (GeoLite2 ASN, DB-IP ASN Lite). IPinfo Lite, which knows the country
+//! and the network but no city, can be either. A probe has a location only
 //! if its country is known.
+//!
+//! These databases are right about the country and often wrong about
+//! where in mainland China an address is. So there is one decision on top
+//! of them: an address they place in mainland China is looked up again in
+//! ip2region, if the API was given one, which then says the province, the
+//! city and the operator. Every other address is what the first databases
+//! say.
 
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use maxminddb::{PathElement, Reader, path};
+use maxminddb::{LookupResult, PathElement, Reader, path};
 use pingbb_proto::location::{self, ProbeLocation, continent_of};
+
+use crate::ip2region::{ChinaRegion, Family, Xdb};
+
+/// The country code of mainland China. Hong Kong, Macao and Taiwan have
+/// codes of their own, and are not looked up in ip2region.
+const MAINLAND_CHINA: &str = "CN";
 
 /// The databases an address is looked up in.
 #[derive(Default)]
 pub struct GeoIp {
     city: Option<Reader<Vec<u8>>>,
     asn: Option<Reader<Vec<u8>>>,
+    /// ip2region, for the addresses the others place in mainland China:
+    /// one database of IPv4 addresses and one of IPv6 addresses.
+    china_v4: Option<Xdb>,
+    china_v6: Option<Xdb>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -43,12 +61,44 @@ impl GeoIp {
         Ok(Self {
             city: open("city", city)?,
             asn: open("network", asn)?,
+            china_v4: None,
+            china_v6: None,
         })
+    }
+
+    /// Adds ip2region databases, from the contents of their files. Each
+    /// says in its header whether it is of IPv4 or of IPv6 addresses, and
+    /// there is room for one of each.
+    pub fn with_china(mut self, files: Vec<Vec<u8>>) -> Result<Self, GeoIpError> {
+        for bytes in files {
+            let xdb = Xdb::from_bytes(bytes)
+                .map_err(|error| GeoIpError(format!("the ip2region database: {error}")))?;
+            let (slot, kind) = match xdb.family() {
+                Family::V4 => (&mut self.china_v4, "IPv4"),
+                Family::V6 => (&mut self.china_v6, "IPv6"),
+            };
+            if slot.is_some() {
+                return Err(GeoIpError(format!(
+                    "two ip2region databases of {kind} addresses were given"
+                )));
+            }
+            *slot = Some(xdb);
+        }
+        Ok(self)
     }
 
     /// Whether there is nothing to look an address up in.
     pub fn is_empty(&self) -> bool {
         self.city.is_none() && self.asn.is_none()
+    }
+
+    /// What ip2region says about `address`, if it too places it in China.
+    fn china(&self, address: IpAddr) -> Option<ChinaRegion> {
+        let xdb = match address.to_canonical() {
+            IpAddr::V4(_) => self.china_v4.as_ref(),
+            IpAddr::V6(_) => self.china_v6.as_ref(),
+        };
+        xdb?.china(address)
     }
 
     /// Where `address` is, if the city database knows its country. An
@@ -60,13 +110,22 @@ impl GeoIp {
         let place = self.city.as_ref()?.lookup(address).ok()?;
         let text = |path: &[PathElement<'_>]| place.decode_path::<String>(path).ok().flatten();
         // Where an address is registered stands in when the database does
-        // not know where it is used.
+        // not know where it is used. IPinfo writes the code at the top.
         let country = text(&path!["country", "iso_code"])
-            .or_else(|| text(&path!["registered_country", "iso_code"]))?
+            .or_else(|| text(&path!["registered_country", "iso_code"]))
+            .or_else(|| text(&path!["country_code"]))?
             .to_ascii_uppercase();
         let continent = continent_of(&country)?;
 
-        let city = text(&path!["city", "names", "en"]).filter(|name| location::is_valid_name(name));
+        let named = |name: Option<String>| name.filter(|name| location::is_valid_name(name));
+        // The largest subdivision: the state, not the county.
+        let region = named(text(&[
+            PathElement::Key("subdivisions"),
+            PathElement::Index(0),
+            PathElement::Key("names"),
+            PathElement::Key("en"),
+        ]));
+        let city = named(text(&path!["city", "names", "en"]));
         // Most databases write coordinates as doubles; some as floats.
         let coordinate = |key: &str| {
             let path = path!["location", key];
@@ -88,36 +147,39 @@ impl GeoIp {
             _ => (None, None),
         };
 
-        let (asn, network) = match self.asn.as_ref().and_then(|asn| asn.lookup(address).ok()) {
-            Some(found) => (
-                found
-                    .decode_path::<u32>(&path!["autonomous_system_number"])
-                    .ok()
-                    .flatten()
-                    .filter(|&number| number != 0),
-                found
-                    .decode_path::<String>(&path!["autonomous_system_organization"])
-                    .ok()
-                    .flatten()
-                    .map(shortened)
-                    .filter(|name| location::is_valid_name(name)),
-            ),
-            None => (None, None),
+        // Whose network it is in: by the database for that, and failing
+        // that by the first, which for IPinfo Lite knows it as well.
+        let of_networks = self.asn.as_ref().and_then(|asn| asn.lookup(address).ok());
+        let (asn, network) = match of_networks.as_ref().map(network_in) {
+            Some((None, None)) | None => network_in(&place),
+            Some(found) => found,
         };
 
-        Some(ProbeLocation {
+        let located = ProbeLocation {
             continent,
             country,
+            region,
             city,
             latitude,
             longitude,
             asn,
             network,
-        })
+        };
+        // The one decision on top of the databases: mainland China is
+        // ip2region's to describe, if it agrees that the address is there.
+        if located.country == MAINLAND_CHINA
+            && let Some(china) = self.china(address)
+        {
+            return Some(in_china(located, china));
+        }
+        Some(located)
     }
 
     /// The credit the makers of the free databases ask for wherever their
     /// data is shown, one line per maker.
+    ///
+    /// ip2region asks for none: its licence is that of software, and says
+    /// nothing about showing what the data holds.
     pub fn attributions(&self) -> Vec<&'static str> {
         let mut lines: Vec<&'static str> = [&self.city, &self.asn]
             .into_iter()
@@ -138,12 +200,66 @@ impl GeoIp {
                 metadata.database_type, metadata.build_epoch
             )
         };
-        match (&self.city, &self.asn) {
-            (None, None) => "no database".to_owned(),
-            (Some(city), None) => name(city),
-            (None, Some(asn)) => name(asn),
-            (Some(city), Some(asn)) => format!("{} and {}", name(city), name(asn)),
+        let china =
+            |xdb: &Xdb, kind: &str| format!("ip2region for {kind} (built at {})", xdb.created_at());
+        let names: Vec<String> = [
+            self.city.as_ref().map(name),
+            self.asn.as_ref().map(name),
+            self.china_v4.as_ref().map(|xdb| china(xdb, "IPv4")),
+            self.china_v6.as_ref().map(|xdb| china(xdb, "IPv6")),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        match names.split_last() {
+            None => "no database".to_owned(),
+            Some((only, [])) => only.clone(),
+            Some((last, others)) => format!("{} and {last}", others.join(", ")),
         }
+    }
+}
+
+/// The number and the operator of the network a record is of, in either of
+/// the ways the databases write them: MaxMind's and DB-IP's, and IPinfo's,
+/// whose number is text that begins with "AS".
+fn network_in(record: &LookupResult<'_, Vec<u8>>) -> (Option<u32>, Option<String>) {
+    let text = |key: &str| record.decode_path::<String>(&path![key]).ok().flatten();
+    let number = record
+        .decode_path::<u32>(&path!["autonomous_system_number"])
+        .ok()
+        .flatten()
+        .or_else(|| {
+            let written = text("asn")?;
+            let digits = written.strip_prefix("AS").unwrap_or(&written);
+            digits.parse().ok()
+        })
+        .filter(|&number| number != 0);
+    let operator = text("autonomous_system_organization")
+        .or_else(|| text("as_name"))
+        .map(shortened)
+        .filter(|name| location::is_valid_name(name));
+    (number, operator)
+}
+
+/// `located`, as ip2region describes an address in mainland China.
+///
+/// The province and the city are ip2region's alone, in Chinese as it
+/// writes them: a city the first database guessed is not kept next to a
+/// province it may not be in, and neither are that guess's coordinates. The
+/// operator is ip2region's if it names one. The number of the network
+/// stays, as ip2region has none.
+fn in_china(located: ProbeLocation, china: ChinaRegion) -> ProbeLocation {
+    let named = |name: Option<String>| {
+        name.map(shortened)
+            .filter(|name| location::is_valid_name(name))
+    };
+    ProbeLocation {
+        region: named(china.province),
+        city: named(china.city),
+        latitude: None,
+        longitude: None,
+        network: named(china.operator).or(located.network),
+        ..located
     }
 }
 
@@ -164,14 +280,17 @@ type Stamp = (SystemTime, u64);
 pub struct GeoIpFiles {
     city: Option<PathBuf>,
     asn: Option<PathBuf>,
-    seen: Option<[Option<Stamp>; 2]>,
+    /// The ip2region databases.
+    china: Vec<PathBuf>,
+    seen: Option<Vec<Option<Stamp>>>,
 }
 
 impl GeoIpFiles {
-    pub fn new(city: Option<PathBuf>, asn: Option<PathBuf>) -> Self {
+    pub fn new(city: Option<PathBuf>, asn: Option<PathBuf>, china: Vec<PathBuf>) -> Self {
         Self {
             city,
             asn,
+            china,
             seen: None,
         }
     }
@@ -183,28 +302,38 @@ impl GeoIpFiles {
     /// every look, and a file that is still being copied is read again when
     /// the copy is done.
     pub fn check(&mut self) -> Result<Option<GeoIp>, GeoIpError> {
-        let now = [stamp(self.city.as_deref()), stamp(self.asn.as_deref())];
-        if self.seen == Some(now) {
+        let now: Vec<Option<Stamp>> = self.paths().map(|path| stamp(Some(path))).collect();
+        if self.seen.as_ref() == Some(&now) {
             return Ok(None);
         }
         self.seen = Some(now);
-        let read = |path: &Option<PathBuf>, stamp: Option<Stamp>| match (path, stamp) {
-            (Some(path), Some(_)) => std::fs::read(path)
-                .map(Some)
-                .map_err(|error| GeoIpError(format!("{}: {error}", path.display()))),
-            _ => Ok(None),
+        // A file that is not there is no database, not an error.
+        let read = |path: &Path| match std::fs::read(path) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(GeoIpError(format!("{}: {error}", path.display()))),
         };
-        let city = read(&self.city, now[0])?;
-        let asn = read(&self.asn, now[1])?;
-        GeoIp::from_files(city, asn).map(Some)
+        let city = self.city.as_deref().map(read).transpose()?.flatten();
+        let asn = self.asn.as_deref().map(read).transpose()?.flatten();
+        let mut china = Vec::new();
+        for path in &self.china {
+            china.extend(read(path)?);
+        }
+        GeoIp::from_files(city, asn)?.with_china(china).map(Some)
+    }
+
+    /// Every file that was asked for.
+    fn paths(&self) -> impl Iterator<Item = &Path> {
+        self.city
+            .iter()
+            .chain(&self.asn)
+            .chain(&self.china)
+            .map(PathBuf::as_path)
     }
 
     /// The files that were asked for and are not there.
     pub fn missing(&self) -> Vec<&Path> {
-        [&self.city, &self.asn]
-            .into_iter()
-            .flatten()
-            .map(PathBuf::as_path)
+        self.paths()
             .filter(|path| stamp(Some(path)).is_none())
             .collect()
     }
@@ -231,6 +360,8 @@ fn attribution(database_type: &str) -> Option<&'static str> {
         )
     } else if database_type.starts_with("DBIP") && database_type.contains("Lite") {
         Some("IP geolocation by DB-IP, https://db-ip.com.")
+    } else if database_type.to_ascii_lowercase().contains("ipinfo") {
+        Some("IP address data powered by IPinfo, https://ipinfo.io.")
     } else {
         None
     }
@@ -251,6 +382,7 @@ pub(crate) mod testing {
         Float(f64),
         /// A number of half the precision, as some databases write it.
         Single(f32),
+        List(Vec<Value>),
         Map(Vec<(&'static str, Value)>),
     }
 
@@ -382,6 +514,12 @@ pub(crate) mod testing {
                 control(15, 4, out);
                 out.extend_from_slice(&value.to_be_bytes());
             }
+            Value::List(values) => {
+                control(11, values.len(), out);
+                for value in values {
+                    encode(value, out);
+                }
+            }
             Value::Map(entries) => {
                 control(7, entries.len(), out);
                 for (key, value) in entries {
@@ -451,6 +589,7 @@ mod tests {
 
     use super::testing::{Value, database, network, place, two_cities};
     use super::*;
+    use crate::ip2region::testing::{china_v4, china_v6};
 
     fn ip(address: &str) -> IpAddr {
         address.parse().unwrap()
@@ -618,7 +757,7 @@ mod tests {
         let directory = std::env::temp_dir().join(format!("pingbb-geoip-{}", fastrand::u64(..)));
         std::fs::create_dir(&directory).unwrap();
         let (city, asn) = (directory.join("city.mmdb"), directory.join("asn.mmdb"));
-        let mut files = GeoIpFiles::new(Some(city.clone()), Some(asn.clone()));
+        let mut files = GeoIpFiles::new(Some(city.clone()), Some(asn.clone()), Vec::new());
 
         // Nothing there yet: no database, and that is not an error.
         let empty = files.check().unwrap().unwrap();
@@ -650,6 +789,328 @@ mod tests {
         std::fs::write(&asn, &numbers).unwrap();
         let loaded = files.check().unwrap().unwrap();
         assert_eq!(loaded.locate(ip("198.51.100.1")).unwrap().asn, Some(64500));
+
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    /// Databases that place a few networks in mainland China, with a city
+    /// and coordinates that are a guess, next to ip2region's of those
+    /// networks: see [`china_v4`] and [`china_v6`].
+    fn with_ip2region() -> GeoIp {
+        let guess = || place("CN", "Guangzhou", (23.13, 113.26));
+        let city = database(
+            "DBIP-City-Lite",
+            &[
+                ("198.51.100.0", 24, guess()),
+                ("203.0.113.0", 24, guess()),
+                ("192.0.2.0", 24, guess()),
+                ("198.18.0.0", 24, guess()),
+                ("2001:db8:1::", 48, guess()),
+                ("2001:db8:2::", 48, guess()),
+            ],
+        );
+        let asn = database(
+            "DBIP-ASN-Lite",
+            &[
+                ("198.51.100.0", 24, network(4134, "Chinanet")),
+                ("203.0.113.0", 24, network(4837, "China Unicom Backbone")),
+            ],
+        );
+        GeoIp::from_files(Some(city), Some(asn))
+            .unwrap()
+            .with_china(vec![china_v4(), china_v6()])
+            .unwrap()
+    }
+
+    #[test]
+    fn an_address_in_mainland_china_is_where_ip2region_says() {
+        let geoip = with_ip2region();
+
+        let shenzhen = geoip.locate(ip("198.51.100.7")).unwrap();
+        assert_eq!(shenzhen.country, "CN");
+        assert_eq!(shenzhen.continent, Continent::Asia);
+        assert_eq!(shenzhen.region.as_deref(), Some("广东省"));
+        assert_eq!(shenzhen.city.as_deref(), Some("深圳市"));
+        assert_eq!(shenzhen.network.as_deref(), Some("电信"));
+        // The number of the network is the other database's: ip2region has
+        // none. The coordinates were those of another city, and are gone.
+        assert_eq!(shenzhen.asn, Some(4134));
+        assert_eq!((shenzhen.latitude, shenzhen.longitude), (None, None));
+
+        // Over IPv6 the same, from the database of IPv6 addresses.
+        let beijing = geoip.locate(ip("2001:db8:1::5")).unwrap();
+        assert_eq!(beijing.region.as_deref(), Some("北京"));
+        assert_eq!(beijing.city.as_deref(), Some("北京市"));
+        assert_eq!(beijing.network.as_deref(), Some("移动"));
+        assert_eq!(beijing.asn, None);
+    }
+
+    #[test]
+    fn what_ip2region_does_not_know_is_not_filled_in_from_a_guess() {
+        let geoip = with_ip2region();
+
+        // A province without a city: the first database's city may not be
+        // in that province, and is not kept next to it.
+        let jiangsu = geoip.locate(ip("198.51.100.200")).unwrap();
+        assert_eq!(jiangsu.region.as_deref(), Some("江苏省"));
+        assert_eq!(jiangsu.city, None);
+        assert_eq!(jiangsu.network.as_deref(), Some("联通"));
+        assert_eq!(jiangsu.latitude, None);
+
+        // China and nothing more: the operator is the one thing the other
+        // database can still say.
+        let somewhere = geoip.locate(ip("203.0.113.9")).unwrap();
+        assert_eq!(somewhere.country, "CN");
+        assert_eq!((somewhere.region, somewhere.city), (None, None));
+        assert_eq!(somewhere.asn, Some(4837));
+        assert_eq!(somewhere.network.as_deref(), Some("China Unicom Backbone"));
+    }
+
+    #[test]
+    fn an_address_ip2region_does_not_place_in_china_is_left_as_it_was() {
+        let geoip = with_ip2region();
+        let untouched = |address: &str| {
+            let located = geoip.locate(ip(address)).unwrap();
+            assert_eq!(located.country, "CN", "for {address}");
+            assert_eq!(located.region, None, "for {address}");
+            assert_eq!(located.city.as_deref(), Some("Guangzhou"), "for {address}");
+            assert_eq!(located.latitude, Some(23.13), "for {address}");
+        };
+
+        // ip2region says it is in the United States: the two disagree, and
+        // nothing of ip2region's is used.
+        untouched("192.0.2.1");
+        // ip2region does not list it, over IPv4 and over IPv6.
+        untouched("198.18.0.1");
+        untouched("2001:db8:2::1");
+    }
+
+    #[test]
+    fn only_mainland_china_is_looked_up_in_ip2region() {
+        // The same networks ip2region describes, placed elsewhere by the
+        // database that decides: Hong Kong, Taiwan and Japan are not CN.
+        for country in ["HK", "TW", "MO", "JP"] {
+            let city = database(
+                "DBIP-City-Lite",
+                &[("198.51.100.0", 24, place(country, "Somewhere", (1.0, 2.0)))],
+            );
+            let geoip = GeoIp::from_files(Some(city), None)
+                .unwrap()
+                .with_china(vec![china_v4()])
+                .unwrap();
+
+            let located = geoip.locate(ip("198.51.100.7")).unwrap();
+
+            assert_eq!(located.country, country);
+            assert_eq!(located.region, None, "for {country}");
+            assert_eq!(located.city.as_deref(), Some("Somewhere"), "for {country}");
+            assert_eq!(located.network, None, "for {country}");
+            assert_eq!(located.latitude, Some(1.0), "for {country}");
+        }
+    }
+
+    #[test]
+    fn without_ip2region_china_is_what_the_other_databases_say() {
+        let city = database(
+            "DBIP-City-Lite",
+            &[
+                (
+                    "198.51.100.0",
+                    24,
+                    place("CN", "Guangzhou", (23.13, 113.26)),
+                ),
+                (
+                    "2001:db8:1::",
+                    48,
+                    place("CN", "Guangzhou", (23.13, 113.26)),
+                ),
+            ],
+        );
+        let plain = GeoIp::from_files(Some(city.clone()), None).unwrap();
+        assert_eq!(
+            plain.locate(ip("198.51.100.7")).unwrap().city.as_deref(),
+            Some("Guangzhou")
+        );
+
+        // With the database of IPv4 addresses only, IPv6 addresses stay as
+        // they were.
+        let v4_only = GeoIp::from_files(Some(city), None)
+            .unwrap()
+            .with_china(vec![china_v4()])
+            .unwrap();
+        assert_eq!(
+            v4_only.locate(ip("198.51.100.7")).unwrap().city.as_deref(),
+            Some("深圳市")
+        );
+        assert_eq!(
+            v4_only.locate(ip("2001:db8:1::5")).unwrap().city.as_deref(),
+            Some("Guangzhou")
+        );
+    }
+
+    #[test]
+    fn ip2region_files_are_told_apart_by_what_they_say_they_hold() {
+        let base = || GeoIp::from_files(None, None).unwrap();
+
+        // In either order.
+        let both = base().with_china(vec![china_v6(), china_v4()]).unwrap();
+        let described = both.describe();
+        assert!(
+            described.contains("ip2region for IPv4 (built at 1700000000)"),
+            "{described}"
+        );
+        assert!(described.contains("ip2region for IPv6"), "{described}");
+        // It asks for no credit.
+        assert!(both.attributions().is_empty());
+
+        let twice = base().with_china(vec![china_v4(), china_v4()]);
+        let problem = twice.err().unwrap().to_string();
+        assert_eq!(
+            problem,
+            "two ip2region databases of IPv4 addresses were given"
+        );
+        let broken = base().with_china(vec![b"half a download".to_vec()]);
+        let problem = broken.err().unwrap().to_string();
+        assert!(problem.starts_with("the ip2region database:"), "{problem}");
+    }
+
+    #[test]
+    fn a_state_or_province_is_the_region() {
+        let california = Value::Map(vec![
+            ("country", Value::Map(vec![("iso_code", Value::Text("US"))])),
+            (
+                "city",
+                Value::Map(vec![(
+                    "names",
+                    Value::Map(vec![("en", Value::Text("Mountain View"))]),
+                )]),
+            ),
+            (
+                "subdivisions",
+                Value::List(vec![
+                    Value::Map(vec![(
+                        "names",
+                        Value::Map(vec![("en", Value::Text("California"))]),
+                    )]),
+                    Value::Map(vec![(
+                        "names",
+                        Value::Map(vec![("en", Value::Text("Santa Clara"))]),
+                    )]),
+                ]),
+            ),
+        ]);
+        let city = database("DBIP-City-Lite", &[("198.51.100.0", 24, california)]);
+        let geoip = GeoIp::from_files(Some(city), None).unwrap();
+
+        let located = geoip.locate(ip("198.51.100.1")).unwrap();
+
+        // The largest subdivision, not the county.
+        assert_eq!(located.region.as_deref(), Some("California"));
+        assert_eq!(located.city.as_deref(), Some("Mountain View"));
+        // And none where the database names none.
+        assert_eq!(
+            two_cities().locate(ip("198.51.100.7")).unwrap().region,
+            None
+        );
+    }
+
+    #[test]
+    fn ipinfo_lite_is_read_as_it_writes_its_records() {
+        let record = |code: &'static str, number: &'static str, name: &'static str| {
+            Value::Map(vec![
+                ("country", Value::Text("A Country")),
+                ("country_code", Value::Text(code)),
+                ("continent_code", Value::Text("NA")),
+                ("asn", Value::Text(number)),
+                ("as_name", Value::Text(name)),
+                ("as_domain", Value::Text("example.net")),
+            ])
+        };
+        let file = database(
+            "ipinfo ipinfo_lite.mmdb",
+            &[
+                (
+                    "198.51.100.0",
+                    24,
+                    record("CA", "AS174", "Cogent Communications"),
+                ),
+                ("203.0.113.0", 24, record("CN", "AS4134", "Chinanet")),
+                ("192.0.2.0", 24, record("US", "not a number", "")),
+            ],
+        );
+
+        // One file knows the country and the network.
+        let alone = GeoIp::from_files(Some(file.clone()), None).unwrap();
+        let located = alone.locate(ip("198.51.100.1")).unwrap();
+        assert_eq!(located.country, "CA");
+        assert_eq!(located.continent, Continent::NorthAmerica);
+        assert_eq!((located.region, located.city), (None, None));
+        assert_eq!(located.asn, Some(174));
+        assert_eq!(located.network.as_deref(), Some("Cogent Communications"));
+        let odd = alone.locate(ip("192.0.2.1")).unwrap();
+        assert_eq!(
+            (odd.country.as_str(), odd.asn, odd.network),
+            ("US", None, None)
+        );
+        assert!(alone.attributions()[0].contains("IPinfo"));
+
+        // It can also be the database of networks next to one of cities,
+        // and its China is ip2region's like any other.
+        let city = database(
+            "DBIP-City-Lite",
+            &[("198.51.100.0", 24, place("CA", "Toronto", (43.7, -79.4)))],
+        );
+        let beside = GeoIp::from_files(Some(city), Some(file.clone())).unwrap();
+        let located = beside.locate(ip("198.51.100.1")).unwrap();
+        assert_eq!(located.city.as_deref(), Some("Toronto"));
+        assert_eq!(located.asn, Some(174));
+        assert_eq!(beside.attributions().len(), 2);
+
+        let routed = GeoIp::from_files(Some(file), None)
+            .unwrap()
+            .with_china(vec![china_v4()])
+            .unwrap();
+        let located = routed.locate(ip("203.0.113.9")).unwrap();
+        assert_eq!(located.country, "CN");
+        assert_eq!(located.asn, Some(4134));
+        // ip2region knows the country of this network and nothing else.
+        assert_eq!(located.network.as_deref(), Some("Chinanet"));
+    }
+
+    #[test]
+    fn ip2region_files_are_followed_like_the_others() {
+        let directory = std::env::temp_dir().join(format!("pingbb-xdb-{}", fastrand::u64(..)));
+        std::fs::create_dir(&directory).unwrap();
+        let (city, v4) = (directory.join("city.mmdb"), directory.join("v4.xdb"));
+        let guess = database(
+            "DBIP-City-Lite",
+            &[("198.51.100.0", 24, place("CN", "Guangzhou", (1.0, 2.0)))],
+        );
+        std::fs::write(&city, guess).unwrap();
+        let mut files = GeoIpFiles::new(Some(city), None, vec![v4.clone()]);
+
+        // Not there yet: China is the first database's.
+        let before = files.check().unwrap().unwrap();
+        assert_eq!(
+            before.locate(ip("198.51.100.7")).unwrap().city.as_deref(),
+            Some("Guangzhou")
+        );
+        assert_eq!(files.missing(), [v4.as_path()]);
+
+        std::fs::write(&v4, china_v4()).unwrap();
+        let after = files.check().unwrap().unwrap();
+        assert_eq!(
+            after.locate(ip("198.51.100.7")).unwrap().city.as_deref(),
+            Some("深圳市")
+        );
+        assert!(files.missing().is_empty());
+        assert!(files.check().unwrap().is_none());
+
+        // A broken file is reported, and what was read stays in force.
+        std::fs::write(&v4, b"half a download").unwrap();
+        let problem = files.check().err().unwrap().to_string();
+        assert!(problem.starts_with("the ip2region database:"), "{problem}");
+        assert!(files.check().unwrap().is_none());
 
         std::fs::remove_dir_all(&directory).unwrap();
     }

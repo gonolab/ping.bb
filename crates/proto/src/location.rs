@@ -6,7 +6,7 @@ use crate::measurement::MAX_PROBE_LIMIT;
 
 /// A measurement may name at most this many locations.
 pub const MAX_LOCATIONS: usize = 16;
-/// Names of cities and networks are at most this many characters.
+/// Names of regions, cities and networks are at most this many characters.
 pub const MAX_NAME_CHARS: usize = 64;
 
 /// A continent, written as its two-letter code.
@@ -113,6 +113,10 @@ pub struct ProbeLocation {
     pub continent: Continent,
     /// ISO 3166-1 alpha-2 code, in upper case.
     pub country: String,
+    /// The province or state, as whoever located the probe names it:
+    /// "California", "广东省".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub city: Option<String>,
     /// Roughly where the probe is, in degrees; both or neither are present.
@@ -138,6 +142,9 @@ pub struct LocationFilter {
     /// ISO 3166-1 alpha-2 code; letter case does not matter.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub country: Option<String>,
+    /// The name of the province or state; letter case does not matter.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
     /// The city's name; letter case does not matter.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub city: Option<String>,
@@ -159,7 +166,9 @@ pub enum SelectionError {
     Limit,
     #[error("at most {} locations can be given", MAX_LOCATIONS)]
     TooManyLocations,
-    #[error("location {0} names no criterion: give a continent, country, city, asn or network")]
+    #[error(
+        "location {0} names no criterion: give a continent, country, region, city, asn or network"
+    )]
     EmptyLocation(usize),
     #[error("location {0}: '{1}' is not an ISO 3166-1 alpha-2 country code")]
     Country(usize, String),
@@ -181,7 +190,7 @@ pub enum SelectionError {
     TotalLimit,
 }
 
-/// Whether `name` can be the name of a city or a network.
+/// Whether `name` can be the name of a region, a city or a network.
 pub fn is_valid_name(name: &str) -> bool {
     let chars = name.chars().count();
     (1..=MAX_NAME_CHARS).contains(&chars)
@@ -200,6 +209,12 @@ impl LocationFilter {
                 .country
                 .as_deref()
                 .is_none_or(|country| country.eq_ignore_ascii_case(&location.country))
+            && self.region.as_deref().is_none_or(|region| {
+                location
+                    .region
+                    .as_deref()
+                    .is_some_and(|actual| same(region, actual))
+            })
             && self.city.as_deref().is_none_or(|city| {
                 location
                     .city
@@ -220,6 +235,7 @@ impl LocationFilter {
     fn validate(&self, position: usize) -> Result<(), SelectionError> {
         let criteria = self.continent.is_some()
             || self.country.is_some()
+            || self.region.is_some()
             || self.city.is_some()
             || self.asn.is_some()
             || self.network.is_some();
@@ -230,6 +246,13 @@ impl LocationFilter {
             && continent_of(&country.to_ascii_uppercase()).is_none()
         {
             return Err(SelectionError::Country(position, country.clone()));
+        }
+        if self
+            .region
+            .as_deref()
+            .is_some_and(|region| !is_valid_name(region))
+        {
+            return Err(SelectionError::Name(position, "region"));
         }
         if self
             .city
@@ -304,6 +327,7 @@ mod tests {
         ProbeLocation {
             continent: Continent::Asia,
             country: "JP".into(),
+            region: None,
             city: Some("Tokyo".into()),
             latitude: Some(35.68),
             longitude: Some(139.69),
@@ -380,6 +404,7 @@ mod tests {
         let bare = ProbeLocation {
             continent: Continent::Europe,
             country: "DE".into(),
+            region: None,
             city: None,
             latitude: None,
             longitude: None,
@@ -545,6 +570,43 @@ mod tests {
         assert_eq!(
             validate_selection(None, &many),
             Err(SelectionError::TooManyLocations)
+        );
+    }
+
+    #[test]
+    fn a_probe_can_be_asked_for_by_its_region() {
+        let shenzhen = ProbeLocation {
+            country: "CN".into(),
+            region: Some("广东省".into()),
+            city: Some("深圳市".into()),
+            network: Some("电信".into()),
+            ..tokyo()
+        };
+        let california = ProbeLocation {
+            country: "US".into(),
+            region: Some("California".into()),
+            ..tokyo()
+        };
+
+        assert!(filter(json!({ "region": "广东省" })).matches(&shenzhen));
+        assert!(filter(json!({ "region": "广东省", "network": "电信" })).matches(&shenzhen));
+        assert!(filter(json!({ "country": "cn", "city": "深圳市" })).matches(&shenzhen));
+        assert!(!filter(json!({ "region": "广东" })).matches(&shenzhen));
+        assert!(!filter(json!({ "region": "广东省", "network": "联通" })).matches(&shenzhen));
+        assert!(filter(json!({ "region": "california" })).matches(&california));
+        // A probe that is in no region matches no filter on one.
+        assert!(!filter(json!({ "region": "Tokyo" })).matches(&tokyo()));
+
+        // It is part of what a probe is said to be, and a criterion like the others.
+        let told = serde_json::to_value(&shenzhen).unwrap();
+        assert_eq!(told["region"], "广东省");
+        assert_eq!(
+            validate_selection(None, &[filter(json!({ "region": "广东省" }))]),
+            Ok(())
+        );
+        assert_eq!(
+            validate_selection(None, &[filter(json!({ "region": " " }))]),
+            Err(SelectionError::Name(1, "region"))
         );
     }
 }

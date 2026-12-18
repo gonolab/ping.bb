@@ -338,7 +338,7 @@ entry per probe, keyed by the name of the probe's token:
 
 ```json
 {
-  "tokyo-1": { "country": "JP", "city": "Tokyo", "latitude": 35.68, "longitude": 139.69, "asn": 64500, "network": "Example Networks" },
+  "tokyo-1": { "country": "JP", "region": "Tokyo", "city": "Tokyo", "latitude": 35.68, "longitude": 139.69, "asn": 64500, "network": "Example Networks" },
   "frankfurt-1": { "country": "DE" }
 }
 ```
@@ -358,9 +358,13 @@ location.
 
 A measurement says where it wants its probes with `locations`, a list of up
 to 16 places. Each place gives one or more of `continent` (`AF`, `AN`, `AS`,
-`EU`, `NA`, `OC` or `SA`), `country`, `city`, `asn` and `network` (part of
-the operator's name), and a probe must meet all that are given. Probes are
-chosen at random among those that match:
+`EU`, `NA`, `OC` or `SA`), `country`, `region` (the province or state),
+`city`, `asn` and `network` (part of the operator's name), and a probe must
+meet all that are given. Names are compared as the probe has them, without
+regard to letter case: a probe in mainland China that was located by
+ip2region (see "Public probes") has its province, city and operator in
+Chinese, so it is asked for with `{ "region": "广东省", "network": "电信" }`.
+Probes are chosen at random among those that match:
 
 ```json
 { "type": "ping", "target": "one.one.one.one", "limit": 4, "locations": [{ "country": "JP" }, { "continent": "EU" }] }
@@ -412,21 +416,57 @@ come from the proxy's address, and only the first gets in.
 
 **Where an address is** comes from databases in MaxMind's format, which the
 API does not ship and does not download: `--geoip-city` for the country,
-city and coordinates, `--geoip-asn` for the network. Either may be left
-out, but without a country a probe has no location.
+region, city and coordinates, `--geoip-asn` for the network. Either may be
+left out, but without a country a probe has no location.
 
 | Database | Where from | Asks for |
 |---|---|---|
 | GeoLite2 City (or Country) and GeoLite2 ASN | [MaxMind](https://dev.maxmind.com/geoip/geolite2-free-geolocation-data/), with a free account and its licence key | Agreeing to the GeoLite2 licence, keeping the files up to date, and naming MaxMind where the data is shown |
 | DB-IP City Lite and ASN Lite | [DB-IP](https://db-ip.com/db/lite.php), no account | Naming DB-IP, with a link, where the data is shown |
+| IPinfo Lite: country and network in one file, no city | [IPinfo](https://ipinfo.io/developers/ipinfo-lite-database), with an account's token | Naming IPinfo, with a link, where the data is shown |
+
+IPinfo Lite can be given as either option: as `--geoip-city` alone it
+supplies the country and the network, and as `--geoip-asn` it supplies the
+network next to another maker's cities.
+
+**Mainland China** is looked up a second time. The databases above are
+right about the country and often wrong about the province and city of a
+Chinese address, so with `--ip2region <FILE>` there is one decision on top
+of them:
+
+- an address that `--geoip-city` places in mainland China (`CN`; Hong Kong,
+  Macao and Taiwan have codes of their own) gets its province, city and
+  operator from [ip2region](https://github.com/lionsoul2014/ip2region), in
+  Chinese as that database writes them: `广东省`, `深圳市`, `电信`;
+- every other address is what `--geoip-city` and `--geoip-asn` say, and
+  ip2region is not asked.
+
+```bash
+cargo run -p pingbb-api -- --tokens tokens.txt --public-probes --geoip-city dbip-city-lite.mmdb --geoip-asn dbip-asn-lite.mmdb --ip2region ip2region_v4.xdb --ip2region ip2region_v6.xdb
+```
+
+The files are `data/ip2region_v4.xdb` and `data/ip2region_v6.xdb` of that
+project; each says which addresses it holds, and the option is given once
+for each. With the IPv4 file alone, IPv6 addresses stay as the first
+databases have them. For an address in China:
+
+- the region and the city are ip2region's alone. What it does not know is
+  left out: a city the first database guessed is not kept next to a
+  province it may not be in, and neither are that guess's coordinates;
+- the network's name is ip2region's operator if it names one, and the AS
+  number stays that of `--geoip-asn`, as ip2region has none;
+- if ip2region does not list the address, or places it outside China, the
+  two disagree and the location stays what the first databases say.
 
 `GET /v1/credits` returns the line each maker asks for, and the web page
-shows it at its foot. The files are looked at once a minute and read again
-when they are replaced; one that is not there when the API starts is read
-when it appears. They are held in memory: about 60 MB for GeoLite2 City,
-a few for the country and ASN databases. Such a database is right about
-the country most of the time and about the city less often, and a probe
-behind a VPN is where the VPN is.
+shows it at its foot; ip2region asks for none. The files are looked at
+once a minute and read again when they are replaced; one that is not there
+when the API starts is read when it appears. They are held in memory:
+about 60 MB for GeoLite2 City, a few for the country and ASN databases,
+and by its makers' figures about 20 MB for ip2region's IPv4 file and about
+200 MB for its IPv6 file. Such a database is right about the country most
+of the time and about the city less often, and a probe behind a VPN is
+where the VPN is.
 
 **Shutting a probe out.** `--banned-probes <FILE>` lists the addresses and
 networks no public probe is taken from, one per line as in the blocklist.

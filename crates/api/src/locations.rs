@@ -35,6 +35,7 @@ pub struct LocationFileError(String);
 #[serde(deny_unknown_fields)]
 struct Declared {
     country: String,
+    region: Option<String>,
     city: Option<String>,
     latitude: Option<f64>,
     longitude: Option<f64>,
@@ -88,7 +89,12 @@ impl Declared {
                 self.country
             )
         })?;
-        for (field, value) in [("city", &self.city), ("network", &self.network)] {
+        let names = [
+            ("region", &self.region),
+            ("city", &self.city),
+            ("network", &self.network),
+        ];
+        for (field, value) in names {
             if value
                 .as_deref()
                 .is_some_and(|v| !location::is_valid_name(v))
@@ -118,6 +124,7 @@ impl Declared {
         Ok(ProbeLocation {
             continent,
             country,
+            region: self.region,
             city: self.city,
             latitude: self.latitude,
             longitude: self.longitude,

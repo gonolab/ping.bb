@@ -213,6 +213,22 @@ Until then public probes are connected but have no location. MaxMind asks
 that the files be kept up to date; its `geoipupdate` tool does that from a
 timer, and replaces the files in a way the API picks up.
 
+For probes in mainland China, add `--ip2region` to those options, once for
+each file, and put the `.xdb` files of the
+[ip2region](https://github.com/lionsoul2014/ip2region) project next to the
+others. An address the first database places in China then gets its
+province, city and operator from ip2region; every other address is left as
+it was (see "Public probes" in the README):
+
+```ini
+[Service]
+Environment="PINGBB_API_OPTIONS=--anonymous --public-probes --geoip-city /etc/pingbb/geoip/dbip-city-lite.mmdb --geoip-asn /etc/pingbb/geoip/dbip-asn-lite.mmdb --ip2region /etc/pingbb/geoip/ip2region_v4.xdb --ip2region /etc/pingbb/geoip/ip2region_v6.xdb --banned-probes /etc/pingbb/banned-probes.txt"
+```
+
+The IPv6 file takes about 200 MB of memory; leave its option out on a
+small machine, and IPv6 addresses in China stay as the first database has
+them.
+
 Public probes are told apart by address, so all of this depends on the
 proxy's secret above: without it every probe seems to come from
 `127.0.0.1`, and only one gets in.

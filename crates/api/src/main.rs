@@ -175,6 +175,15 @@ struct ServeArgs {
     #[arg(long, value_name = "FILE")]
     geoip_asn: Option<PathBuf>,
 
+    /// ip2region database (an .xdb file) for addresses in mainland China:
+    /// an address that --geoip-city places there gets its province, city
+    /// and operator from this file, in Chinese as the file writes them.
+    /// Every other address is left to --geoip-city and --geoip-asn. Give
+    /// the option twice to have a file of IPv4 addresses and one of IPv6
+    /// addresses. Read again like --geoip-city
+    #[arg(long, value_name = "FILE", requires = "geoip_city")]
+    ip2region: Vec<PathBuf>,
+
     /// File listing the addresses and networks no probe without a token is
     /// taken from, one per line. The file is read again whenever it
     /// changes, and a connected probe that it then lists is dropped
@@ -405,7 +414,11 @@ async fn main() -> ExitCode {
         });
     }
     if serve_args.geoip_city.is_some() || serve_args.geoip_asn.is_some() {
-        let files = GeoIpFiles::new(serve_args.geoip_city.clone(), serve_args.geoip_asn.clone());
+        let files = GeoIpFiles::new(
+            serve_args.geoip_city.clone(),
+            serve_args.geoip_asn.clone(),
+            serve_args.ip2region.clone(),
+        );
         follow_geoip(files, state.clone()).await;
     }
     if let Some(file) = tokens_file {

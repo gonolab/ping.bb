@@ -89,6 +89,7 @@ mod tests {
         ProbeLocation {
             continent: continent_of(country).unwrap(),
             country: country.to_owned(),
+            region: None,
             city: Some(city.to_owned()),
             latitude: None,
             longitude: None,

@@ -11,6 +11,7 @@ pub mod auth;
 mod error;
 pub mod follow;
 pub mod geoip;
+pub mod ip2region;
 pub mod limits;
 pub mod locations;
 mod metrics;
