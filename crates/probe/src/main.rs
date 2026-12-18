@@ -19,6 +19,7 @@ mod socket;
 mod target;
 mod throttle;
 mod tls;
+mod tracer;
 mod traceroute;
 
 use std::net::IpAddr;
@@ -30,7 +31,9 @@ use pingbb_proto::dns::{DnsOptions, DnsProtocol, DnsRecord, DnsResult, QueryType
 use pingbb_proto::http::{HttpMethod, HttpOptions, HttpProtocol, HttpResult};
 use pingbb_proto::mtr::{self as mtr_proto, MtrHop, MtrOptions, MtrResult};
 use pingbb_proto::ping::{self as proto, IpVersion, PacketOutcome, PingOptions, PingResult};
-use pingbb_proto::traceroute::{self as trace, HopProbe, TracerouteOptions, TracerouteResult};
+use pingbb_proto::traceroute::{
+    self as trace, HopProbe, TraceProtocol, TracerouteOptions, TracerouteResult,
+};
 
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch;
@@ -156,6 +159,18 @@ struct TracerouteArgs {
     #[arg(short = '6', long)]
     ipv6: bool,
 
+    /// Send UDP datagrams, to port 33434, instead of ICMP echo requests
+    #[arg(short = 'U', long, conflicts_with = "tcp")]
+    udp: bool,
+
+    /// Send TCP connection attempts instead of ICMP echo requests
+    #[arg(short = 'T', long)]
+    tcp: bool,
+
+    /// Port to connect to with --tcp (default 80)
+    #[arg(short, long, value_name = "PORT", requires = "tcp")]
+    port: Option<u16>,
+
     /// Print the result as JSON
     #[arg(long)]
     json: bool,
@@ -195,6 +210,18 @@ struct MtrArgs {
     /// Use IPv6 only
     #[arg(short = '6', long)]
     ipv6: bool,
+
+    /// Send UDP datagrams, to port 33434, instead of ICMP echo requests
+    #[arg(short = 'U', long, conflicts_with = "tcp")]
+    udp: bool,
+
+    /// Send TCP connection attempts instead of ICMP echo requests
+    #[arg(short = 'T', long)]
+    tcp: bool,
+
+    /// Port to connect to with --tcp (default 80)
+    #[arg(short, long, value_name = "PORT", requires = "tcp")]
+    port: Option<u16>,
 
     /// Print the result as JSON
     #[arg(long)]
@@ -499,6 +526,8 @@ async fn run_traceroute(args: TracerouteArgs) -> ExitCode {
         queries: args.queries,
         timeout_ms: args.timeout,
         ip_version: ip_version(args.ipv4, args.ipv6),
+        protocol: trace_protocol(args.udp, args.tcp),
+        port: args.port,
     };
     let policy = target_policy(args.allow_private);
 
@@ -525,12 +554,34 @@ async fn run_traceroute(args: TracerouteArgs) -> ExitCode {
     }
 }
 
+/// The kind of packet the `--udp` and `--tcp` flags ask for.
+fn trace_protocol(udp: bool, tcp: bool) -> TraceProtocol {
+    match (udp, tcp) {
+        (true, _) => TraceProtocol::Udp,
+        (_, true) => TraceProtocol::Tcp,
+        _ => TraceProtocol::Icmp,
+    }
+}
+
+/// Names the packets a traceroute or an MTR sends: "ICMP packets" or "TCP
+/// packets to port 443".
+fn packets_name(protocol: TraceProtocol, port: Option<u16>) -> String {
+    let name = protocol.as_str().to_uppercase();
+    match port.or(protocol.default_port()) {
+        Some(port) => format!("{name} packets to port {port}"),
+        None => format!("{name} packets"),
+    }
+}
+
 /// Prints one line per hop in the style of `traceroute`: the router's address
 /// is named once and again whenever a packet was answered by another one.
 fn print_trace(result: &TracerouteResult, options: &TracerouteOptions) {
     println!(
-        "traceroute to {} ({}), {} hops max",
-        result.target, result.resolved_address, options.max_hops
+        "traceroute to {} ({}), {} hops max, {}",
+        result.target,
+        result.resolved_address,
+        options.max_hops,
+        packets_name(options.protocol, options.port)
     );
 
     for hop in &result.hops {
@@ -579,6 +630,8 @@ async fn run_mtr(args: MtrArgs) -> ExitCode {
         max_hops: args.max_hops,
         timeout_ms: args.timeout,
         ip_version: ip_version(args.ipv4, args.ipv6),
+        protocol: trace_protocol(args.udp, args.tcp),
+        port: args.port,
     };
     let policy = target_policy(args.allow_private);
 
@@ -608,8 +661,11 @@ async fn run_mtr(args: MtrArgs) -> ExitCode {
 /// every further router that answered at the same hop.
 fn print_mtr_report(result: &MtrResult, options: &MtrOptions) {
     println!(
-        "mtr to {} ({}), {} packets per hop",
-        result.target, result.resolved_address, options.packets
+        "mtr to {} ({}), {} packets per hop, {}",
+        result.target,
+        result.resolved_address,
+        options.packets,
+        packets_name(options.protocol, options.port)
     );
 
     let labels: Vec<Vec<String>> = result.hops.iter().map(host_labels).collect();

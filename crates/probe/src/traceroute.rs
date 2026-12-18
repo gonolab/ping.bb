@@ -1,4 +1,4 @@
-//! The traceroute measurement: echo requests with a growing TTL.
+//! The traceroute measurement: packets with a growing TTL.
 
 use std::collections::HashMap;
 use std::io;
@@ -11,14 +11,9 @@ use tokio::time::Instant;
 
 use crate::admission::Admission;
 use crate::dns;
-use crate::icmp::{self, Family, Kind, Message};
-use crate::measure::{MeasureError, RECEIVE_BUFFER_LEN, millis, next_identifier};
-use crate::socket::IcmpSocket;
+use crate::measure::{MeasureError, millis};
 use crate::target::{self, TargetPolicy};
-
-/// Enough to tell the packets apart on the wire; routers only quote the
-/// first bytes of a packet anyway.
-pub(crate) const PAYLOAD: [u8; 24] = [0; 24];
+use crate::tracer::{Answer, Tracer, What};
 
 /// Time between two packets. Sent back to back, all but the first
 /// come back measurably late (about 2 ms on the network this was tried on),
@@ -58,17 +53,12 @@ async fn trace(
     options: &TracerouteOptions,
     policy: TargetPolicy,
 ) -> io::Result<(Vec<Hop>, bool)> {
-    let family = Family::of(address);
-    let socket = IcmpSocket::open_reporting_errors(family)?;
-    let id = next_identifier();
+    let mut tracer = Tracer::open(address, options.protocol, options.port)?;
     let timeout = Duration::from_millis(options.timeout_ms);
-    let mut buffer = [0u8; RECEIVE_BUFFER_LEN];
 
     let mut hops = Vec::new();
     let mut next_seq: u16 = 0;
     for ttl in 1..=options.max_hops {
-        socket.set_ttl(ttl)?;
-
         let mut round = Round::new(next_seq, address, policy);
         let mut unsent = options.queries;
         let mut next_send = Instant::now();
@@ -77,10 +67,9 @@ async fn trace(
         while unsent > 0 || !round.is_complete() {
             tokio::select! {
                 _ = tokio::time::sleep_until(next_send), if unsent > 0 => {
-                    let packet = icmp::encode_echo_request(family, id, next_seq, &PAYLOAD);
-                    next_seq = next_seq.wrapping_add(1);
                     round.sent(Instant::now());
-                    socket.send_to(&packet, address).await?;
+                    tracer.send(ttl, next_seq).await?;
+                    next_seq = next_seq.wrapping_add(1);
 
                     unsent -= 1;
                     next_send += QUERY_GAP;
@@ -89,18 +78,7 @@ async fn trace(
                     }
                 }
 
-                received = socket.recv(&mut buffer) => {
-                    let received = received?;
-                    let now = Instant::now();
-                    let Some(message) = icmp::decode(family, &buffer[..received.len]) else {
-                        continue;
-                    };
-                    // A raw socket sees every ICMP message the host receives.
-                    if socket.preserves_identifier() && message.id != id {
-                        continue;
-                    }
-                    round.record(&message, received.source, now);
-                }
+                answer = tracer.recv() => round.record(&answer?, Instant::now()),
 
                 // The future is built even while the branch is disabled, hence
                 // the fallback instead of an unwrap.
@@ -108,6 +86,7 @@ async fn trace(
                     if deadline.is_some() => break,
             }
         }
+        tracer.forget_sent();
 
         let (hop, end) = round.finish(ttl);
         hops.push(hop);
@@ -216,11 +195,10 @@ impl Round {
         first(End::Reached).or_else(|| first(End::Unreachable))
     }
 
-    /// Files an ICMP message that arrived at `now` from `source`. Answers to
-    /// other rounds, which arrive after their round gave up on them, and
-    /// duplicates are dropped.
-    pub(crate) fn record(&mut self, message: &Message, source: Option<IpAddr>, now: Instant) {
-        let index = usize::from(message.seq.wrapping_sub(self.first_seq));
+    /// Files an answer that arrived at `now`. Answers to other rounds, which
+    /// arrive after their round gave up on them, and duplicates are dropped.
+    pub(crate) fn record(&mut self, answer: &Answer, now: Instant) {
+        let index = usize::from(answer.seq.wrapping_sub(self.first_seq));
         let Some(outcome) = self.outcomes.get_mut(index) else {
             return;
         };
@@ -229,15 +207,17 @@ impl Round {
         }
         let rtt_ms = millis(now - self.sent_at[index]);
         // Routers inside the probe's own network stay anonymous.
-        let router = source.filter(|&address| target::is_visible(address, self.policy));
+        let router = answer
+            .source
+            .filter(|&address| target::is_visible(address, self.policy));
 
-        *outcome = Some(match message.kind {
-            Kind::TimeExceeded => HopProbe::Reply {
+        *outcome = Some(match answer.what {
+            What::TimeExceeded => HopProbe::Reply {
                 from: router,
                 hostname: None,
                 rtt_ms,
             },
-            Kind::EchoReply => {
+            What::Reached => {
                 self.ends[index] = Some(End::Reached);
                 HopProbe::Reply {
                     // The target passed the policy when it was resolved.
@@ -246,7 +226,7 @@ impl Round {
                     rtt_ms,
                 }
             }
-            Kind::Unreachable { code } => {
+            What::Unreachable { code } => {
                 self.ends[index] = Some(End::Unreachable);
                 HopProbe::Unreachable {
                     from: router,
@@ -288,14 +268,8 @@ mod tests {
         address.parse().unwrap()
     }
 
-    fn message(kind: Kind, seq: u16) -> Message {
-        Message {
-            kind,
-            id: 7,
-            seq,
-            ttl: None,
-            len: 32,
-        }
+    fn answer(what: What, seq: u16, source: Option<IpAddr>) -> Answer {
+        Answer { seq, what, source }
     }
 
     /// A round of three packets starting at `first_seq`, all sent at the
@@ -315,13 +289,11 @@ mod tests {
         let router = Some(ip(PUBLIC_ROUTER));
 
         round.record(
-            &message(Kind::TimeExceeded, 12),
-            router,
+            &answer(What::TimeExceeded, 12, router),
             start + Duration::from_millis(30),
         );
         round.record(
-            &message(Kind::TimeExceeded, 10),
-            router,
+            &answer(What::TimeExceeded, 10, router),
             start + Duration::from_millis(10),
         );
 
@@ -356,14 +328,13 @@ mod tests {
         let later = start + Duration::from_millis(5);
 
         // Late answers to the previous round, and one from the future.
-        round.record(&message(Kind::TimeExceeded, 9), router, later);
-        round.record(&message(Kind::TimeExceeded, 13), router, later);
-        round.record(&message(Kind::EchoReply, 7), router, later);
+        round.record(&answer(What::TimeExceeded, 9, router), later);
+        round.record(&answer(What::TimeExceeded, 13, router), later);
+        round.record(&answer(What::Reached, 7, router), later);
         // The first answer to a packet wins.
-        round.record(&message(Kind::TimeExceeded, 11), router, later);
+        round.record(&answer(What::TimeExceeded, 11, router), later);
         round.record(
-            &message(Kind::EchoReply, 11),
-            router,
+            &answer(What::Reached, 11, router),
             later + Duration::from_millis(5),
         );
 
@@ -387,9 +358,9 @@ mod tests {
     fn sequence_numbers_may_wrap_within_a_round() {
         let (mut round, start) = round(u16::MAX, TargetPolicy::PublicOnly);
 
-        round.record(&message(Kind::TimeExceeded, 0), None, start);
-        round.record(&message(Kind::TimeExceeded, 1), None, start);
-        round.record(&message(Kind::TimeExceeded, u16::MAX), None, start);
+        round.record(&answer(What::TimeExceeded, 0, None), start);
+        round.record(&answer(What::TimeExceeded, 1, None), start);
+        round.record(&answer(What::TimeExceeded, u16::MAX, None), start);
 
         assert!(round.is_complete());
     }
@@ -399,8 +370,7 @@ mod tests {
         let hidden = {
             let (mut round, start) = round(0, TargetPolicy::PublicOnly);
             round.record(
-                &message(Kind::TimeExceeded, 0),
-                Some(ip(PRIVATE_ROUTER)),
+                &answer(What::TimeExceeded, 0, Some(ip(PRIVATE_ROUTER))),
                 start,
             );
             round.finish(1).0.probes.remove(0)
@@ -408,8 +378,7 @@ mod tests {
         let shown = {
             let (mut round, start) = round(0, TargetPolicy::AllowPrivate);
             round.record(
-                &message(Kind::TimeExceeded, 0),
-                Some(ip(PRIVATE_ROUTER)),
+                &answer(What::TimeExceeded, 0, Some(ip(PRIVATE_ROUTER))),
                 start,
             );
             round.finish(1).0.probes.remove(0)
@@ -439,7 +408,7 @@ mod tests {
         let (mut round, start) = round(0, TargetPolicy::PublicOnly);
 
         // The kernel may not report a source; the reply is the target's.
-        round.record(&message(Kind::EchoReply, 0), None, start);
+        round.record(&answer(What::Reached, 0, None), start);
 
         let (hop, end) = round.finish(9);
         assert_eq!(end, Some(End::Reached));
@@ -458,7 +427,7 @@ mod tests {
         let (mut round, start) = round(0, TargetPolicy::PublicOnly);
         let router = Some(ip(PUBLIC_ROUTER));
 
-        round.record(&message(Kind::Unreachable { code: 1 }, 1), router, start);
+        round.record(&answer(What::Unreachable { code: 1 }, 1, router), start);
 
         let (hop, end) = round.finish(6);
         assert_eq!(end, Some(End::Unreachable));
@@ -477,10 +446,10 @@ mod tests {
     fn reaching_the_target_outweighs_an_unreachable_in_the_same_round() {
         for order in [[0, 1], [1, 0]] {
             let (mut round, start) = round(0, TargetPolicy::PublicOnly);
-            let kinds = [Kind::EchoReply, Kind::Unreachable { code: 3 }];
+            let kinds = [What::Reached, What::Unreachable { code: 3 }];
 
             for index in order {
-                round.record(&message(kinds[index], index as u16), None, start);
+                round.record(&answer(kinds[index], index as u16, None), start);
             }
 
             assert_eq!(round.finish(2).1, Some(End::Reached), "order {order:?}");
@@ -545,15 +514,15 @@ mod tests {
         assert_eq!(round.end_index(), None);
         assert_eq!(round.end(), None);
 
-        round.record(&message(Kind::Unreachable { code: 1 }, 0), router, later);
+        round.record(&answer(What::Unreachable { code: 1 }, 0, router), later);
         assert_eq!(round.end_index(), Some(0));
         assert_eq!(round.end(), Some(End::Unreachable));
 
         // The target answering counts over a report that it is unreachable,
         // and the earliest answer of its own is where the path ends.
-        round.record(&message(Kind::EchoReply, 2), None, later);
+        round.record(&answer(What::Reached, 2, None), later);
         assert_eq!(round.end_index(), Some(2));
-        round.record(&message(Kind::EchoReply, 1), None, later);
+        round.record(&answer(What::Reached, 1, None), later);
         assert_eq!(round.end_index(), Some(1));
         assert_eq!(round.end(), Some(End::Reached));
 
@@ -566,8 +535,8 @@ mod tests {
         let (mut round, start) = round(0, TargetPolicy::PublicOnly);
         let router = Some(ip(PUBLIC_ROUTER));
 
-        round.record(&message(Kind::TimeExceeded, 0), router, start);
-        round.record(&message(Kind::TimeExceeded, 1), router, start);
+        round.record(&answer(What::TimeExceeded, 0, router), start);
+        round.record(&answer(What::TimeExceeded, 1, router), start);
 
         assert!(round.is_complete_up_to(0));
         assert!(round.is_complete_up_to(2));

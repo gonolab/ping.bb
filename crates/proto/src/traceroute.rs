@@ -1,8 +1,13 @@
 //! The traceroute measurement: its options, limits and result.
 //!
-//! The probe sends ICMP echo requests with a growing TTL. Each router on the
-//! path answers the request whose TTL runs out at it, which reveals the path
-//! hop by hop until the target itself answers.
+//! The probe sends packets with a growing TTL. Each router on the path
+//! answers the packet whose TTL runs out at it, which reveals the path hop
+//! by hop until the target itself answers.
+//!
+//! What kind of packet is a choice ([`TraceProtocol`]), because networks
+//! treat them differently: a firewall that drops ICMP echo requests may let
+//! a TCP connection to port 443 through, and routers that spread traffic
+//! over several links decide by protocol and port which link a packet takes.
 
 use std::net::IpAddr;
 
@@ -16,6 +21,62 @@ pub const MAX_HOPS: u8 = 30;
 
 pub const DEFAULT_QUERIES: u8 = 3;
 pub const MAX_QUERIES: u8 = 5;
+
+/// The first port of the range the classic `traceroute` sends its UDP
+/// datagrams to, where nothing is expected to listen. A request cannot name
+/// another: which UDP ports of a host answer "closed" is what a port scan
+/// looks for, and a probe is not to be one.
+pub const UDP_PORT: u16 = 33434;
+/// The port a web server listens on, which firewalls let through more often
+/// than anything else.
+pub const DEFAULT_TCP_PORT: u16 = 80;
+
+/// The kind of packet a traceroute or an MTR sends.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TraceProtocol {
+    /// Echo requests, as `ping` sends them. The target answers with an echo
+    /// reply.
+    #[default]
+    Icmp,
+    /// Datagrams to [`UDP_PORT`]. The target answers that the port is
+    /// closed; if a firewall drops them, it is not seen.
+    Udp,
+    /// Connection attempts to a port. The target answers by accepting or
+    /// refusing the connection, which is closed again at once; the result
+    /// does not say which of the two it was.
+    Tcp,
+}
+
+impl TraceProtocol {
+    /// The name as requests spell it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Icmp => "icmp",
+            Self::Udp => "udp",
+            Self::Tcp => "tcp",
+        }
+    }
+
+    /// The port packets go to unless the request names one. ICMP has none.
+    pub fn default_port(self) -> Option<u16> {
+        match self {
+            Self::Icmp => None,
+            Self::Udp => Some(UDP_PORT),
+            Self::Tcp => Some(DEFAULT_TCP_PORT),
+        }
+    }
+
+    /// Checks a requested port against the protocol: only TCP takes one,
+    /// and there is no port 0 to connect to.
+    pub fn accepts(self, port: Option<u16>) -> bool {
+        match (self, port) {
+            (_, None) => true,
+            (Self::Tcp, Some(port)) => port != 0,
+            (Self::Icmp | Self::Udp, Some(_)) => false,
+        }
+    }
+}
 
 // A hop that stays silent costs one timeout, so `MAX_HOPS` times the longest
 // timeout bounds how long a measurement can take. The API's own timeout for a
@@ -37,6 +98,12 @@ pub struct TracerouteOptions {
     pub timeout_ms: u64,
     /// Restricts a hostname to one address family. Without it IPv4 is preferred.
     pub ip_version: Option<IpVersion>,
+    /// The kind of packet to send.
+    pub protocol: TraceProtocol,
+    /// The port to connect to, for TCP only. Without it,
+    /// [`DEFAULT_TCP_PORT`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
 }
 
 impl Default for TracerouteOptions {
@@ -47,6 +114,8 @@ impl Default for TracerouteOptions {
             queries: DEFAULT_QUERIES,
             timeout_ms: DEFAULT_TIMEOUT_MS,
             ip_version: None,
+            protocol: TraceProtocol::Icmp,
+            port: None,
         }
     }
 }
@@ -64,6 +133,8 @@ pub enum OptionsError {
     Queries,
     #[error("timeout must be between {} and {} ms", MIN_TIMEOUT_MS, MAX_TIMEOUT_MS)]
     Timeout,
+    #[error("port must be between 1 and 65535, and only applies to the tcp protocol")]
+    Port,
 }
 
 impl TracerouteOptions {
@@ -89,6 +160,9 @@ impl TracerouteOptions {
         }
         if !(MIN_TIMEOUT_MS..=MAX_TIMEOUT_MS).contains(&self.timeout_ms) {
             return Err(OptionsError::Timeout);
+        }
+        if !self.protocol.accepts(self.port) {
+            return Err(OptionsError::Port);
         }
         Ok(())
     }
@@ -123,7 +197,7 @@ pub struct Hop {
 #[serde(tag = "status", rename_all = "camelCase")]
 pub enum HopProbe {
     /// A router reported that the packet's TTL ran out there, or the target
-    /// answered the echo request.
+    /// answered the packet.
     #[serde(rename_all = "camelCase")]
     Reply {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -205,6 +279,56 @@ mod tests {
         );
         assert_eq!(invalid(|o| o.timeout_ms = 50), OptionsError::Timeout);
         assert_eq!(invalid(|o| o.timeout_ms = 5_000), OptionsError::Timeout);
+        // ICMP has no ports, the UDP port is not a choice, and nothing has
+        // a port 0.
+        assert_eq!(invalid(|o| o.port = Some(80)), OptionsError::Port);
+        assert_eq!(
+            invalid(|o| {
+                o.protocol = TraceProtocol::Udp;
+                o.port = Some(53);
+            }),
+            OptionsError::Port
+        );
+        assert_eq!(
+            invalid(|o| {
+                o.protocol = TraceProtocol::Tcp;
+                o.port = Some(0);
+            }),
+            OptionsError::Port
+        );
+    }
+
+    #[test]
+    fn the_kind_of_packet_is_a_choice_and_icmp_unless_said() {
+        let options: TracerouteOptions =
+            serde_json::from_value(json!({ "target": "ping.bb" })).unwrap();
+        assert_eq!(options.protocol, TraceProtocol::Icmp);
+        assert_eq!(options.protocol.default_port(), None);
+
+        let options: TracerouteOptions =
+            serde_json::from_value(json!({ "target": "ping.bb", "protocol": "udp" })).unwrap();
+        assert_eq!(options.validate(), Ok(()));
+        assert_eq!(options.protocol.default_port(), Some(33434));
+
+        let request = json!({ "target": "ping.bb", "protocol": "tcp", "port": 443 });
+        let options: TracerouteOptions = serde_json::from_value(request).unwrap();
+        assert_eq!(options.validate(), Ok(()));
+        assert_eq!(
+            (options.protocol, options.port),
+            (TraceProtocol::Tcp, Some(443))
+        );
+        assert_eq!(TraceProtocol::Tcp.default_port(), Some(80));
+
+        // Written back, a port that was not asked for is not made up.
+        let written = serde_json::to_value(TracerouteOptions::new("ping.bb")).unwrap();
+        assert_eq!(written["protocol"], "icmp");
+        assert!(written.get("port").is_none());
+        assert!(
+            serde_json::from_value::<TracerouteOptions>(
+                json!({ "target": "ping.bb", "protocol": "sctp" })
+            )
+            .is_err()
+        );
     }
 
     #[test]

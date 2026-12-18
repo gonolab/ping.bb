@@ -4,11 +4,11 @@
       <h2>What the traffic is</h2>
       <p>People use this service to see how a host looks from other places. A probe then sends that host one small measurement:</p>
       <ul>
-        <li>a <strong>ping</strong>, <strong>traceroute</strong> or <strong>MTR</strong>: ICMP echo requests, a few hundred small packets at the very most;</li>
+        <li>a <strong>ping</strong>, <strong>traceroute</strong> or <strong>MTR</strong>: ICMP echo requests, a few hundred small packets at the very most. A traceroute or an MTR can be asked to send UDP datagrams to port 33434 instead, or TCP connection attempts to one port, each of which is closed the moment it is answered and carries no data;</li>
         <li>a <strong>DNS</strong> measurement: one query, to the resolver it names;</li>
         <li>an <strong>HTTP</strong> measurement: one <code>HEAD</code>, <code>GET</code> or <code>OPTIONS</code> request without a body, whose <code>User-Agent</code> begins with <code>pingbb-probe/</code> and, where the service has an address, names this page. Redirects are not followed, and no more than the first 8 KiB of the answer is read.</li>
       </ul>
-      <p>Probes do not scan ports, do not log in anywhere and do not send anything a visitor could not. They refuse to measure private addresses.</p>
+      <p>Probes do not scan ports, do not log in anywhere and do not send anything a visitor could not. A path traced with TCP does not show whether the port was open: a connection that is accepted and one that is refused are reported alike. Probes refuse to measure private addresses.</p>
 
       <h2>How much of it there can be</h2>
       <p>All callers together can aim {{target_limit}} tests a minute at one target, where a domain and all the names under it are one target, and each probe measures any one address at most {{probe_limit}} times a minute, whoever asks. If you see more than that from one probe, the service is at fault, and the operator will want to know.</p>

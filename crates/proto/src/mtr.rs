@@ -1,9 +1,10 @@
 //! The MTR measurement: its options, limits and result.
 //!
-//! MTR is a traceroute repeated: the probe sends one ICMP echo request per
-//! TTL, round after round, and reports for every hop how many of them were
-//! answered and how fast. That shows where on a path packets are lost or
-//! delayed, which a single trace cannot.
+//! MTR is a traceroute repeated: the probe sends one packet per TTL, round
+//! after round, and reports for every hop how many of them were answered and
+//! how fast. That shows where on a path packets are lost or delayed, which a
+//! single trace cannot. The packets are ICMP echo requests unless the
+//! request asks for UDP or TCP; see [`TraceProtocol`].
 
 use std::net::IpAddr;
 
@@ -11,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::ping::PingStats;
 use crate::target::{self, IpVersion, MAX_TARGET_LEN};
-use crate::traceroute::MAX_HOPS;
+use crate::traceroute::{MAX_HOPS, TraceProtocol};
 
 pub const DEFAULT_PACKETS: u8 = 3;
 pub const MAX_PACKETS: u8 = 16;
@@ -36,6 +37,12 @@ pub struct MtrOptions {
     pub timeout_ms: u64,
     /// Restricts a hostname to one address family. Without it IPv4 is preferred.
     pub ip_version: Option<IpVersion>,
+    /// The kind of packet to send.
+    pub protocol: TraceProtocol,
+    /// The port to connect to, for TCP only. Without it,
+    /// [`crate::traceroute::DEFAULT_TCP_PORT`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
 }
 
 impl Default for MtrOptions {
@@ -46,6 +53,8 @@ impl Default for MtrOptions {
             max_hops: MAX_HOPS,
             timeout_ms: DEFAULT_TIMEOUT_MS,
             ip_version: None,
+            protocol: TraceProtocol::Icmp,
+            port: None,
         }
     }
 }
@@ -63,6 +72,8 @@ pub enum OptionsError {
     MaxHops,
     #[error("timeout must be between {} and {} ms", MIN_TIMEOUT_MS, MAX_TIMEOUT_MS)]
     Timeout,
+    #[error("port must be between 1 and 65535, and only applies to the tcp protocol")]
+    Port,
 }
 
 impl MtrOptions {
@@ -88,6 +99,9 @@ impl MtrOptions {
         }
         if !(MIN_TIMEOUT_MS..=MAX_TIMEOUT_MS).contains(&self.timeout_ms) {
             return Err(OptionsError::Timeout);
+        }
+        if !self.protocol.accepts(self.port) {
+            return Err(OptionsError::Port);
         }
         Ok(())
     }
@@ -182,6 +196,18 @@ mod tests {
         assert_eq!(invalid(|o| o.max_hops = 31), OptionsError::MaxHops);
         assert_eq!(invalid(|o| o.timeout_ms = 50), OptionsError::Timeout);
         assert_eq!(invalid(|o| o.timeout_ms = 5_000), OptionsError::Timeout);
+        assert_eq!(invalid(|o| o.port = Some(443)), OptionsError::Port);
+    }
+
+    #[test]
+    fn the_packets_can_be_tcp_connection_attempts_to_a_port() {
+        let request = json!({ "target": "ping.bb", "protocol": "tcp", "port": 443 });
+        let options: MtrOptions = serde_json::from_value(request).unwrap();
+
+        assert_eq!(options.validate(), Ok(()));
+        assert_eq!(options.protocol, TraceProtocol::Tcp);
+        assert_eq!(options.port, Some(443));
+        assert_eq!(MtrOptions::new("ping.bb").protocol, TraceProtocol::Icmp);
     }
 
     #[test]

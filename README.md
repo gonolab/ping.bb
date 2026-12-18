@@ -57,16 +57,29 @@ token (see "Rate limits").
 | `type` | Options | Result |
 |---|---|---|
 | `ping` | `packets` (3, at most 16), `intervalMs` (500), `timeoutMs` (2000), `payloadSize` (56), `ttl` (64), `ipVersion` (`v4` or `v6`) | One entry per packet, and loss and round-trip statistics. |
-| `traceroute` | `maxHops` (30, the maximum), `queries` per hop (3, at most 5), `timeoutMs` per hop (1000, at most 1500), `ipVersion` | One entry per hop with who answered each packet (address and, where a reverse lookup finds one, hostname) and how fast, and `reached`: whether the target itself answered. |
-| `mtr` | `packets` per hop (3, at most 16), `maxHops` (30, the maximum), `timeoutMs` per round (1000, at most 1500), `ipVersion` | One entry per hop with who answered, loss and round-trip statistics, and the round-trip time of every packet, and `reached`. |
+| `traceroute` | `maxHops` (30, the maximum), `queries` per hop (3, at most 5), `timeoutMs` per hop (1000, at most 1500), `protocol` (`icmp`; also `udp`, `tcp`), `port` (with `tcp` only: 80), `ipVersion` | One entry per hop with who answered each packet (address and, where a reverse lookup finds one, hostname) and how fast, and `reached`: whether the target itself answered. |
+| `mtr` | `packets` per hop (3, at most 16), `maxHops` (30, the maximum), `timeoutMs` per round (1000, at most 1500), `protocol` and `port` as for a traceroute, `ipVersion` | One entry per hop with who answered, loss and round-trip statistics, and the round-trip time of every packet, and `reached`. |
 | `dns` | `queryType` (`A`; also `AAAA`, `CAA`, `CNAME`, `HTTPS`, `MX`, `NS`, `PTR`, `SOA`, `SRV`, `SVCB`, `TXT`), `resolver` (hostname or IP; the probe's system resolver if left out), `protocol` (`udp` or `tcp`), `timeoutMs` (3000, at most 5000), `ipVersion` | The response code, header flags, the answer and authority records, and how long the resolver took. |
 | `http` | `protocol` (`https` or `http`), `port` (the protocol's own), `method` (`HEAD`; also `GET`, `OPTIONS`), `path` (`/`, may carry a query), `host` (the name to ask the server for, if not the target; ports of services that are not HTTP, such as 22 and 25, are refused), `timeoutMs` (10000, at most 15000), `ipVersion` | The status, headers, the start of the body, the TLS version, cipher suite and certificate, and how long resolving, connecting, the TLS handshake, the first byte and the download took. |
 
-Traceroute and MTR use ICMP echo requests. MTR sends one packet to every
-hop per round and one round per second. Loss at a hop in the middle of a path
-that the hops after it do not share is usually that router limiting its own
-ICMP answers, not packets being dropped. When the target does not answer, the
-hops end three silent ones after the last that did.
+Traceroute and MTR send ICMP echo requests unless `protocol` says otherwise,
+which is worth trying when a path looks cut off: a firewall that drops echo
+requests often lets a connection to a web server through.
+
+- `udp` sends datagrams to port 33434, where nothing is expected to listen;
+  the target has answered when it says that the port is closed. The port is
+  not a choice, so that this cannot be used to find out which UDP ports of a
+  host are closed.
+- `tcp` sends connection attempts to `port`. The target has answered when it
+  accepts or refuses the connection, and the result does not say which; an
+  accepted connection is reset at once and no data is sent over it. An
+  answer of the target that takes longer than 950 ms counts as lost.
+
+MTR sends one packet to every hop per round and one round per second. Loss
+at a hop in the middle of a path that the hops after it do not share is
+usually that router limiting its own ICMP answers, not packets being dropped.
+When the target does not answer, the hops end three silent ones after the
+last that did.
 
 For a DNS `PTR` query the target may be
 an IP address, which is turned into its reverse-lookup name. A DNS query is
@@ -509,7 +522,6 @@ nginx site, with the steps to set them up on a Linux server.
 - **A single API instance.** The database is a local file and the probes
   are connections to one process, so the API cannot be run as several
   instances, and stopping it drops every probe until it is back.
-- **Traceroute and MTR are ICMP only.**
 - **DNS has no DNSSEC record types** (`DNSKEY`, `DS`, `RRSIG`), no custom
   port and no trace from the root servers.
 - **HTTP is HTTP/1.1 only**, without HTTP/2 or HTTP/3, custom request
@@ -562,6 +574,10 @@ cargo run -p pingbb-probe -- traceroute one.one.one.one
 ```
 
 ```bash
+cargo run -p pingbb-probe -- traceroute one.one.one.one --tcp --port 443
+```
+
+```bash
 cargo run -p pingbb-probe -- mtr one.one.one.one -c 10
 ```
 
@@ -590,6 +606,9 @@ On Linux datagram sockets, ICMP errors (destination unreachable, time
 exceeded) are not delivered to the probe. Ping reports those packets as
 timeouts, and traceroute and MTR, which are built on these errors, do not
 work at all: on Linux they need the raw socket, so grant `CAP_NET_RAW`.
+
+A traceroute or an MTR with `--udp` or `--tcp` reads the routers' answers
+from a raw socket on every system, so on macOS these two need root.
 
 ### Target policy
 

@@ -76,6 +76,20 @@ impl IcmpSocket {
         })
     }
 
+    /// Opens a raw ICMP socket, which is handed every ICMP message the host
+    /// receives: also the errors about packets that are not ICMP themselves.
+    pub fn open_raw(family: Family) -> io::Result<Self> {
+        Self::open_kind(family, SocketKind::Raw).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!(
+                    "cannot open a raw ICMP socket ({error}). The answers to UDP and TCP \
+                     packets are read from one: run as root or, on Linux, grant CAP_NET_RAW"
+                ),
+            )
+        })
+    }
+
     fn open_kind(family: Family, kind: SocketKind) -> io::Result<Self> {
         let (domain, protocol) = match family {
             Family::V4 => (Domain::IPV4, Protocol::ICMPV4),

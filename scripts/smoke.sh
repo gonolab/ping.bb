@@ -117,6 +117,26 @@ measure mtr \
     '{"type":"mtr","target":"127.0.0.1","packets":3}' \
     '.reached and (.hops | length == 1) and .hops[0].stats.received == 3'
 
+# The answers to UDP and TCP packets are read from a raw socket, which the
+# capability gives on Linux and only root has elsewhere.
+if [[ $(uname -s) == Linux || $EUID -eq 0 ]]; then
+    measure 'traceroute over UDP' \
+        '{"type":"traceroute","target":"127.0.0.1","protocol":"udp"}' \
+        '.reached and (.hops | length == 1) and (.hops[0].probes | all(.status == "reply"))'
+
+    # The API listens on this port, so the connections are accepted.
+    measure 'traceroute over TCP' \
+        "{\"type\":\"traceroute\",\"target\":\"127.0.0.1\",\"protocol\":\"tcp\",\"port\":$port}" \
+        '.reached and (.hops | length == 1) and (.hops[0].probes | all(.status == "reply"))'
+
+    # Nothing listens on port 9, so they are refused, which is an answer too.
+    measure 'mtr over TCP' \
+        '{"type":"mtr","target":"127.0.0.1","packets":3,"protocol":"tcp","port":9}' \
+        '.reached and (.hops | length == 1) and .hops[0].stats.received == 3'
+else
+    echo "--  traceroute over UDP and TCP: skipped, they need root on this system"
+fi
+
 # The API's own web page is the one HTTP server known to be running here.
 measure http \
     "{\"type\":\"http\",\"target\":\"127.0.0.1\",\"protocol\":\"http\",\"port\":$port}" \

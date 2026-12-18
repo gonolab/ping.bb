@@ -84,6 +84,18 @@
           <span>Host header and TLS name</span>
           <input id="host" type="text" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="the host in the URL">
         </label>
+        <label class="field" data-for="traceroute mtr">
+          <span>Packets sent</span>
+          <select id="trace-protocol">
+            <option value="icmp">ICMP</option>
+            <option value="udp">UDP</option>
+            <option value="tcp">TCP</option>
+          </select>
+        </label>
+        <label class="field narrow" data-for="traceroute mtr" data-when="tcp">
+          <span>Port</span>
+          <input id="trace-port" type="number" min="1" max="65535" inputmode="numeric" placeholder="80">
+        </label>
         <label class="field" data-for="ping traceroute mtr http">
           <span>IP version</span>
           <select id="ip-version">

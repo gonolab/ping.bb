@@ -298,7 +298,10 @@ function selectedType() {
 
 function showOptionsFor(type) {
   for (const field of form.querySelectorAll('[data-for]')) {
-    field.hidden = !field.dataset.for.split(' ').includes(type);
+    // A field can also depend on the kind of packet a path is traced with.
+    const when = field.dataset.when;
+    field.hidden = !field.dataset.for.split(' ').includes(type)
+      || (when !== undefined && when !== $('trace-protocol').value);
   }
   const [label, placeholder] = TARGET_HINTS[type];
   $('target-label').textContent = label;
@@ -358,6 +361,12 @@ function buildRequest() {
     body.target = hostOf(target);
   }
   if (type === 'ping' || type === 'mtr') body.packets = Number($('packets').value) || 3;
+  if (type === 'traceroute' || type === 'mtr') {
+    const protocol = $('trace-protocol').value;
+    if (protocol !== 'icmp') body.protocol = protocol;
+    const port = Number($('trace-port').value);
+    if (protocol === 'tcp' && port) body.port = port;
+  }
   if (type === 'dns') {
     body.queryType = $('query-type').value;
     body.protocol = $('dns-protocol').value;
@@ -472,7 +481,14 @@ function titleOf(request) {
   const name = TYPE_NAMES[request.type] || request.type;
   if (request.type === 'dns') return `${name} ${request.queryType} ${request.target}`;
   if (request.type === 'http') return `${name} ${request.method} ${urlOf(request)}`;
-  return `${name} ${request.target}`;
+  return `${name} ${request.target}${packetsOf(request)}`;
+}
+
+/// Names the packets of a traceroute or an MTR that does not use ICMP.
+function packetsOf(request) {
+  if (request.protocol === 'udp') return ' · UDP';
+  if (request.protocol === 'tcp') return ` · TCP port ${request.port || 80}`;
+  return '';
 }
 
 /// Puts a measurement opened from a link into the empty form, so that it can
@@ -481,6 +497,10 @@ function fillForm(request) {
   const radio = [...form.elements.type].find((input) => input.value === request.type);
   if ($('target').value || !radio) return;
   radio.checked = true;
+  if (request.type === 'traceroute' || request.type === 'mtr') {
+    $('trace-protocol').value = request.protocol || 'icmp';
+    $('trace-port').value = request.port || '';
+  }
   showOptionsFor(request.type);
   $('target').value = request.type === 'http' ? urlOf(request) : request.target;
   if (request.type === 'dns') $('query-type').value = request.queryType;
@@ -794,6 +814,7 @@ function start() {
   for (const radio of form.elements.type) {
     radio.addEventListener('change', () => showOptionsFor(selectedType()));
   }
+  $('trace-protocol').addEventListener('change', () => showOptionsFor(selectedType()));
   showOptionsFor(selectedType());
   renderChips();
   form.addEventListener('submit', submit);

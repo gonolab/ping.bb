@@ -22,7 +22,7 @@ pub enum MeasureError {
     Target(#[from] TargetError),
     #[error(transparent)]
     Refused(#[from] Refused),
-    #[error("ICMP socket: {0}")]
+    #[error("socket: {0}")]
     Socket(#[from] io::Error),
     #[error(transparent)]
     Dns(#[from] DnsError),

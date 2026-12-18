@@ -1,4 +1,5 @@
-//! Encoding and decoding of ICMP echo messages for IPv4 and IPv6.
+//! Encoding and decoding of ICMP echo messages for IPv4 and IPv6, and of the
+//! ICMP errors that answer other packets of ours.
 
 use std::net::IpAddr;
 
@@ -8,6 +9,8 @@ const IPV6_HEADER_LEN: usize = 40;
 
 const PROTOCOL_ICMPV4: u8 = 1;
 const PROTOCOL_ICMPV6: u8 = 58;
+pub const PROTOCOL_TCP: u8 = 6;
+pub const PROTOCOL_UDP: u8 = 17;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Family {
@@ -118,6 +121,80 @@ pub fn decode(family: Family, datagram: &[u8]) -> Option<Message> {
     })
 }
 
+/// An ICMP error about a UDP datagram or a TCP segment: who it was sent to
+/// and between which ports, which is as much of it as every router quotes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QuotedPacket {
+    /// [`Kind::TimeExceeded`] or [`Kind::Unreachable`].
+    pub kind: Kind,
+    /// The IP protocol number of the quoted packet.
+    pub protocol: u8,
+    pub destination: IpAddr,
+    pub source_port: u16,
+    pub destination_port: u16,
+}
+
+/// Decodes a datagram read from a raw ICMP socket as an error about a UDP
+/// or TCP packet. Returns `None` for anything else, the errors about echo
+/// requests included: [`decode`] reads those.
+pub fn decode_error(family: Family, datagram: &[u8]) -> Option<QuotedPacket> {
+    let (_ttl, icmp) = match family {
+        Family::V4 => strip_ipv4_header(datagram)?,
+        Family::V6 => (None, datagram),
+    };
+    let types = family.types();
+    let kind = match *icmp.first()? {
+        kind if kind == types.unreachable => Kind::Unreachable {
+            code: *icmp.get(1)?,
+        },
+        kind if kind == types.time_exceeded => Kind::TimeExceeded,
+        _ => return None,
+    };
+
+    let quoted = icmp.get(HEADER_LEN..)?;
+    let (protocol, destination, transport) = match family {
+        Family::V4 => {
+            let header_len = usize::from(quoted.first()? & 0x0f) * 4;
+            let destination: [u8; 4] = quoted.get(16..20)?.try_into().ok()?;
+            (
+                *quoted.get(9)?,
+                IpAddr::from(destination),
+                quoted.get(header_len..)?,
+            )
+        }
+        // A packet of ours has no extension headers.
+        Family::V6 => {
+            let destination: [u8; 16] = quoted.get(24..40)?.try_into().ok()?;
+            (
+                *quoted.get(6)?,
+                IpAddr::from(destination),
+                quoted.get(IPV6_HEADER_LEN..)?,
+            )
+        }
+    };
+    if !matches!(protocol, PROTOCOL_TCP | PROTOCOL_UDP) {
+        return None;
+    }
+    // Both headers start with the two ports.
+    let ports = transport.get(..4)?;
+    Some(QuotedPacket {
+        kind,
+        protocol,
+        destination,
+        source_port: u16::from_be_bytes([ports[0], ports[1]]),
+        destination_port: u16::from_be_bytes([ports[2], ports[3]]),
+    })
+}
+
+/// The code with which a host says that nothing listens on a port: "port
+/// unreachable", numbered differently in the two families.
+pub fn port_unreachable(family: Family) -> u8 {
+    match family {
+        Family::V4 => 3,
+        Family::V6 => 4,
+    }
+}
+
 /// Splits off the IPv4 header if the socket delivered one. Raw sockets do, and
 /// so do datagram sockets on macOS; Linux datagram sockets do not. None of the
 /// ICMP types we accept has 4 in its high nibble, so the IP version nibble
@@ -182,6 +259,128 @@ mod tests {
         let mut packet = encode_echo_request(family, id, seq, payload);
         packet[0] = family.types().echo_reply;
         packet
+    }
+
+    /// An ICMP error from a raw socket about a packet from `source_port` to
+    /// `destination`: the outer IP header, the ICMP header, and the quoted
+    /// IP header with the first eight bytes behind it.
+    fn error_about(
+        icmp_type: u8,
+        code: u8,
+        protocol: u8,
+        destination: IpAddr,
+        (source_port, destination_port): (u16, u16),
+    ) -> Vec<u8> {
+        let mut transport = Vec::new();
+        transport.extend_from_slice(&source_port.to_be_bytes());
+        transport.extend_from_slice(&destination_port.to_be_bytes());
+        transport.extend_from_slice(&[0; 4]);
+
+        let mut datagram = Vec::new();
+        let quoted = match destination {
+            IpAddr::V4(destination) => {
+                datagram.extend_from_slice(&ipv4_header(250));
+                let mut header = vec![0u8; 20];
+                header[0] = 0x45;
+                header[9] = protocol;
+                header[16..20].copy_from_slice(&destination.octets());
+                header
+            }
+            IpAddr::V6(destination) => {
+                let mut header = vec![0u8; IPV6_HEADER_LEN];
+                header[0] = 0x60;
+                header[6] = protocol;
+                header[24..40].copy_from_slice(&destination.octets());
+                header
+            }
+        };
+        datagram.extend_from_slice(&[icmp_type, code, 0, 0, 0, 0, 0, 0]);
+        datagram.extend_from_slice(&quoted);
+        datagram.extend_from_slice(&transport);
+        datagram
+    }
+
+    #[test]
+    fn an_error_about_a_udp_or_tcp_packet_names_its_destination_and_ports() {
+        let target: IpAddr = "192.0.2.7".parse().unwrap();
+
+        let expired = error_about(11, 0, PROTOCOL_UDP, target, (40_001, 33_434));
+        assert_eq!(
+            decode_error(Family::V4, &expired),
+            Some(QuotedPacket {
+                kind: Kind::TimeExceeded,
+                protocol: PROTOCOL_UDP,
+                destination: target,
+                source_port: 40_001,
+                destination_port: 33_434,
+            })
+        );
+
+        let closed = error_about(3, 3, PROTOCOL_UDP, target, (40_002, 33_434));
+        let quoted = decode_error(Family::V4, &closed).unwrap();
+        assert_eq!(
+            quoted.kind,
+            Kind::Unreachable {
+                code: port_unreachable(Family::V4)
+            }
+        );
+        assert_eq!(quoted.source_port, 40_002);
+
+        let filtered = error_about(3, 13, PROTOCOL_TCP, target, (40_003, 443));
+        let quoted = decode_error(Family::V4, &filtered).unwrap();
+        assert_eq!(
+            (quoted.protocol, quoted.kind, quoted.destination_port),
+            (PROTOCOL_TCP, Kind::Unreachable { code: 13 }, 443)
+        );
+    }
+
+    #[test]
+    fn an_ipv6_error_is_read_the_same_way() {
+        let target: IpAddr = "2001:db8::7".parse().unwrap();
+
+        let expired = error_about(3, 0, PROTOCOL_TCP, target, (40_001, 80));
+        let quoted = decode_error(Family::V6, &expired).unwrap();
+        assert_eq!(
+            (
+                quoted.kind,
+                quoted.destination,
+                quoted.source_port,
+                quoted.destination_port
+            ),
+            (Kind::TimeExceeded, target, 40_001, 80)
+        );
+
+        let closed = error_about(1, 4, PROTOCOL_UDP, target, (40_002, 33_434));
+        let quoted = decode_error(Family::V6, &closed).unwrap();
+        assert_eq!(
+            quoted.kind,
+            Kind::Unreachable {
+                code: port_unreachable(Family::V6)
+            }
+        );
+    }
+
+    #[test]
+    fn what_is_not_an_error_about_udp_or_tcp_is_not_decoded_as_one() {
+        let target: IpAddr = "192.0.2.7".parse().unwrap();
+
+        // An error about an echo request, an echo reply, and a redirect.
+        let about_echo = error_about(11, 0, PROTOCOL_ICMPV4, target, (0x0800, 0));
+        assert_eq!(decode_error(Family::V4, &about_echo), None);
+        let mut reply = ipv4_header(60);
+        reply.extend_from_slice(&echo_reply(Family::V4, 1, 2, b"hello"));
+        assert_eq!(decode_error(Family::V4, &reply), None);
+        let redirect = error_about(5, 0, PROTOCOL_UDP, target, (40_001, 53));
+        assert_eq!(decode_error(Family::V4, &redirect), None);
+
+        // Cut off anywhere before the end of the ports, which are the last
+        // thing read, it is nothing rather than a panic.
+        let whole = error_about(11, 0, PROTOCOL_UDP, target, (40_001, 33_434));
+        let ports_end = whole.len() - 4;
+        assert!(decode_error(Family::V4, &whole[..ports_end]).is_some());
+        for len in 0..ports_end {
+            assert_eq!(decode_error(Family::V4, &whole[..len]), None, "{len} bytes");
+        }
     }
 
     #[test]

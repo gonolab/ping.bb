@@ -431,6 +431,11 @@ async fn invalid_requests_are_rejected_before_reaching_a_probe() {
         }),
         json!({ "type": "traceroute", "target": "ping.bb", "maxHops": 31 }),
         json!({ "type": "traceroute", "target": "ping.bb", "queries": 0 }),
+        json!({ "type": "traceroute", "target": "ping.bb", "protocol": "sctp" }),
+        // Only TCP has a port to choose.
+        json!({ "type": "traceroute", "target": "ping.bb", "port": 443 }),
+        json!({ "type": "traceroute", "target": "ping.bb", "protocol": "udp", "port": 53 }),
+        json!({ "type": "mtr", "target": "ping.bb", "protocol": "tcp", "port": 0 }),
         json!({ "type": "dns", "target": "ping.bb", "queryType": "ANY" }),
         json!({ "type": "dns", "target": "ping.bb", "resolver": "1.1.1.1/53" }),
         json!({ "type": "dns", "target": "ping.bb", "timeoutMs": 60000 }),
@@ -693,6 +698,42 @@ async fn a_traceroute_travels_to_a_probe_and_its_hops_back() {
         .await;
     assert_eq!(finished["request"]["type"], "traceroute");
     assert_eq!(finished["results"][0]["result"], result);
+}
+
+#[tokio::test]
+async fn a_path_can_be_traced_with_udp_or_tcp_packets() {
+    let api = TestApi::start().await;
+    let mut probe = api.connect_probe().await;
+
+    // Unless the request says otherwise, the packets are ICMP.
+    let (status, _) = api
+        .create(json!({ "type": "traceroute", "target": "ping.bb" }))
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let measure = probe.receive().await;
+    assert_eq!(measure["request"]["protocol"], "icmp");
+    assert!(measure["request"].get("port").is_none());
+
+    let (status, _) = api
+        .create(json!({ "type": "traceroute", "target": "ping.bb", "protocol": "udp" }))
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(probe.receive().await["request"]["protocol"], "udp");
+
+    let (status, created) = api
+        .create(json!({ "type": "mtr", "target": "ping.bb", "protocol": "tcp", "port": 443 }))
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let measure = probe.receive().await;
+    assert_eq!(measure["request"]["type"], "mtr");
+    assert_eq!(measure["request"]["protocol"], "tcp");
+    assert_eq!(measure["request"]["port"], 443);
+
+    // The measurement says how it was asked to be run.
+    let id = created["id"].as_str().unwrap();
+    let (_, stored) = api.get(&format!("/v1/measurements/{id}")).await;
+    assert_eq!(stored["request"]["protocol"], "tcp");
+    assert_eq!(stored["request"]["port"], 443);
 }
 
 #[tokio::test]

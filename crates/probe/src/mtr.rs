@@ -13,11 +13,10 @@ use tokio::time::Instant;
 
 use crate::admission::Admission;
 use crate::dns;
-use crate::icmp::{self, Family};
-use crate::measure::{MeasureError, RECEIVE_BUFFER_LEN, next_identifier};
-use crate::socket::IcmpSocket;
+use crate::measure::MeasureError;
 use crate::target::{self, TargetPolicy};
-use crate::traceroute::{End, PAYLOAD, QUERY_GAP, Round};
+use crate::tracer::Tracer;
+use crate::traceroute::{End, QUERY_GAP, Round};
 
 /// Time from the start of one round to the start of the next, as in `mtr`.
 /// Routers limit how many ICMP errors they send per second, so rounds in
@@ -52,18 +51,15 @@ pub async fn measure(
     })
 }
 
-/// Sends `options.packets` rounds of echo requests, one per TTL, and returns
-/// what came back for each TTL and whether the target answered.
+/// Sends `options.packets` rounds of packets, one per TTL, and returns what
+/// came back for each TTL and whether the target answered.
 async fn probe_path(
     address: IpAddr,
     options: &MtrOptions,
     policy: TargetPolicy,
 ) -> io::Result<(Vec<Vec<HopProbe>>, bool)> {
-    let family = Family::of(address);
-    let socket = IcmpSocket::open_reporting_errors(family)?;
-    let id = next_identifier();
+    let mut tracer = Tracer::open(address, options.protocol, options.port)?;
     let timeout = Duration::from_millis(options.timeout_ms);
-    let mut buffer = [0u8; RECEIVE_BUFFER_LEN];
 
     let mut path = Path::new(options.max_hops);
     let mut next_seq: u16 = 0;
@@ -87,31 +83,20 @@ async fn probe_path(
             tokio::select! {
                 _ = tokio::time::sleep_until(next_send), if sending => {
                     // Fits: `round.len()` is below `max_hops`, which is a `u8`.
-                    socket.set_ttl(round.len() as u8 + 1)?;
-                    let packet = icmp::encode_echo_request(family, id, next_seq, &PAYLOAD);
-                    next_seq = next_seq.wrapping_add(1);
+                    let ttl = round.len() as u8 + 1;
                     last_send = Instant::now();
                     round.sent(last_send);
-                    socket.send_to(&packet, address).await?;
+                    tracer.send(ttl, next_seq).await?;
+                    next_seq = next_seq.wrapping_add(1);
                     next_send += QUERY_GAP;
                 }
 
-                received = socket.recv(&mut buffer) => {
-                    let received = received?;
-                    let now = Instant::now();
-                    let Some(message) = icmp::decode(family, &buffer[..received.len]) else {
-                        continue;
-                    };
-                    // A raw socket sees every ICMP message the host receives.
-                    if socket.preserves_identifier() && message.id != id {
-                        continue;
-                    }
-                    round.record(&message, received.source, now);
-                }
+                answer = tracer.recv() => round.record(&answer?, Instant::now()),
 
                 _ = tokio::time::sleep_until(last_send + timeout), if !sending => break,
             }
         }
+        tracer.forget_sent();
 
         let end = round.end_index().zip(round.end());
         path.add_round(round.into_probes(), end);
