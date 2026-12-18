@@ -592,7 +592,7 @@ impl AppState {
     /// Having no probe is not a fault of the API, and is reported next to
     /// this, not as this.
     pub fn healthy(&self) -> bool {
-        self.storage().measurements().is_ok()
+        self.storage().check().is_ok()
     }
 
     /// How many probes are connected.

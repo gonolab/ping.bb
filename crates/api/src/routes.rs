@@ -205,6 +205,14 @@ mod tests {
     async fn an_api_that_cannot_read_its_storage_is_not_healthy() {
         let state = AppState::new(Config::default(), Auth::Disabled);
         assert!(state.healthy());
+        // With something stored as with nothing.
+        let (_probe, _inbox) = state.register_probe(None, "0.0.0-test".to_owned());
+        let caller = crate::limits::Caller::Client("test".to_owned());
+        let request = serde_json::from_value(json!({ "type": "ping", "target": "ping.bb" }));
+        state
+            .create_measurement(&caller, request.unwrap(), None, &[])
+            .unwrap();
+        assert!(state.healthy());
         state.break_storage();
 
         let response = health(State(state.clone())).await;
@@ -212,7 +220,7 @@ mod tests {
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
         let body: Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(body, json!({ "status": "unavailable", "probes": 0 }));
+        assert_eq!(body, json!({ "status": "unavailable", "probes": 1 }));
         // The monitoring system is told the same, and still gets an answer.
         let text = state.metrics_text();
         assert!(text.contains("\npingbb_storage_up 0\n"), "{text}");

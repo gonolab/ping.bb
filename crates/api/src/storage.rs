@@ -204,6 +204,17 @@ impl Storage {
         Ok(count as usize)
     }
 
+    /// Whether the database answers at all. Looks at one row at most, so it
+    /// costs the same however much is stored: this is asked by whoever
+    /// likes, as often as they like.
+    pub fn check(&self) -> Result<(), StorageError> {
+        self.db
+            .prepare_cached("SELECT seq FROM measurements LIMIT 1")?
+            .query_row([], |_row| Ok(()))
+            .optional()?;
+        Ok(())
+    }
+
     /// How many tests were failed on opening because the API had stopped
     /// before their probe reported.
     pub fn interrupted(&self) -> usize {
