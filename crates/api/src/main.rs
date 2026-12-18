@@ -1,18 +1,19 @@
 use std::env;
 use std::io::{self, IsTerminal};
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
 use axum::http::HeaderName;
 use clap::{Args, Parser, Subcommand};
 use pingbb_api::auth::{NewToken, Role, TokenSet, validate_name};
-use pingbb_api::blocklist::BlocklistFile;
+use pingbb_api::follow::FollowedFile;
 use pingbb_api::limits::Limits;
 use pingbb_api::locations::ProbeLocations;
 use pingbb_api::storage::{Storage, unix_now};
 use pingbb_api::{AppState, Auth, Config, Contact, PublicUrl, router};
+use pingbb_proto::blocklist::Blocklist;
 use pingbb_proto::rate::Rate;
 use tokio::net::TcpListener;
 use tracing::{info, warn};
@@ -151,9 +152,14 @@ async fn main() -> ExitCode {
         .with_max_level(tracing::Level::INFO)
         .init();
 
+    let mut tokens_file = None;
     let auth = match (&cli.serve.tokens, cli.serve.no_auth) {
-        (Some(path), _) => match load_tokens(path) {
-            Ok(tokens) => Auth::Tokens(tokens),
+        (Some(path), _) => match FollowedFile::open(path, parse_tokens) {
+            Ok((file, tokens)) => {
+                describe_tokens(&tokens, "tokens loaded");
+                tokens_file = Some(file);
+                Auth::Tokens(tokens)
+            }
             Err(problem) => {
                 eprintln!("pingbb-api: {}: {problem}", path.display());
                 return ExitCode::from(2);
@@ -172,9 +178,14 @@ async fn main() -> ExitCode {
         }
     };
 
+    let mut locations_file = None;
     let locations = match &cli.serve.locations {
-        Some(path) => match load_locations(path, &auth) {
-            Ok(locations) => locations,
+        Some(path) => match FollowedFile::open(path, parse_locations) {
+            Ok((file, locations)) => {
+                describe_locations(&locations, &auth);
+                locations_file = Some(file);
+                locations
+            }
             Err(problem) => {
                 eprintln!("pingbb-api: {}: {problem}", path.display());
                 return ExitCode::from(2);
@@ -184,7 +195,7 @@ async fn main() -> ExitCode {
     };
 
     let blocklist = match &cli.serve.blocklist {
-        Some(path) => match BlocklistFile::open(path) {
+        Some(path) => match FollowedFile::open(path, parse_blocklist) {
             Ok((file, list)) => {
                 let (names, networks) = (list.domain_count(), list.networks().len());
                 info!(names, networks, "blocklist loaded");
@@ -263,7 +274,38 @@ async fn main() -> ExitCode {
     }
     if let Some((file, list)) = blocklist {
         state.set_blocklist(list);
-        file.follow(state.clone());
+        let state = state.clone();
+        file.follow("blocklist", move |list| {
+            let (names, networks) = (list.domain_count(), list.networks().len());
+            // Not if only a comment changed.
+            if state.set_blocklist(list) {
+                info!(names, networks, "blocklist reloaded");
+            }
+        });
+    }
+    if let Some(file) = tokens_file {
+        let state = state.clone();
+        file.follow("tokens", move |tokens| {
+            let described = tokens.clone();
+            if let Some(dropped) = state.set_tokens(tokens) {
+                describe_tokens(&described, "tokens reloaded");
+                if dropped > 0 {
+                    info!(
+                        probes = dropped,
+                        "probes disconnected: their tokens are no longer listed"
+                    );
+                }
+            }
+        });
+    }
+    if let Some(file) = locations_file {
+        let state = state.clone();
+        file.follow("locations", move |locations| {
+            let probes = locations.len();
+            if state.set_locations(locations) {
+                info!(probes, "probe locations reloaded");
+            }
+        });
     }
 
     let served = serve(listener, state.clone()).await;
@@ -295,30 +337,37 @@ fn new_token(role: Role, name: &str) -> ExitCode {
     println!();
     println!("  {}", token.secret);
     println!();
-    println!("Add this line to the API's tokens file, then restart the API:");
+    println!("Add this line to the API's tokens file. A running API picks it up within seconds:");
     println!();
     println!("  {role} {name} {}", token.digest);
     ExitCode::SUCCESS
 }
 
-fn load_tokens(path: &Path) -> Result<TokenSet, String> {
-    let text = std::fs::read_to_string(path).map_err(|error| error.to_string())?;
-    let tokens = TokenSet::parse(&text).map_err(|error| error.to_string())?;
+fn parse_tokens(text: &str) -> Result<TokenSet, String> {
+    TokenSet::parse(text).map_err(|error| error.to_string())
+}
 
+fn parse_locations(text: &str) -> Result<ProbeLocations, String> {
+    ProbeLocations::parse(text).map_err(|error| error.to_string())
+}
+
+fn parse_blocklist(text: &str) -> Result<Blocklist, String> {
+    Blocklist::parse(text).map_err(|error| error.to_string())
+}
+
+/// Logs how many tokens there are, and what looks like a mistake in them.
+fn describe_tokens(tokens: &TokenSet, event: &'static str) {
     let (probes, clients) = (tokens.count(Role::Probe), tokens.count(Role::Client));
-    info!(probes, clients, "tokens loaded");
+    info!(probes, clients, "{event}");
     if probes == 0 {
         warn!("the tokens file lists no probe: no probe will be able to connect");
     }
     if clients == 0 {
         warn!("the tokens file lists no client: nobody will be able to create measurements");
     }
-    Ok(tokens)
 }
 
-fn load_locations(path: &Path, auth: &Auth) -> Result<ProbeLocations, String> {
-    let text = std::fs::read_to_string(path).map_err(|error| error.to_string())?;
-    let locations = ProbeLocations::parse(&text).map_err(|error| error.to_string())?;
+fn describe_locations(locations: &ProbeLocations, auth: &Auth) {
     info!(probes = locations.len(), "probe locations loaded");
 
     // A location only reaches a probe through the name of its token.
@@ -334,7 +383,6 @@ fn load_locations(path: &Path, auth: &Auth) -> Result<ProbeLocations, String> {
             warn!("probes have no names without authentication, so no location will apply");
         }
     }
-    Ok(locations)
 }
 
 /// Logs who may use the API how much, and what looks like a mistake in it.

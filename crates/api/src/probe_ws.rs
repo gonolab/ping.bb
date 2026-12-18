@@ -33,10 +33,11 @@ pub async fn connect(
 ) -> Response {
     upgrade
         .max_message_size(MAX_MESSAGE_BYTES)
-        .on_upgrade(|socket| serve_probe(socket, state, access.name))
+        .on_upgrade(|socket| serve_probe(socket, state, access))
 }
 
-async fn serve_probe(mut socket: WebSocket, state: AppState, name: Option<String>) {
+async fn serve_probe(mut socket: WebSocket, state: AppState, access: ProbeAccess) {
+    let ProbeAccess { name, token } = access;
     let hello = tokio::time::timeout(HELLO_TIMEOUT, read_hello(&mut socket)).await;
     let version = match hello {
         Ok(Ok(version)) => version,
@@ -70,11 +71,24 @@ async fn serve_probe(mut socket: WebSocket, state: AppState, name: Option<String
         }
     }
 
-    let (probe, mut outbox) = state.register_probe(name, version);
+    let (probe, mut outbox) = state.register_probe_with_token(name, token, version);
     let name = probe.name.as_deref().unwrap_or("-");
     info!(probe = %probe.id, name, version = %probe.version, "probe connected");
 
-    let reason = run_session(&mut socket, &state, &probe, &mut outbox, &mut blocklist).await;
+    // The token was checked when the connection was opened, and the tokens
+    // may have been replaced since. From here on, replacing them finds this
+    // probe among the connected ones.
+    let reason = if state.accepts_probe(probe.name.as_deref(), token.as_ref()) {
+        let reason = run_session(&mut socket, &state, &probe, &mut outbox, &mut blocklist).await;
+        // Whoever closed the outbox did so for one of two reasons.
+        if reason == REPLACED && !state.accepts_probe(probe.name.as_deref(), token.as_ref()) {
+            TOKEN_REMOVED
+        } else {
+            reason
+        }
+    } else {
+        TOKEN_REMOVED
+    };
 
     state.unregister_probe(&probe.id);
     info!(probe = %probe.id, name, reason, "probe disconnected");
@@ -129,6 +143,9 @@ async fn close(socket: &mut WebSocket, code: u16, reason: &'static str) {
     let _ = socket.send(Message::Close(Some(frame))).await;
 }
 
+const REPLACED: &str = "replaced by a newer connection with the same token";
+const TOKEN_REMOVED: &str = "the probe's token is no longer accepted";
+
 /// Relays measurement requests to the probe and its reports into the state
 /// until the connection ends. Returns why it ended.
 async fn run_session(
@@ -148,7 +165,7 @@ async fn run_session(
                 // The state drops the sending half when the same probe
                 // connects again.
                 let Some(message) = message else {
-                    return "replaced by a newer connection with the same token";
+                    return REPLACED;
                 };
                 if send(socket, &message).await.is_err() {
                     return "sending to the probe failed";

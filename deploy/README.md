@@ -105,9 +105,10 @@ systemctl edit pingbb-api
 Environment="PINGBB_API_OPTIONS=--anonymous --contact abuse@example.com --public-url https://ping.example"
 ```
 
-The tokens and locations files are read at startup, so
-`systemctl restart pingbb-api` after changing them; the blocklist is picked
-up by itself.
+The tokens, locations and blocklist files are picked up within seconds of a
+change: there is no need to restart the API for them, and a restart would
+fail the tests in progress. A mistake in one of them is reported in the log
+(`journalctl -u pingbb-api`), and the API keeps what the file held before.
 
 ## nginx
 

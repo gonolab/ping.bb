@@ -6,7 +6,7 @@
 //! made anew. None of it can be shared between several API instances.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::Duration;
 
 use axum::http::HeaderName;
@@ -22,7 +22,7 @@ use tokio::time::Instant;
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
-use crate::auth::Auth;
+use crate::auth::{Auth, Role, TokenDigest, TokenSet};
 use crate::limits::{Caller, Limiter, Limits, Quota, Refusal};
 use crate::locations::ProbeLocations;
 use crate::selection;
@@ -110,19 +110,30 @@ pub struct AppState(Arc<Inner>);
 struct Inner {
     config: Config,
     pages: Pages,
-    auth: Auth,
-    locations: ProbeLocations,
+    /// Replaced as a whole when the tokens file changes.
+    auth: RwLock<Arc<Auth>>,
     clock: Clock,
     // No two of these locks are ever held at the same time.
-    probes: Mutex<HashMap<String, ConnectedProbe>>,
+    probes: Mutex<Probes>,
     storage: Mutex<Storage>,
     limiter: Mutex<Limiter>,
     /// A channel so that the probes' connections hear of a new list.
     blocklist: watch::Sender<Arc<Blocklist>>,
 }
 
+/// The probes that are connected, and where the operator says probes are.
+/// Under one lock, so that a probe that connects while the locations change
+/// cannot end up with the place it had before.
+#[derive(Default)]
+struct Probes {
+    connected: HashMap<String, ConnectedProbe>,
+    locations: ProbeLocations,
+}
+
 struct ConnectedProbe {
     info: ProbeInfo,
+    /// The token the probe presented, if the API asks for tokens.
+    token: Option<TokenDigest>,
     outbox: mpsc::Sender<ApiMessage>,
 }
 
@@ -186,10 +197,12 @@ impl AppState {
         Self(Arc::new(Inner {
             pages: Pages::new(&config),
             config,
-            auth,
-            locations,
+            auth: RwLock::new(Arc::new(auth)),
             clock,
-            probes: Mutex::default(),
+            probes: Mutex::new(Probes {
+                connected: HashMap::new(),
+                locations,
+            }),
             storage: Mutex::new(storage),
             limiter: Mutex::new(limiter),
             blocklist: watch::Sender::default(),
@@ -227,8 +240,83 @@ impl AppState {
         })
     }
 
-    pub(crate) fn auth(&self) -> &Auth {
-        &self.0.auth
+    pub(crate) fn auth(&self) -> Arc<Auth> {
+        let auth = self.0.auth.read().unwrap_or_else(PoisonError::into_inner);
+        Arc::clone(&auth)
+    }
+
+    /// Replaces the tokens the API accepts, and drops the probes whose
+    /// token is no longer among them: taking a token off the list is how a
+    /// probe is turned away, and that should not wait for it to reconnect.
+    /// Returns how many were dropped, or `None` if the tokens are the same
+    /// as before or the API runs without authentication, which a file
+    /// cannot turn on.
+    pub fn set_tokens(&self, tokens: TokenSet) -> Option<usize> {
+        {
+            let mut auth = self.0.auth.write().unwrap_or_else(PoisonError::into_inner);
+            match &**auth {
+                Auth::Tokens(current) if *current != tokens => {}
+                Auth::Tokens(_) | Auth::Disabled => return None,
+            }
+            *auth = Arc::new(Auth::Tokens(tokens.clone()));
+        }
+
+        // After the swap: a probe that registers from here on is checked
+        // against the new tokens by its own connection.
+        let dropped: Vec<String> = {
+            let mut probes = self.probes();
+            let unlisted = |probe: &ConnectedProbe| match (&probe.info.name, &probe.token) {
+                (Some(name), Some(token)) => !tokens.lists(Role::Probe, name, token),
+                _ => false,
+            };
+            let ids: Vec<String> = probes
+                .connected
+                .values()
+                .filter(|probe| unlisted(probe))
+                .map(|probe| probe.info.id.clone())
+                .collect();
+            for id in &ids {
+                // Dropping the probe's outbox ends its connection.
+                probes.connected.remove(id);
+            }
+            ids
+        };
+        for id in &dropped {
+            self.fail_tests_of(id);
+        }
+        Some(dropped.len())
+    }
+
+    /// Whether the token a connected probe presented is still accepted.
+    /// Always true for a probe that needed none.
+    pub(crate) fn accepts_probe(&self, name: Option<&str>, token: Option<&TokenDigest>) -> bool {
+        match (&*self.auth(), name, token) {
+            (Auth::Tokens(tokens), Some(name), Some(token)) => {
+                tokens.lists(Role::Probe, name, token)
+            }
+            _ => true,
+        }
+    }
+
+    /// Replaces where the probes are said to be, for those connected now
+    /// and those to come. Returns whether anything is different.
+    ///
+    /// A measurement keeps the locations its probes had when it was made.
+    pub fn set_locations(&self, locations: ProbeLocations) -> bool {
+        let mut probes = self.probes();
+        if probes.locations == locations {
+            return false;
+        }
+        for probe in probes.connected.values_mut() {
+            probe.info.location = probe
+                .info
+                .name
+                .as_deref()
+                .and_then(|name| locations.get(name))
+                .cloned();
+        }
+        probes.locations = locations;
+        true
     }
 
     pub(crate) fn pages(&self) -> &Pages {
@@ -293,33 +381,45 @@ impl AppState {
         name: Option<String>,
         version: String,
     ) -> (ProbeInfo, mpsc::Receiver<ApiMessage>) {
-        let (outbox, inbox) = mpsc::channel(PROBE_OUTBOX_CAPACITY);
-        let location = name
-            .as_deref()
-            .and_then(|name| self.0.locations.get(name))
-            .cloned();
-        let info = ProbeInfo {
-            id: new_id(),
-            name,
-            version,
-            location,
-        };
-        let probe = ConnectedProbe {
-            info: info.clone(),
-            outbox,
-        };
+        self.register_probe_with_token(name, None, version)
+    }
 
-        let replaced = {
+    /// [`AppState::register_probe`], for a probe that presented `token`.
+    pub(crate) fn register_probe_with_token(
+        &self,
+        name: Option<String>,
+        token: Option<TokenDigest>,
+        version: String,
+    ) -> (ProbeInfo, mpsc::Receiver<ApiMessage>) {
+        let (outbox, inbox) = mpsc::channel(PROBE_OUTBOX_CAPACITY);
+
+        let (info, replaced) = {
             let mut probes = self.probes();
+            let location = name
+                .as_deref()
+                .and_then(|name| probes.locations.get(name))
+                .cloned();
+            let info = ProbeInfo {
+                id: new_id(),
+                name,
+                version,
+                location,
+            };
             let replaced = probes
+                .connected
                 .values()
                 .find(|other| info.name.is_some() && other.info.name == info.name)
                 .map(|other| other.info.id.clone());
             if let Some(old_id) = &replaced {
-                probes.remove(old_id);
+                probes.connected.remove(old_id);
             }
-            probes.insert(info.id.clone(), probe);
-            replaced
+            let probe = ConnectedProbe {
+                info: info.clone(),
+                token,
+                outbox,
+            };
+            probes.connected.insert(info.id.clone(), probe);
+            (info, replaced)
         };
         if let Some(old_id) = replaced {
             self.fail_tests_of(&old_id);
@@ -329,7 +429,7 @@ impl AppState {
 
     /// Removes a probe and fails the tests it will now never report on.
     pub fn unregister_probe(&self, probe_id: &str) {
-        self.probes().remove(probe_id);
+        self.probes().connected.remove(probe_id);
         self.fail_tests_of(probe_id);
     }
 
@@ -342,6 +442,7 @@ impl AppState {
 
     pub fn probes_info(&self) -> Vec<ProbeInfo> {
         self.probes()
+            .connected
             .values()
             .map(|probe| probe.info.clone())
             .collect()
@@ -372,7 +473,7 @@ impl AppState {
 
         let chosen: Vec<(ProbeInfo, mpsc::Sender<ApiMessage>)> = {
             let probes = self.probes();
-            let connected: Vec<&ConnectedProbe> = probes.values().collect();
+            let connected: Vec<&ConnectedProbe> = probes.connected.values().collect();
             let places: Vec<_> = connected
                 .iter()
                 .map(|probe| probe.info.location.as_ref())
@@ -463,7 +564,7 @@ impl AppState {
         stored(failed, "failing the tests of a measurement that timed out");
     }
 
-    fn probes(&self) -> MutexGuard<'_, HashMap<String, ConnectedProbe>> {
+    fn probes(&self) -> MutexGuard<'_, Probes> {
         lock(&self.0.probes)
     }
 

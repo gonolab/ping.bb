@@ -7,8 +7,8 @@
 //! be used for, what it records and whom to ask to have its traffic stopped.
 
 pub mod auth;
-pub mod blocklist;
 mod error;
+pub mod follow;
 pub mod limits;
 pub mod locations;
 mod probe_ws;

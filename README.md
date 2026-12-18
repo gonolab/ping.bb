@@ -118,9 +118,14 @@ Start the API with it:
 cargo run -p pingbb-api -- --tokens tokens.txt
 ```
 
-The file is read once at startup: restart the API after adding or removing a
-token. Probes reconnect on their own. The API refuses to start without
-either `--tokens` or `--no-auth`.
+The file is read again within five seconds of a change, with no restart: a
+token added to it works from then on, and a token taken out of it stops
+working. A probe whose token is taken out, or replaced by another under the
+same name, is disconnected at once; that is how to turn a probe away and
+what to do about a token that leaked. If the file is changed into something
+that cannot be read, the API says so in its log and keeps the tokens it had.
+
+The API refuses to start without either `--tokens` or `--no-auth`.
 
 A probe is listed under the name of its token (`"name":"tokyo-1"`), and has
 one connection at a time: when the same token connects again, the older
@@ -243,9 +248,11 @@ follows from it. Pass the file with `--locations`:
 cargo run -p pingbb-api -- --tokens tokens.txt --locations locations.json
 ```
 
-Like the tokens file it is read once at startup. A probe does not report its
-own location, which could not be trusted, and one that is not listed has
-none: it still runs measurements that ask for no location.
+Like the tokens file it is read again within five seconds of a change, and
+the probes that are connected move to where the file now says they are. A
+probe does not report its own location, which could not be trusted, and one
+that is not listed has none: it still runs measurements that ask for no
+location.
 
 A measurement says where it wants its probes with `locations`, a list of up
 to 16 places. Each place gives one or more of `continent` (`AF`, `AN`, `AS`,

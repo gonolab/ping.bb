@@ -30,7 +30,7 @@ use crate::state::AppState;
 
 /// Tokens are random, so a plain digest is enough: there is no low-entropy
 /// secret to protect with a slow hash.
-type TokenDigest = [u8; 32];
+pub(crate) type TokenDigest = [u8; 32];
 
 const TOKEN_BYTES: usize = 32;
 const MAX_NAME_LEN: usize = 32;
@@ -163,6 +163,13 @@ impl TokenSet {
         self.by_digest
             .values()
             .any(|identity| identity.role == role && identity.name == name)
+    }
+
+    /// Whether this very token is listed for `role` under `name`.
+    pub(crate) fn lists(&self, role: Role, name: &str, token: &TokenDigest) -> bool {
+        self.by_digest
+            .get(token)
+            .is_some_and(|identity| identity.role == role && identity.name == name)
     }
 
     /// How many tokens of a role are listed.
@@ -351,13 +358,24 @@ pub struct ProbeAccess {
     /// The name the probe's token is listed under; `None` when
     /// authentication is disabled.
     pub name: Option<String>,
+    /// The token it presented, to tell when that token is taken off the
+    /// list while the probe is connected.
+    pub(crate) token: Option<TokenDigest>,
 }
 
 impl FromRequestParts<AppState> for ProbeAccess {
     type Rejection = ApiError;
 
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
-        check(parts, state, Role::Probe).map(|name| Self { name })
+        let name = check(parts, state, Role::Probe)?;
+        let token = parts
+            .headers
+            .get(AUTHORIZATION)
+            .and_then(|value| bearer_token(value.as_bytes()))
+            .map(digest)
+            // Without authentication a token means nothing.
+            .filter(|_| name.is_some());
+        Ok(Self { name, token })
     }
 }
 

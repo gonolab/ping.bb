@@ -1562,6 +1562,215 @@ async fn a_probe_is_told_the_blocked_addresses_when_it_connects_and_when_they_ch
     );
 }
 
+/// An API with the tokens of two probes and one client, as a running API
+/// would have read them from its tokens file.
+struct Tokens {
+    api: TestApi,
+    tokyo: NewToken,
+    osaka: NewToken,
+    client: NewToken,
+}
+
+impl Tokens {
+    async fn start() -> Self {
+        let (tokyo, osaka, client) = (
+            NewToken::generate().unwrap(),
+            NewToken::generate().unwrap(),
+            NewToken::generate().unwrap(),
+        );
+        let file = format!(
+            "probe tokyo-1 {}\nprobe osaka-1 {}\nclient website {}\n",
+            tokyo.digest, osaka.digest, client.digest
+        );
+        let auth = Auth::Tokens(TokenSet::parse(&file).unwrap());
+        let state = AppState::new(Config::default(), auth);
+        let api = TestApi::serve_state(state, Some(client.secret.clone()), None).await;
+        Self {
+            api,
+            tokyo,
+            osaka,
+            client,
+        }
+    }
+
+    /// What editing the tokens file to hold `lines` leads to.
+    fn replace(&self, lines: &[String]) -> Option<usize> {
+        let tokens = TokenSet::parse(&lines.join("\n")).unwrap();
+        self.api.state.set_tokens(tokens)
+    }
+
+    async fn connect(&self, token: &NewToken) -> FakeProbe {
+        let mut probe = self.api.open_socket_as(Some(&token.secret)).await.unwrap();
+        probe.say_hello().await;
+        probe
+    }
+}
+
+#[tokio::test]
+async fn a_token_added_while_the_api_runs_is_accepted() {
+    let tokens = Tokens::start().await;
+    let api = &tokens.api;
+    let (probe, client) = (NewToken::generate().unwrap(), NewToken::generate().unwrap());
+    let limits = async |token: &NewToken| {
+        let (status, _headers, _body) = api
+            .request_as(Some(&token.secret), "GET", "/v1/limits", None)
+            .await;
+        status
+    };
+    assert_eq!(limits(&client).await, StatusCode::UNAUTHORIZED);
+    assert!(api.open_socket_as(Some(&probe.secret)).await.is_err());
+
+    let dropped = tokens.replace(&[
+        format!("probe tokyo-1 {}", tokens.tokyo.digest),
+        format!("probe osaka-1 {}", tokens.osaka.digest),
+        format!("probe kyoto-1 {}", probe.digest),
+        format!("client website {}", tokens.client.digest),
+        format!("client dashboard {}", client.digest),
+    ]);
+
+    assert_eq!(dropped, Some(0));
+    assert_eq!(limits(&client).await, StatusCode::OK);
+    assert_eq!(limits(&tokens.client).await, StatusCode::OK);
+    tokens.connect(&probe).await;
+    api.wait_for_probes(1).await;
+}
+
+#[tokio::test]
+async fn a_probe_whose_token_is_taken_off_the_list_is_disconnected() {
+    let tokens = Tokens::start().await;
+    let api = &tokens.api;
+    let mut tokyo = tokens.connect(&tokens.tokyo).await;
+    let mut osaka = tokens.connect(&tokens.osaka).await;
+    api.wait_for_probes(2).await;
+    // A test the probe that is about to go will never report on.
+    let (status, created) = api
+        .create(json!({ "type": "ping", "target": "example.com", "limit": 2 }))
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{created}");
+
+    let dropped = tokens.replace(&[
+        format!("probe tokyo-1 {}", tokens.tokyo.digest),
+        format!("client website {}", tokens.client.digest),
+    ]);
+
+    assert_eq!(dropped, Some(1));
+    assert_eq!(
+        osaka.close_reason().await,
+        "the probe's token is no longer accepted"
+    );
+    let (_status, probes) = api.get("/v1/probes").await;
+    let names: Vec<&str> = probes
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|probe| probe["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["tokyo-1"]);
+    // Its test is failed at once, not left to time out.
+    let path = format!("/v1/measurements/{}", created["id"].as_str().unwrap());
+    let (_status, measurement) = api.get(&path).await;
+    let of_osaka = measurement["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|result| result["probe"]["name"] == "osaka-1")
+        .unwrap();
+    assert_eq!(of_osaka["status"], "failed", "{measurement}");
+
+    // It is not let back in, and the other probe was left alone.
+    assert!(
+        api.open_socket_as(Some(&tokens.osaka.secret))
+            .await
+            .is_err()
+    );
+    assert_eq!(tokyo.receive().await["type"], "measure");
+    tokyo.expect_silence().await;
+}
+
+#[tokio::test]
+async fn a_probe_whose_token_is_replaced_under_the_same_name_is_disconnected() {
+    let tokens = Tokens::start().await;
+    let mut old = tokens.connect(&tokens.tokyo).await;
+    tokens.api.wait_for_probes(1).await;
+    let rotated = NewToken::generate().unwrap();
+
+    // What one does about a token that leaked.
+    let dropped = tokens.replace(&[
+        format!("probe tokyo-1 {}", rotated.digest),
+        format!("probe osaka-1 {}", tokens.osaka.digest),
+        format!("client website {}", tokens.client.digest),
+    ]);
+
+    assert_eq!(dropped, Some(1));
+    assert_eq!(
+        old.close_reason().await,
+        "the probe's token is no longer accepted"
+    );
+    tokens.connect(&rotated).await;
+    tokens.api.wait_for_probes(1).await;
+}
+
+#[tokio::test]
+async fn the_same_tokens_again_change_nothing() {
+    let tokens = Tokens::start().await;
+    let mut tokyo = tokens.connect(&tokens.tokyo).await;
+    tokens.api.wait_for_probes(1).await;
+
+    // Another order, as after tidying the file.
+    let dropped = tokens.replace(&[
+        format!("client website {}", tokens.client.digest),
+        format!("probe osaka-1 {}", tokens.osaka.digest),
+        format!("probe tokyo-1 {}", tokens.tokyo.digest),
+    ]);
+
+    assert_eq!(dropped, None);
+    tokyo.expect_silence().await;
+    // Nor can a tokens file turn on what the API was started without.
+    let open = TestApi::start().await;
+    assert_eq!(open.state.set_tokens(TokenSet::default()), None);
+    open.connect_probe().await;
+}
+
+#[tokio::test]
+async fn new_locations_reach_the_probes_that_are_connected() {
+    let (api, _probes) = TestApi::start_with_fleet().await;
+    let place = async |name: &str| {
+        let (_status, probes) = api.get("/v1/probes").await;
+        let probe = probes
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|probe| probe["name"] == name)
+            .unwrap()
+            .clone();
+        probe["location"]["city"].clone()
+    };
+    assert_eq!(place("tokyo-2").await, "Tokyo");
+
+    let moved = ProbeLocations::parse(
+        r#"{
+            "tokyo-1": { "country": "JP", "city": "Tokyo" },
+            "tokyo-2": { "country": "JP", "city": "Osaka" }
+        }"#,
+    )
+    .unwrap();
+    assert!(api.state.set_locations(moved.clone()));
+
+    assert_eq!(place("tokyo-2").await, "Osaka");
+    // A probe taken out of the file is no longer anywhere.
+    assert_eq!(place("frankfurt-1").await, Value::Null);
+    let (status, body) = api
+        .create(json!({
+            "type": "ping", "target": "example.com", "locations": [{ "city": "Osaka" }]
+        }))
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["probesCount"], 1, "{body}");
+
+    // The same file again is no change.
+    assert!(!api.state.set_locations(moved));
+}
+
 #[tokio::test]
 async fn a_probe_is_told_where_the_service_is_described() {
     let config = Config {

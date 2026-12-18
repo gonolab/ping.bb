@@ -1,56 +1,60 @@
-//! Following the blocklist file.
+//! Following the files the API is configured with.
 //!
-//! What the file holds is described at [`pingbb_proto::blocklist`]. The API
-//! reads it when it starts and looks at it again every few seconds, so that
-//! somebody who asks to be left alone is left alone without a restart, which
-//! would drop every probe and forget every result.
+//! The tokens, the probe locations and the blocklist are files an operator
+//! edits while the API runs. The API reads each when it starts and looks at
+//! it again every few seconds, so that a new token works, and somebody who
+//! asks to be left alone is left alone, without a restart, which would drop
+//! every probe and fail every test in progress.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use pingbb_proto::blocklist::Blocklist;
-use tracing::{error, info};
+use tracing::error;
 
-use crate::state::AppState;
-
-/// How often the file is looked at.
+/// How often a file is looked at.
 pub const RELOAD_INTERVAL: Duration = Duration::from_secs(5);
 
-/// The blocklist file and what it last held.
-pub struct BlocklistFile {
+/// Turns the text of a file into what it stands for, or says what is wrong
+/// with it.
+pub type Parse<T> = fn(&str) -> Result<T, String>;
+
+/// A file and what it last held.
+pub struct FollowedFile<T> {
     path: PathBuf,
+    parse: Parse<T>,
     /// The contents when the file was last looked at, or why it could not
     /// be read. Kept to tell when either changes.
     seen: Result<String, String>,
 }
 
-/// What looking at the file again found.
+/// What looking at a file again found.
 #[derive(Debug, PartialEq, Eq)]
-pub enum Change {
+pub enum Change<T> {
     Unchanged,
-    /// The file holds a new list.
-    Replaced(Blocklist),
-    /// The file changed into something that cannot be used, so the list
-    /// stays as it was. Reported once, not on every look.
+    /// The file holds something new.
+    Replaced(T),
+    /// The file changed into something that cannot be used, so what it held
+    /// before stays in force. Reported once, not on every look.
     Rejected(String),
 }
 
-impl BlocklistFile {
+impl<T: Send + 'static> FollowedFile<T> {
     /// Reads the file for the first time. A file that cannot be used is an
-    /// error here: an API that starts without the list it was told to
-    /// enforce would measure what it must not.
-    pub fn open(path: &Path) -> Result<(Self, Blocklist), String> {
+    /// error here: an API that starts without what it was told to enforce
+    /// would let in, or measure, what it must not.
+    pub fn open(path: &Path, parse: Parse<T>) -> Result<(Self, T), String> {
         let text = read(path)?;
-        let list = Blocklist::parse(&text).map_err(|error| error.to_string())?;
+        let parsed = parse(&text)?;
         let file = Self {
             path: path.to_owned(),
+            parse,
             seen: Ok(text),
         };
-        Ok((file, list))
+        Ok((file, parsed))
     }
 
     /// Reads the file again.
-    pub async fn check(&mut self) -> Change {
+    pub async fn check(&mut self) -> Change<T> {
         let path = self.path.clone();
         // Off the async threads: the file may sit on a slow disk.
         let now = tokio::task::spawn_blocking(move || read(&path))
@@ -62,23 +66,23 @@ impl BlocklistFile {
     /// Compares what the file holds `now` with what it held before. The
     /// contents are compared, not the modification time, which does not
     /// always move when a file is replaced.
-    fn digest(&mut self, now: Result<String, String>) -> Change {
+    fn digest(&mut self, now: Result<String, String>) -> Change<T> {
         if now == self.seen {
             return Change::Unchanged;
         }
         self.seen = now;
         match &self.seen {
-            Ok(text) => match Blocklist::parse(text) {
-                Ok(list) => Change::Replaced(list),
-                Err(error) => Change::Rejected(error.to_string()),
+            Ok(text) => match (self.parse)(text) {
+                Ok(parsed) => Change::Replaced(parsed),
+                Err(problem) => Change::Rejected(problem),
             },
             Err(problem) => Change::Rejected(problem.clone()),
         }
     }
 
-    /// Starts the background task that keeps the API's blocklist in step
-    /// with the file.
-    pub fn follow(mut self, state: AppState) {
+    /// Starts the background task that hands what the file holds to `apply`
+    /// whenever it changes. `what` names the file in the log.
+    pub fn follow(mut self, what: &'static str, mut apply: impl FnMut(T) + Send + 'static) {
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(RELOAD_INTERVAL);
             // The first tick is immediate, and the file was only just read.
@@ -87,17 +91,11 @@ impl BlocklistFile {
                 ticker.tick().await;
                 match self.check().await {
                     Change::Unchanged => {}
-                    Change::Replaced(list) => {
-                        let (names, networks) = (list.domain_count(), list.networks().len());
-                        // Not if only a comment changed.
-                        if state.set_blocklist(list) {
-                            info!(names, networks, "blocklist reloaded");
-                        }
-                    }
+                    Change::Replaced(parsed) => apply(parsed),
                     Change::Rejected(problem) => error!(
                         file = %self.path.display(),
                         problem,
-                        "the blocklist file cannot be used; keeping the list as it was"
+                        "the {what} file cannot be used; keeping what it held before"
                     ),
                 }
             }
@@ -111,11 +109,18 @@ fn read(path: &Path) -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
+    use pingbb_proto::blocklist::Blocklist;
+
     use super::*;
 
-    fn file(text: &str) -> BlocklistFile {
-        BlocklistFile {
+    fn parse(text: &str) -> Result<Blocklist, String> {
+        Blocklist::parse(text).map_err(|error| error.to_string())
+    }
+
+    fn file(text: &str) -> FollowedFile<Blocklist> {
+        FollowedFile {
             path: PathBuf::from("blocklist"),
+            parse,
             seen: Ok(text.to_owned()),
         }
     }
