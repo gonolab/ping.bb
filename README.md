@@ -140,6 +140,8 @@ Results never describe the network a probe sits in:
   they would give away most of the probe's address. The API takes them out
   before it stores a result, so this holds for every probe. The hop's
   round-trip times stay.
+- A ping sent with a `ttl` of 1 reaches that same gateway and nothing
+  else, so its result does not say who turned the packets back either.
 - The address of a probe's system resolver is never reported, and an answer
   from it that contains a private address fails the measurement.
 - Reverse lookups of private addresses are refused.

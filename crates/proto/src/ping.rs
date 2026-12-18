@@ -147,7 +147,8 @@ pub enum PacketOutcome {
     /// Here and in `TimeExceeded`, `from` is who answered. It is left out
     /// when that address is private: a probe does not reveal the layout of
     /// the network it sits in. The API leaves it out as well when it is in
-    /// the network the probe connects from.
+    /// the network the probe connects from, and for a ping that was sent
+    /// with a TTL of 1, which only reaches the probe's own gateway.
     Unreachable {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         from: Option<IpAddr>,

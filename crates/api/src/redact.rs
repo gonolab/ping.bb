@@ -10,6 +10,9 @@
 //! address a probe connects from, and because it then holds for every
 //! probe, whatever its version and whoever runs it.
 //!
+//! A ping that is sent with a TTL of 1 gets no further than that gateway
+//! either, which then says who it is; see [`own_gateway`].
+//!
 //! Two things it does not do. A probe that connects over IPv4 and traces a
 //! path over IPv6, or the other way round, has an address the API never
 //! saw: of that path only the first hop is taken out. And nothing hides a
@@ -18,7 +21,7 @@
 
 use std::net::IpAddr;
 
-use pingbb_proto::measurement::MeasurementResult;
+use pingbb_proto::measurement::{MeasurementRequest, MeasurementResult};
 use pingbb_proto::mtr::MtrResult;
 use pingbb_proto::ping::{PacketOutcome, PingResult};
 use pingbb_proto::traceroute::{HopProbe, TracerouteResult};
@@ -47,6 +50,28 @@ pub(crate) fn own_network(result: &mut MeasurementResult, probe: IpAddr) {
         MeasurementResult::Mtr(result) => mtr(result, near),
         // Neither names a router on the way.
         MeasurementResult::Dns(_) | MeasurementResult::Http(_) => {}
+    }
+}
+
+/// Takes out of the result of a ping who turned its packets back, if
+/// `request` had them sent with a TTL of 1: that is the probe's gateway,
+/// as the first hop of a traceroute is, whatever network it is in. A ping
+/// with a longer leash names a router further away, as any traceroute does.
+pub(crate) fn own_gateway(result: &mut MeasurementResult, request: &MeasurementRequest) {
+    let (MeasurementResult::Ping(result), MeasurementRequest::Ping(options)) = (result, request)
+    else {
+        return;
+    };
+    if options.ttl != 1 {
+        return;
+    }
+    let target = result.resolved_address.to_canonical();
+    for packet in &mut result.packets {
+        if let PacketOutcome::TimeExceeded { from } = &mut packet.outcome
+            && from.is_some_and(|address| address.to_canonical() != target)
+        {
+            *from = None;
+        }
     }
 }
 
@@ -275,6 +300,39 @@ mod tests {
         ]));
 
         assert_eq!(redacted("198.51.100.7", reported), expected);
+    }
+
+    #[test]
+    fn a_ping_that_goes_one_hop_does_not_say_who_the_gateway_is() {
+        let result = |from: Option<&str>| {
+            let mut exceeded = json!({ "seq": 0, "status": "timeExceeded" });
+            if let Some(from) = from {
+                exceeded["from"] = json!(from);
+            }
+            json!({
+                "type": "ping",
+                "target": "example.com",
+                "resolvedAddress": "192.0.2.1",
+                "packets": [exceeded, { "seq": 1, "status": "timeout" }],
+                "stats": { "sent": 2, "received": 0, "lossPercent": 100.0, "rtt": null },
+            })
+        };
+        let after = |ttl: u8, from: &str| {
+            let request = json!({ "type": "ping", "target": "example.com", "ttl": ttl });
+            let request: MeasurementRequest = serde_json::from_value(request).unwrap();
+            let mut result: MeasurementResult = serde_json::from_value(result(Some(from))).unwrap();
+            own_gateway(&mut result, &request);
+            serde_json::to_value(&result).unwrap()
+        };
+
+        // A gateway in another network than the one the probe connects
+        // from, which the rule for neighbours would not catch.
+        assert_eq!(after(1, "203.0.113.9"), result(None));
+        // Further out it is a router like any on the way.
+        assert_eq!(after(2, "203.0.113.9"), result(Some("203.0.113.9")));
+        assert_eq!(after(64, "203.0.113.9"), result(Some("203.0.113.9")));
+        // The target is named by the result anyway.
+        assert_eq!(after(1, "192.0.2.1"), result(Some("192.0.2.1")));
     }
 
     #[test]

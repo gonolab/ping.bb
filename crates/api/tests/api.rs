@@ -458,6 +458,46 @@ async fn a_probe_reports_once_on_what_it_was_asked_and_on_nothing_else() {
 }
 
 #[tokio::test]
+async fn a_ping_sent_one_hop_far_does_not_name_the_probes_gateway() {
+    let api = TestApi::start().await;
+    let mut probe = api.connect_probe().await;
+    let result = |from: Option<&str>| {
+        let mut exceeded = json!({ "seq": 0, "status": "timeExceeded" });
+        if let Some(from) = from {
+            exceeded["from"] = json!(from);
+        }
+        json!({
+            "type": "ping",
+            "target": "ping.bb",
+            "resolvedAddress": "192.0.2.1",
+            "packets": [exceeded],
+            "stats": { "sent": 1, "received": 0, "lossPercent": 100.0, "rtt": null },
+        })
+    };
+
+    for (ttl, shown) in [(1, None), (3, Some("203.0.113.9"))] {
+        let (_status, created) = api
+            .create(json!({ "type": "ping", "target": "ping.bb", "packets": 1, "ttl": ttl }))
+            .await;
+        let id = created["id"].as_str().unwrap().to_owned();
+        probe.receive().await;
+        probe
+            .send(json!({
+                "type": "report",
+                "measurementId": id,
+                "state": { "status": "finished", "result": result(Some("203.0.113.9")) },
+            }))
+            .await;
+
+        let path = format!("/v1/measurements/{id}");
+        let finished = api
+            .eventually(&path, |measurement| measurement["status"] == "finished")
+            .await;
+        assert_eq!(finished["results"][0]["result"], result(shown), "ttl {ttl}");
+    }
+}
+
+#[tokio::test]
 async fn a_probe_that_disconnects_fails_its_test() {
     let api = TestApi::start().await;
     let mut probe = api.connect_probe().await;

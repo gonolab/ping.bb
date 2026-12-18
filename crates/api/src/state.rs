@@ -16,7 +16,8 @@ use axum::http::HeaderName;
 use pingbb_proto::blocklist::Blocklist;
 use pingbb_proto::location::LocationFilter;
 use pingbb_proto::measurement::{
-    Measurement, MeasurementCreated, MeasurementRequest, MeasurementStatus, ProbeInfo, TestState,
+    Measurement, MeasurementCreated, MeasurementRequest, MeasurementResult, MeasurementStatus,
+    ProbeInfo, TestState,
 };
 use pingbb_proto::rate::{Buckets, Rate, address_key, ipv6_network};
 use pingbb_proto::version::Version;
@@ -1104,6 +1105,15 @@ impl AppState {
                 state = failed(BLOCKED_ADDRESS);
             } else {
                 redact::own_network(result, address);
+                // Only a ping can be asked for a TTL, and what was asked
+                // for is not the probe's to say.
+                if matches!(result, MeasurementResult::Ping(_)) {
+                    let asked = self.storage().request_of(measurement_id);
+                    let asked = stored(asked, "reading what a measurement asked for");
+                    if let Some(asked) = asked {
+                        redact::own_gateway(result, &asked);
+                    }
+                }
             }
         }
         self.record_report(&probe.id, measurement_id, state)
@@ -1263,7 +1273,6 @@ fn failed(error: &str) -> TestState {
 
 #[cfg(test)]
 mod tests {
-    use pingbb_proto::measurement::MeasurementResult;
     use pingbb_proto::ping::{PingOptions, PingResult, PingStats};
 
     use super::*;
