@@ -75,6 +75,47 @@ install -m 0640 -o root -g pingbb /dev/null /etc/pingbb/blocklist.txt
 echo '{}' | install -m 0640 -o root -g pingbb /dev/stdin /etc/pingbb/locations.json
 ```
 
+### The proxy's secret
+
+The API tells callers without a token apart by address, and behind nginx
+every connection comes from nginx: the address is whatever
+`X-Forwarded-For` says. Anything else on the machine that can connect to
+port 8080 could say whatever it likes there, and be a new caller with a
+fresh allowance every time. So nginx shows the API a secret, and the API
+believes the header only on requests that carry it; any other request is
+counted by the address it really came from.
+
+The secret, for the API:
+
+```bash
+install -m 0640 -o root -g pingbb /dev/null /etc/pingbb/proxy-secret
+```
+
+```bash
+openssl rand -hex 32 > /etc/pingbb/proxy-secret
+```
+
+And the same secret as the line nginx includes, for root alone:
+
+```bash
+install -m 0600 /dev/null /etc/pingbb/proxy-secret.nginx
+```
+
+```bash
+echo "proxy_set_header X-Pingbb-Proxy-Secret \"$(cat /etc/pingbb/proxy-secret)\";" > /etc/pingbb/proxy-secret.nginx
+```
+
+If the line goes into a site file directly instead, as a hosting panel may
+want it, see that others on the machine cannot read that file. The secret
+is read when the API starts: restart the API and reload nginx after
+changing it.
+
+Should nginx not send it, nothing breaks, but every caller without a token
+shares the one allowance of `127.0.0.1`, and the API's log says once that a
+request came without the proxy's secret.
+
+### Tokens and locations
+
 Create a token for the probe and one for yourself:
 
 ```bash
@@ -156,9 +197,15 @@ Check it from another machine:
 curl -s https://api.example.com/v1/limits -H "Authorization: Bearer $PINGBB_TOKEN"
 ```
 
-The API listens on `127.0.0.1` because it believes `X-Forwarded-For`. That
-is only as good as the machine: anything else on it that can connect to
-port 8080 can claim any address.
+The API listens on `127.0.0.1` and believes `X-Forwarded-For` only from
+nginx, which shows it the secret set up above. Check that this holds: a
+request sent to port 8080 directly, claiming an address, must show up in
+`journalctl -u pingbb-api` as `caller=anonymous:127.0.0.1` and not as the
+address it claims.
+
+```bash
+curl -s -X POST http://127.0.0.1:8080/v1/measurements -H 'Content-Type: application/json' -H 'X-Forwarded-For: 192.0.2.1' -d '{"type":"ping","target":"example.com"}'
+```
 
 ## The probe
 

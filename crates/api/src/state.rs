@@ -22,7 +22,7 @@ use tokio::time::Instant;
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
-use crate::auth::{Auth, Role, TokenDigest, TokenSet};
+use crate::auth::{Auth, ProxySecret, Role, TokenDigest, TokenSet};
 use crate::limits::{Caller, Cost, Limiter, Limits, Quota, Refusal};
 use crate::locations::ProbeLocations;
 use crate::metrics::{Gauges, Loss, Metrics};
@@ -56,6 +56,9 @@ pub struct Config {
     /// address in, such as `X-Forwarded-For`. Without it the address is that
     /// of the connection, which behind a proxy is the proxy's own.
     pub client_ip_header: Option<HeaderName>,
+    /// What the reverse proxy shows to be believed about that address. If
+    /// there is none, every request is believed.
+    pub proxy_secret: Option<ProxySecret>,
     /// How to reach whoever runs this API, for the pages that people who
     /// use it, or are measured by it, are sent to.
     pub contact: Option<Contact>,
@@ -73,6 +76,7 @@ impl Default for Config {
             limits: Limits::default(),
             anonymous: false,
             client_ip_header: None,
+            proxy_secret: None,
             contact: None,
             public_url: None,
         }

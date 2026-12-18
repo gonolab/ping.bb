@@ -17,16 +17,18 @@ use std::collections::HashMap;
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use axum::extract::{ConnectInfo, FromRequestParts};
 use axum::http::HeaderName;
 use axum::http::header::AUTHORIZATION;
 use axum::http::request::Parts;
 use sha2::{Digest, Sha256};
+use tracing::warn;
 
 use crate::error::ApiError;
 use crate::limits::Caller;
-use crate::state::AppState;
+use crate::state::{AppState, Config};
 
 /// Tokens are random, so a plain digest is enough: there is no low-entropy
 /// secret to protect with a slow hash.
@@ -40,6 +42,10 @@ const TOKEN_BYTES: usize = 32;
 const MAX_NAME_LEN: usize = 32;
 /// Longer credentials are refused without being hashed.
 const MAX_TOKEN_LEN: usize = 256;
+
+/// So that the warning about a proxy that does not send its secret is
+/// logged once, not for every request.
+static WARNED_ABOUT_PROXY: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Role {
@@ -360,7 +366,7 @@ impl FromRequestParts<AppState> for ClientAccess {
         };
         let caller = match name {
             Some(name) => Caller::Client(name),
-            None => Caller::anonymous(client_address(parts, config.client_ip_header.as_ref())),
+            None => Caller::anonymous(client_address(parts, config)),
         };
         // Counted here, so that no endpoint a client can call is left out.
         state
@@ -373,13 +379,91 @@ impl FromRequestParts<AppState> for ClientAccess {
     }
 }
 
+/// The header in which the reverse proxy shows that a request came through
+/// it; see [`ProxySecret`].
+pub const PROXY_SECRET_HEADER: HeaderName = HeaderName::from_static("x-pingbb-proxy-secret");
+
+/// What the reverse proxy sends along with every request to show that the
+/// client address it reports can be believed.
+///
+/// The API listens on loopback, but so can anything else on its machine
+/// connect there, and say in `X-Forwarded-For` whatever address it likes:
+/// each lie is a caller with a fresh allowance. With a secret that only the
+/// proxy and the API know, a request that does not carry it is counted by
+/// the address it really came from.
+///
+/// Only the digest is kept, and digests are what is compared, so that
+/// neither a debugger's view of the configuration nor the time a comparison
+/// takes gives the secret away.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ProxySecret(TokenDigest);
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "expected a secret of {MIN_PROXY_SECRET_LEN} to {MAX_TOKEN_LEN} letters, digits and \
+     punctuation, without spaces"
+)]
+pub struct ProxySecretError;
+
+/// Shorter than this is too easy to guess, one request at a time.
+const MIN_PROXY_SECRET_LEN: usize = 24;
+
+impl ProxySecret {
+    /// Reads a secret from the contents of its file. Whitespace around it,
+    /// such as the newline an editor adds, is not part of it.
+    pub fn parse(text: &str) -> Result<Self, ProxySecretError> {
+        let secret = text.trim();
+        let plain = secret.bytes().all(|b| b.is_ascii_graphic());
+        if !plain || !(MIN_PROXY_SECRET_LEN..=MAX_TOKEN_LEN).contains(&secret.len()) {
+            return Err(ProxySecretError);
+        }
+        Ok(Self(digest(secret.as_bytes())))
+    }
+
+    fn is(&self, presented: &[u8]) -> bool {
+        presented.len() <= MAX_TOKEN_LEN && digest(presented) == self.0
+    }
+}
+
+impl fmt::Debug for ProxySecret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ProxySecret(..)")
+    }
+}
+
 /// The address a request comes from.
 ///
 /// That is the peer of the connection, unless the API is told which header
 /// its reverse proxy reports the client in. Of that header only the last
 /// address counts: it is the one the proxy itself added, while anything
 /// before it was sent by the client and could say whatever suits it.
-fn client_address(parts: &Parts, header: Option<&HeaderName>) -> IpAddr {
+///
+/// If the proxy has a secret to show, the header is only believed on a
+/// request that shows it.
+pub(crate) fn client_address(parts: &Parts, config: &Config) -> IpAddr {
+    let through_proxy = match &config.proxy_secret {
+        Some(secret) => {
+            // Exactly one: a second copy is not something the proxy sends.
+            let mut presented = parts.headers.get_all(PROXY_SECRET_HEADER).iter();
+            let shown = presented
+                .next()
+                .filter(|_| presented.next().is_none())
+                .is_some_and(|value| secret.is(value.as_bytes()));
+            if !shown
+                && config.client_ip_header.is_some()
+                && !WARNED_ABOUT_PROXY.swap(true, Ordering::Relaxed)
+            {
+                warn!(
+                    "a request came without the proxy's secret, so the address it claims is \
+                     not believed: if every caller now shares one allowance, the reverse proxy \
+                     is not sending the secret (logged once)"
+                );
+            }
+            shown
+        }
+        None => true,
+    };
+    let header = config.client_ip_header.as_ref().filter(|_| through_proxy);
     let forwarded = header
         .and_then(|name| parts.headers.get_all(name).iter().next_back())
         .and_then(|value| value.to_str().ok())
@@ -550,6 +634,33 @@ mod tests {
     }
 
     #[test]
+    fn a_proxy_secret_is_told_from_anything_else() {
+        let secret = ProxySecret::parse("  correct-horse-battery-staple-9\n").unwrap();
+
+        assert!(secret.is(b"correct-horse-battery-staple-9"));
+        assert!(!secret.is(b"correct-horse-battery-staple-8"));
+        assert!(!secret.is(b""));
+        assert!(!secret.is(&[b'a'; 10_000]));
+        // What is kept and printed is not the secret.
+        assert_eq!(format!("{secret:?}"), "ProxySecret(..)");
+    }
+
+    #[test]
+    fn a_secret_that_is_short_or_would_not_fit_a_header_is_refused() {
+        let long = "a".repeat(MAX_TOKEN_LEN + 1);
+        for text in [
+            "",
+            "   ",
+            "short",
+            "has a space in it, which no header value keeps",
+            &long,
+        ] {
+            assert_eq!(ProxySecret::parse(text), Err(ProxySecretError), "{text:?}");
+        }
+        assert!(ProxySecret::parse(&"a".repeat(MIN_PROXY_SECRET_LEN)).is_ok());
+    }
+
+    #[test]
     fn the_scheme_is_case_insensitive() {
         let (auth, probe, _client) = tokens();
         let header = format!("bearer {}", probe.secret);
@@ -653,51 +764,57 @@ mod tests {
         text.parse().unwrap()
     }
 
+    /// An API told that its proxy reports clients in `X-Forwarded-For`.
+    fn behind_a_proxy() -> Config {
+        Config {
+            client_ip_header: Some(HeaderName::from_static("x-forwarded-for")),
+            ..Config::default()
+        }
+    }
+
     #[test]
     fn a_client_is_the_peer_of_its_connection_by_default() {
-        let header = None;
+        let config = Config::default();
 
         let parts = request_from("203.0.113.5", &[]);
-        assert_eq!(client_address(&parts, header), address("203.0.113.5"));
+        assert_eq!(client_address(&parts, &config), address("203.0.113.5"));
 
         // A header nobody told the API to trust says nothing.
         let parts = request_from("203.0.113.5", &["192.0.2.1"]);
-        assert_eq!(client_address(&parts, header), address("203.0.113.5"));
+        assert_eq!(client_address(&parts, &config), address("203.0.113.5"));
     }
 
     #[test]
     fn behind_a_proxy_a_client_is_the_last_address_the_header_names() {
-        let name = HeaderName::from_static("x-forwarded-for");
-        let header = Some(&name);
+        let config = behind_a_proxy();
 
         let parts = request_from("127.0.0.1", &["192.0.2.1"]);
-        assert_eq!(client_address(&parts, header), address("192.0.2.1"));
+        assert_eq!(client_address(&parts, &config), address("192.0.2.1"));
 
         // Everything before the last address came from the client.
         let parts = request_from("127.0.0.1", &["198.51.100.9, 10.0.0.1 ,192.0.2.1"]);
-        assert_eq!(client_address(&parts, header), address("192.0.2.1"));
+        assert_eq!(client_address(&parts, &config), address("192.0.2.1"));
         let parts = request_from("127.0.0.1", &["198.51.100.9", "2001:db8::7"]);
-        assert_eq!(client_address(&parts, header), address("2001:db8::7"));
+        assert_eq!(client_address(&parts, &config), address("2001:db8::7"));
 
         // Some proxies report the port too.
         let parts = request_from("127.0.0.1", &["192.0.2.1:51234"]);
-        assert_eq!(client_address(&parts, header), address("192.0.2.1"));
+        assert_eq!(client_address(&parts, &config), address("192.0.2.1"));
         let parts = request_from("127.0.0.1", &["[2001:db8::7]:51234"]);
-        assert_eq!(client_address(&parts, header), address("2001:db8::7"));
+        assert_eq!(client_address(&parts, &config), address("2001:db8::7"));
     }
 
     #[test]
     fn a_missing_or_unreadable_header_falls_back_to_the_peer() {
-        let name = HeaderName::from_static("x-forwarded-for");
-        let header = Some(&name);
+        let config = behind_a_proxy();
 
         let parts = request_from("203.0.113.5", &[]);
-        assert_eq!(client_address(&parts, header), address("203.0.113.5"));
+        assert_eq!(client_address(&parts, &config), address("203.0.113.5"));
         let parts = request_from("203.0.113.5", &["192.0.2.1, unknown"]);
-        assert_eq!(client_address(&parts, header), address("203.0.113.5"));
+        assert_eq!(client_address(&parts, &config), address("203.0.113.5"));
 
         // Without even a peer, everyone is the same nobody.
         let (parts, ()) = axum::http::Request::new(()).into_parts();
-        assert_eq!(client_address(&parts, header), address("0.0.0.0"));
+        assert_eq!(client_address(&parts, &config), address("0.0.0.0"));
     }
 }

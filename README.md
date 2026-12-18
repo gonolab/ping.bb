@@ -225,9 +225,24 @@ cargo run -p pingbb-api -- --tokens tokens.txt --anonymous --client-ip-header X-
 ```
 
 Only the last address in that header is used: it is the one the proxy
-added, and anything before it was sent by the client. Set the flag only when
-the API cannot be reached except through the proxy, since anyone who could
-would be free to claim any address.
+added, and anything before it was sent by the client.
+
+That still believes every request that reaches the API, and on the proxy's
+own machine anything can: a process that connects to the API's port
+directly can claim to be any address, each with a fresh allowance. Give the
+proxy a secret to show:
+
+```bash
+cargo run -p pingbb-api -- --tokens tokens.txt --anonymous --client-ip-header X-Forwarded-For --proxy-secret-file proxy-secret
+```
+
+The file holds 24 to 256 characters without spaces, such as the output of
+`openssl rand -hex 32`, and the proxy sends the same in an
+`X-Pingbb-Proxy-Secret` header with every request. The address in the
+header is then believed only on requests that carry the secret; any other
+request is counted by the address its connection came from.
+`deploy/README.md` sets this up for nginx. Without a secret the API warns
+when it starts.
 
 Every measurement is logged with who created it, its type, its target and
 the number of probes, so that a complaint about traffic from a probe can be

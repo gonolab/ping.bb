@@ -8,7 +8,7 @@ use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{HeaderMap, Request, StatusCode, header};
 use futures_util::{SinkExt, StreamExt};
-use pingbb_api::auth::{NewToken, TokenSet};
+use pingbb_api::auth::{NewToken, ProxySecret, TokenSet};
 use pingbb_api::limits::Limits;
 use pingbb_api::locations::ProbeLocations;
 use pingbb_api::{AppState, Auth, Config, router};
@@ -1710,6 +1710,52 @@ async fn a_client_whose_line_sets_an_allowance_has_that_allowance() {
     // Without it the client is back on what everybody gets.
     assert_eq!(tokens.replace(&lines("")), Some(0));
     assert_eq!(limit().await, (json!(1000), json!(999)));
+}
+
+#[tokio::test]
+async fn an_address_is_only_believed_from_the_proxy_that_knows_the_secret() {
+    const SECRET: &str = "a-secret-only-the-proxy-knows";
+    let mut config = open_to_everyone(tight(100, 1, 100));
+    config.proxy_secret = Some(ProxySecret::parse(SECRET).unwrap());
+    let api = TestApi::start_with_tokens_and(config).await;
+    let _probe = api.connect_probe().await;
+    // A request as the proxy passes it on, and as something else on the
+    // machine would send it to the API's port.
+    let create = async |claimed: &str, secrets: &[&str]| {
+        let mut request = Request::post("/v1/measurements")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("x-forwarded-for", claimed);
+        for secret in secrets {
+            request = request.header("x-pingbb-proxy-secret", *secret);
+        }
+        let request = request.body(Body::from(ping().to_string())).unwrap();
+        api.app.clone().oneshot(request).await.unwrap().status()
+    };
+
+    // Through the proxy, each address has its allowance of one test.
+    assert_eq!(create("192.0.2.1", &[SECRET]).await, StatusCode::ACCEPTED);
+    assert_eq!(create("192.0.2.2", &[SECRET]).await, StatusCode::ACCEPTED);
+    assert_eq!(
+        create("192.0.2.1", &[SECRET]).await,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+
+    // Without the secret, whatever address is claimed, a request is counted
+    // by where it really came from: all of these are one caller.
+    assert_eq!(create("192.0.2.10", &[]).await, StatusCode::ACCEPTED);
+    for (claimed, secrets) in [
+        ("192.0.2.11", &[][..]),
+        ("192.0.2.12", &["a-guess-that-is-long-enough"]),
+        ("192.0.2.13", &[""]),
+        // Sent twice, once right: not what the proxy does.
+        ("192.0.2.14", &["a-guess-that-is-long-enough", SECRET]),
+    ] {
+        assert_eq!(
+            create(claimed, secrets).await,
+            StatusCode::TOO_MANY_REQUESTS,
+            "{claimed}"
+        );
+    }
 }
 
 #[tokio::test]

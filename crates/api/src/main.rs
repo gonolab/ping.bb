@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use axum::http::HeaderName;
 use clap::{Args, Parser, Subcommand};
-use pingbb_api::auth::{NewToken, Role, TokenSet, validate_name};
+use pingbb_api::auth::{NewToken, ProxySecret, Role, TokenSet, validate_name};
 use pingbb_api::follow::FollowedFile;
 use pingbb_api::limits::Limits;
 use pingbb_api::locations::ProbeLocations;
@@ -136,6 +136,14 @@ struct ServeArgs {
     /// anyone else could put any address there
     #[arg(long, value_name = "NAME")]
     client_ip_header: Option<HeaderName>,
+
+    /// File holding a secret the reverse proxy sends with every request, in
+    /// the 'X-Pingbb-Proxy-Secret' header. The address in --client-ip-header
+    /// is then believed only on requests that carry it, so that nothing else
+    /// on the machine can claim to be any address by connecting to the API
+    /// directly
+    #[arg(long, value_name = "FILE", requires = "client_ip_header")]
+    proxy_secret_file: Option<PathBuf>,
 }
 
 #[derive(Subcommand)]
@@ -261,6 +269,22 @@ async fn main() -> ExitCode {
         None => (Storage::in_memory(), "memory".to_owned()),
     };
 
+    let proxy_secret = match &cli.serve.proxy_secret_file {
+        Some(path) => {
+            let read = std::fs::read_to_string(path).map_err(|error| error.to_string());
+            let parsed =
+                read.and_then(|text| ProxySecret::parse(&text).map_err(|error| error.to_string()));
+            match parsed {
+                Ok(secret) => Some(secret),
+                Err(problem) => {
+                    eprintln!("pingbb-api: {}: {problem}", path.display());
+                    return ExitCode::from(2);
+                }
+            }
+        }
+        None => None,
+    };
+
     let serve_args = &cli.serve;
     let config = Config {
         limits: Limits {
@@ -272,6 +296,7 @@ async fn main() -> ExitCode {
         // Without authentication nobody has a token to present.
         anonymous: serve_args.anonymous || serve_args.no_auth,
         client_ip_header: serve_args.client_ip_header.clone(),
+        proxy_secret,
         contact: serve_args.contact.clone(),
         public_url: serve_args.public_url.clone(),
         retention: Duration::from_secs(u64::from(retention_hours) * 60 * 60),
@@ -431,7 +456,17 @@ fn describe_limits(config: &Config, args: &ServeArgs) {
             "the client's address is taken from a header, but the API does not listen on \
              loopback only: whoever reaches it directly can claim any address"
         ),
-        Some(_) => {}
+        Some(header) if config.proxy_secret.is_none() => warn!(
+            %header,
+            "the client's address is taken from a header on any request: everything on this \
+             machine that can connect to the API can claim any address. Pass \
+             --proxy-secret-file and have the reverse proxy send the secret"
+        ),
+        Some(header) => info!(
+            %header,
+            "the client's address is taken from a header, on requests that carry the proxy's \
+             secret"
+        ),
         // On loopback and open to everyone: most likely behind a proxy.
         None if args.anonymous && listen.ip().is_loopback() => warn!(
             "clients without a token are told apart by address, and behind a reverse proxy \
