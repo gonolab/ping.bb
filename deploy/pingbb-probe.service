@@ -21,7 +21,10 @@ Environment=PINGBB_API=wss://api.example.com
 DynamicUser=yes
 LoadCredential=token:/etc/pingbb/probe-token
 
-ExecStart=/usr/local/bin/pingbb-probe run --api ${PINGBB_API} --token-file %d/token
+# The directory of that copy is taken from the environment, where systemd has
+# put it since 247. The `%d` specifier for the same path came with 250 only,
+# and an older systemd refuses the whole unit over it.
+ExecStart=/usr/local/bin/pingbb-probe run --api ${PINGBB_API} --token-file ${CREDENTIALS_DIRECTORY}/token
 
 # The probe reconnects by itself; this is for when the process is gone.
 Restart=always

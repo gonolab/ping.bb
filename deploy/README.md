@@ -325,7 +325,8 @@ sudo sh install-probe.sh --api wss://api.example.com --no-token
 Run again it updates the probe and keeps the token and the API's address;
 `--version v0.1.0` installs that release and not the latest, and
 `--uninstall` removes everything it installed. It needs systemd 247 or
-newer and an x86_64 or aarch64 machine.
+newer and an x86_64 or aarch64 machine; the probe's unit has run on systemd
+249, 252 and 257.
 
 By hand, the steps are these. The probe's token goes into a file only root
 can read; systemd passes the service a copy:
