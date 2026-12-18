@@ -17,7 +17,8 @@ use pingbb_proto::blocklist::Blocklist;
 use pingbb_proto::measurement::{ProbeInfo, TestState};
 use pingbb_proto::version::Version;
 use pingbb_proto::wire::{
-    self, ApiMessage, HEARTBEAT_INTERVAL, HEARTBEAT_TIMEOUT, PROTOCOL_VERSION, ProbeMessage,
+    self, ApiMessage, HEARTBEAT_INTERVAL, HEARTBEAT_TIMEOUT, MAX_PROBE_MESSAGE_BYTES,
+    PROTOCOL_VERSION, ProbeMessage,
 };
 use tokio::sync::{mpsc, watch};
 use tokio::time::{Duration, Instant, MissedTickBehavior};
@@ -29,8 +30,6 @@ use crate::metrics::ProbeRefusal;
 use crate::redact;
 use crate::state::AppState;
 
-/// A report holds one measurement result, a few kilobytes at most.
-const MAX_MESSAGE_BYTES: usize = 64 * 1024;
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 /// The version is shown to API clients, so keep it short and printable.
 const MAX_VERSION_LEN: usize = 32;
@@ -53,7 +52,7 @@ pub async fn connect(
         }
     }
     upgrade
-        .max_message_size(MAX_MESSAGE_BYTES)
+        .max_message_size(MAX_PROBE_MESSAGE_BYTES)
         .on_upgrade(|socket| serve_probe(socket, state, access))
 }
 

@@ -7,10 +7,11 @@ use std::time::Duration;
 
 use futures_util::{Sink, SinkExt, StreamExt};
 use pingbb_proto::blocklist::Blocklist;
+use pingbb_proto::http::HttpResult;
 use pingbb_proto::measurement::{MeasurementRequest, MeasurementResult, TestState};
 use pingbb_proto::wire::{
-    ApiMessage, HEARTBEAT_INTERVAL, HEARTBEAT_TIMEOUT, PROBE_WS_PATH, PROTOCOL_VERSION,
-    ProbeMessage, close,
+    ApiMessage, HEARTBEAT_INTERVAL, HEARTBEAT_TIMEOUT, MAX_PROBE_MESSAGE_BYTES, PROBE_WS_PATH,
+    PROTOCOL_VERSION, ProbeMessage, close,
 };
 use rustls::ClientConfig;
 use tokio::sync::{Semaphore, mpsc, watch};
@@ -414,14 +415,73 @@ fn spawn_test(
                 error: "the probe is busy".to_owned(),
             },
         };
-        let report = ProbeMessage::Report {
-            measurement_id,
-            state,
-        };
         // Fails only if the session ended meanwhile, and then the API has
         // already written this test off.
-        let _ = reports.send(report).await;
+        if let Some(report) = report(measurement_id, state) {
+            let _ = reports.send(report).await;
+        }
     });
+}
+
+/// What is said instead of a result that cannot be sent.
+const TOO_LARGE: &str = "the result is too large to report";
+
+/// The report on a test, within what the API takes from a probe.
+///
+/// What a target answers decides how large a result is, and the bounds on
+/// its parts count bytes as they arrived: as JSON, a body of control
+/// characters is six times its size. The API ends the connection of a probe
+/// that sends too much, and with it every other test the probe is running,
+/// so a result that came out too large is cut down here: an HTTP result
+/// loses its body, then its headers, and anything still too large is
+/// reported as a failure.
+///
+/// `None` if not even that fits, which takes an ID no API hands out.
+fn report(measurement_id: String, state: TestState) -> Option<ProbeMessage> {
+    let fits = |report: &ProbeMessage| {
+        serde_json::to_string(report).is_ok_and(|json| json.len() <= MAX_PROBE_MESSAGE_BYTES)
+    };
+    let mut report = ProbeMessage::Report {
+        measurement_id,
+        state,
+    };
+    if fits(&report) {
+        return Some(report);
+    }
+
+    // The largest part first: without it the rest usually fits.
+    let cuts: [fn(&mut HttpResult); 2] = [
+        |result| {
+            result.body_truncated |= !result.body.is_empty();
+            result.body.clear();
+        },
+        |result| {
+            result.headers_truncated |= !result.headers.is_empty();
+            result.headers.clear();
+        },
+    ];
+    for cut in cuts {
+        if let ProbeMessage::Report {
+            state:
+                TestState::Finished {
+                    result: MeasurementResult::Http(result),
+                },
+            ..
+        } = &mut report
+        {
+            cut(result);
+            if fits(&report) {
+                return Some(report);
+            }
+        }
+    }
+
+    if let ProbeMessage::Report { state, .. } = &mut report {
+        *state = TestState::Failed {
+            error: TOO_LARGE.to_owned(),
+        };
+    }
+    fits(&report).then_some(report)
 }
 
 /// Builds the report for a `measure` message that could not be understood,
@@ -494,6 +554,160 @@ mod tests {
     fn config(api: &str, token: Option<&str>) -> Result<AgentConfig, ConfigError> {
         let tls = tls::client_config(None).unwrap();
         AgentConfig::new(api, token, false, tls, TargetPolicy::PublicOnly)
+    }
+
+    /// The size of a report as it is sent.
+    fn sent_bytes(report: &ProbeMessage) -> usize {
+        serde_json::to_string(report).unwrap().len()
+    }
+
+    /// An HTTP result as a server can make it that sends what JSON writes
+    /// longest: control characters, six bytes each.
+    fn http_result(body_bytes: usize, header_bytes: usize) -> TestState {
+        use pingbb_proto::http::{HttpHeader, HttpTimings};
+
+        let result = HttpResult {
+            target: "example.com".to_owned(),
+            resolved_address: "192.0.2.1".parse().unwrap(),
+            url: "http://example.com/".to_owned(),
+            status: 200,
+            http_version: "1.1".to_owned(),
+            headers: vec![HttpHeader {
+                name: "x-filler".to_owned(),
+                value: "\u{1}".repeat(header_bytes),
+            }],
+            headers_truncated: false,
+            body: "\u{1}".repeat(body_bytes),
+            body_truncated: false,
+            tls: None,
+            timings: HttpTimings {
+                dns_ms: 1.0,
+                tcp_ms: 1.0,
+                tls_ms: None,
+                first_byte_ms: 1.0,
+                download_ms: 1.0,
+                total_ms: 4.0,
+            },
+        };
+        TestState::Finished {
+            result: MeasurementResult::Http(Box::new(result)),
+        }
+    }
+
+    fn http_of(report: &ProbeMessage) -> &HttpResult {
+        match report {
+            ProbeMessage::Report {
+                state:
+                    TestState::Finished {
+                        result: MeasurementResult::Http(result),
+                    },
+                ..
+            } => result,
+            other => panic!("not an HTTP result: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_result_that_fits_is_reported_as_it_is() {
+        let state = http_result(100, 100);
+
+        let report = report("m1".to_owned(), state.clone()).unwrap();
+
+        let expected = ProbeMessage::Report {
+            measurement_id: "m1".to_owned(),
+            state,
+        };
+        assert_eq!(report, expected);
+    }
+
+    #[test]
+    fn an_http_result_too_large_to_report_loses_its_body_then_its_headers() {
+        use pingbb_proto::http::{MAX_BODY_BYTES, MAX_HEADER_BYTES};
+
+        // Within the bounds on both, and yet more than the API takes.
+        let whole = ProbeMessage::Report {
+            measurement_id: "m1".to_owned(),
+            state: http_result(MAX_BODY_BYTES, 1000),
+        };
+        assert!(sent_bytes(&whole) < MAX_PROBE_MESSAGE_BYTES);
+        let whole = ProbeMessage::Report {
+            measurement_id: "m1".to_owned(),
+            state: http_result(MAX_BODY_BYTES, MAX_HEADER_BYTES / 2),
+        };
+        assert!(sent_bytes(&whole) > MAX_PROBE_MESSAGE_BYTES);
+
+        // The body goes first, and the result says that there was one.
+        let cut = report(
+            "m1".to_owned(),
+            http_result(MAX_BODY_BYTES, MAX_HEADER_BYTES / 2),
+        )
+        .unwrap();
+        assert!(sent_bytes(&cut) <= MAX_PROBE_MESSAGE_BYTES);
+        let result = http_of(&cut);
+        assert_eq!(result.body, "");
+        assert!(result.body_truncated);
+        assert_eq!(result.headers.len(), 1);
+        assert!(!result.headers_truncated);
+        assert_eq!(result.status, 200);
+
+        // Headers that are too large on their own go as well.
+        let cut = report("m1".to_owned(), http_result(10, MAX_HEADER_BYTES)).unwrap();
+        assert!(sent_bytes(&cut) <= MAX_PROBE_MESSAGE_BYTES);
+        let result = http_of(&cut);
+        assert!(result.body_truncated && result.headers_truncated);
+        assert!(result.headers.is_empty());
+        assert_eq!(result.status, 200);
+    }
+
+    #[test]
+    fn any_other_result_too_large_to_report_is_a_failure() {
+        use pingbb_proto::dns::{DnsFlags, DnsProtocol, DnsRecord, DnsResult, QueryType};
+
+        // What a name server of the target's choosing can answer: many
+        // records, each of them long.
+        let record = DnsRecord {
+            name: "a.example.com.".to_owned(),
+            record_type: "TXT".to_owned(),
+            ttl: 60,
+            value: "\\001".repeat(250),
+        };
+        let result = DnsResult {
+            target: "example.com".to_owned(),
+            query_name: "example.com.".to_owned(),
+            query_type: QueryType::Txt,
+            resolver: None,
+            protocol: DnsProtocol::Udp,
+            rtt_ms: 1.0,
+            rcode: "NOERROR".to_owned(),
+            flags: DnsFlags::default(),
+            answers: vec![record; 68],
+            authority: Vec::new(),
+            trace: Vec::new(),
+        };
+        let state = TestState::Finished {
+            result: MeasurementResult::Dns(result),
+        };
+
+        let report = report("m1".to_owned(), state).unwrap();
+
+        let expected = ProbeMessage::Report {
+            measurement_id: "m1".to_owned(),
+            state: TestState::Failed {
+                error: "the result is too large to report".to_owned(),
+            },
+        };
+        assert_eq!(report, expected);
+    }
+
+    #[test]
+    fn a_report_that_cannot_be_made_to_fit_is_not_sent() {
+        // Only an ID no API hands out is this long.
+        let id = "m".repeat(MAX_PROBE_MESSAGE_BYTES);
+        let failed = TestState::Failed {
+            error: "the probe is busy".to_owned(),
+        };
+
+        assert_eq!(report(id, failed), None);
     }
 
     #[test]

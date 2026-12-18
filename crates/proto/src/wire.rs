@@ -20,6 +20,12 @@ pub const PROTOCOL_VERSION: u32 = 1;
 
 pub const PROBE_WS_PATH: &str = "/v1/probes/ws";
 
+/// The longest message a probe may send, as the JSON text it is sent as. A
+/// report holds one result, a few kilobytes as a rule. The API ends the
+/// connection of a probe that sends more, so a probe has to stay within
+/// this whatever a target answered it.
+pub const MAX_PROBE_MESSAGE_BYTES: usize = 64 * 1024;
+
 /// How often the API pings a probe.
 pub const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
 /// Either side gives up on a connection that stayed silent this long.

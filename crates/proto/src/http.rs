@@ -244,12 +244,14 @@ pub struct HttpResult {
     pub http_version: String,
     /// The response headers in the order received.
     pub headers: Vec<HttpHeader>,
-    /// Whether headers were left out to stay within [`MAX_HEADER_BYTES`].
+    /// Whether headers were left out, to stay within [`MAX_HEADER_BYTES`]
+    /// or because the result was too large to report with them.
     pub headers_truncated: bool,
     /// The start of the response body as text. Bytes that are not UTF-8 are
     /// replaced.
     pub body: String,
-    /// Whether the body is longer than what `body` holds.
+    /// Whether the body is longer than what `body` holds. That is nothing
+    /// at all if the result was too large to report with it.
     pub body_truncated: bool,
     /// Present for `https`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
