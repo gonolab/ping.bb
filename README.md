@@ -74,7 +74,10 @@ requests often lets a connection to a web server through.
 - `tcp` sends connection attempts to `port`. The target has answered when it
   accepts or refuses the connection, and the result does not say which; an
   accepted connection is reset at once and no data is sent over it. An
-  answer of the target that takes longer than 950 ms counts as lost.
+  answer of the target that takes longer than 950 ms counts as lost. The
+  port may not be that of a well-known service outside the web, such as
+  22 or 25, the same ones an HTTP measurement refuses: whether such a
+  service answers at all is what a scan would be after. Port 53 is taken.
 
 MTR sends one packet to every hop per round and one round per second. Loss
 at a hop in the middle of a path that the hops after it do not share is

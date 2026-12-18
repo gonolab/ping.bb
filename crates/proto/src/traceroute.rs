@@ -13,6 +13,8 @@ use std::net::IpAddr;
 
 use serde::{Deserialize, Serialize};
 
+use crate::dns::DNS_PORT;
+use crate::http::BLOCKED_PORTS;
 use crate::target::{self, IpVersion, MAX_TARGET_LEN};
 
 /// Paths on the Internet are rarely longer than this, which is also the
@@ -76,6 +78,17 @@ impl TraceProtocol {
             (Self::Icmp | Self::Udp, Some(_)) => false,
         }
     }
+
+    /// The requested port, if it is one a path is not traced to: that of a
+    /// well-known service that takes no part in the web, such as SSH or
+    /// SMTP. A TCP trace ends in a connection attempt, and its answer says
+    /// whether something listens there: asked for one such port after
+    /// another, the probes would be scanning for those services. The ports
+    /// are the ones an HTTP measurement refuses; a name server's stays,
+    /// which a DNS measurement connects to as well.
+    pub fn refuses(self, port: Option<u16>) -> Option<u16> {
+        port.filter(|port| *port != DNS_PORT && BLOCKED_PORTS.contains(port))
+    }
 }
 
 // A hop that stays silent costs one timeout, so `MAX_HOPS` times the longest
@@ -135,6 +148,8 @@ pub enum OptionsError {
     Timeout,
     #[error("port must be between 1 and 65535, and only applies to the tcp protocol")]
     Port,
+    #[error("port {0} belongs to a service that a path is not traced to")]
+    BlockedPort(u16),
 }
 
 impl TracerouteOptions {
@@ -163,6 +178,9 @@ impl TracerouteOptions {
         }
         if !self.protocol.accepts(self.port) {
             return Err(OptionsError::Port);
+        }
+        if let Some(port) = self.protocol.refuses(self.port) {
+            return Err(OptionsError::BlockedPort(port));
         }
         Ok(())
     }
@@ -298,6 +316,30 @@ mod tests {
                 o.port = Some(0);
             }),
             OptionsError::Port
+        );
+    }
+
+    #[test]
+    fn a_path_is_not_traced_to_the_port_of_a_service_that_is_not_the_webs() {
+        let to = |port: u16| {
+            let mut options = TracerouteOptions::new("ping.bb");
+            options.protocol = TraceProtocol::Tcp;
+            options.port = Some(port);
+            options.validate()
+        };
+
+        // SSH, SMTP and IMAP are what a scan would look for.
+        for port in [22, 25, 143] {
+            assert_eq!(to(port), Err(OptionsError::BlockedPort(port)));
+        }
+        // A web server on any port, and a name server.
+        for port in [80, 443, 8080, 8443, 53, 65535] {
+            assert_eq!(to(port), Ok(()), "{port}");
+        }
+        let message = to(22).unwrap_err().to_string();
+        assert_eq!(
+            message,
+            "port 22 belongs to a service that a path is not traced to"
         );
     }
 

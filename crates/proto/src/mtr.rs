@@ -74,6 +74,8 @@ pub enum OptionsError {
     Timeout,
     #[error("port must be between 1 and 65535, and only applies to the tcp protocol")]
     Port,
+    #[error("port {0} belongs to a service that a path is not traced to")]
+    BlockedPort(u16),
 }
 
 impl MtrOptions {
@@ -102,6 +104,10 @@ impl MtrOptions {
         }
         if !self.protocol.accepts(self.port) {
             return Err(OptionsError::Port);
+        }
+        // See [`TraceProtocol::refuses`].
+        if let Some(port) = self.protocol.refuses(self.port) {
+            return Err(OptionsError::BlockedPort(port));
         }
         Ok(())
     }
@@ -198,6 +204,20 @@ mod tests {
         assert_eq!(invalid(|o| o.timeout_ms = 50), OptionsError::Timeout);
         assert_eq!(invalid(|o| o.timeout_ms = 5_000), OptionsError::Timeout);
         assert_eq!(invalid(|o| o.port = Some(443)), OptionsError::Port);
+    }
+
+    #[test]
+    fn the_packets_are_not_sent_to_the_port_of_a_service_that_is_not_the_webs() {
+        let to = |port: u16| {
+            let mut options = MtrOptions::new("ping.bb");
+            options.protocol = TraceProtocol::Tcp;
+            options.port = Some(port);
+            options.validate()
+        };
+
+        assert_eq!(to(25), Err(OptionsError::BlockedPort(25)));
+        assert_eq!(to(53), Ok(()));
+        assert_eq!(to(8443), Ok(()));
     }
 
     #[test]
