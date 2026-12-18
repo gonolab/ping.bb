@@ -46,6 +46,8 @@ const MAX_TOKEN_LEN: usize = 256;
 /// So that the warning about a proxy that does not send its secret is
 /// logged once, not for every request.
 static WARNED_ABOUT_PROXY: AtomicBool = AtomicBool::new(false);
+/// Whether it was said that the proxy's header names no address.
+static WARNED_ABOUT_HEADER: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Role {
@@ -464,11 +466,17 @@ pub(crate) fn client_address(parts: &Parts, config: &Config) -> IpAddr {
         None => true,
     };
     let header = config.client_ip_header.as_ref().filter(|_| through_proxy);
-    let forwarded = header
-        .and_then(|name| parts.headers.get_all(name).iter().next_back())
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.rsplit(',').next())
-        .and_then(|last| parse_address(last.trim()));
+    let reported = header.and_then(|name| parts.headers.get_all(name).iter().next_back());
+    let forwarded = reported.and_then(|value| last_address(value.as_bytes()));
+    if reported.is_some()
+        && forwarded.is_none()
+        && !WARNED_ABOUT_HEADER.swap(true, Ordering::Relaxed)
+    {
+        warn!(
+            "the reverse proxy's header does not end in an address, so the client is taken to \
+             be the proxy itself: the proxy has to append the address it sees (logged once)"
+        );
+    }
     let peer = parts
         .extensions
         .get::<ConnectInfo<SocketAddr>>()
@@ -478,6 +486,17 @@ pub(crate) fn client_address(parts: &Parts, config: &Config) -> IpAddr {
     forwarded
         .or(peer)
         .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
+}
+
+/// The last address of a list of them, which is the one the proxy added.
+///
+/// What comes before the last comma was sent by the client and can be
+/// anything at all, bytes that are no text included. So the list is cut
+/// before it is read: a client must not be able to make the whole header
+/// unreadable, and with that pass for the proxy.
+fn last_address(list: &[u8]) -> Option<IpAddr> {
+    let last = list.rsplit(|byte| *byte == b',').next()?;
+    parse_address(std::str::from_utf8(last).ok()?.trim())
 }
 
 /// Some proxies add the port to the address they report.
@@ -545,6 +564,8 @@ impl FromRequestParts<AppState> for ProbeAccess {
 
 #[cfg(test)]
 mod tests {
+    use axum::http::HeaderValue;
+
     use super::*;
 
     /// A tokens file with one probe and one client, and their secrets.
@@ -782,7 +803,9 @@ mod tests {
     fn request_from(peer: &str, forwarded: &[&str]) -> Parts {
         let mut request = axum::http::Request::builder().uri("/");
         for value in forwarded {
-            request = request.header("x-forwarded-for", *value);
+            // As bytes: a header's value need not be text.
+            let value = HeaderValue::from_bytes(value.as_bytes()).unwrap();
+            request = request.header("x-forwarded-for", value);
         }
         let (mut parts, ()) = request.body(()).unwrap().into_parts();
         let peer: SocketAddr = format!("{peer}:40000").parse().unwrap();
@@ -827,6 +850,21 @@ mod tests {
         let parts = request_from("127.0.0.1", &["198.51.100.9", "2001:db8::7"]);
         assert_eq!(client_address(&parts, &config), address("2001:db8::7"));
 
+        // Whatever the client sent, text or not: it cannot hide the address
+        // the proxy put after it.
+        for sent in ["é", "\u{202e}", "unknown", "", ",,", "10.0.0.1:x"] {
+            let parts = request_from("127.0.0.1", &[&format!("{sent}, 192.0.2.1")]);
+            assert_eq!(
+                client_address(&parts, &config),
+                address("192.0.2.1"),
+                "{sent:?}"
+            );
+        }
+        let mut parts = request_from("127.0.0.1", &[]);
+        let bytes = HeaderValue::from_bytes(b"\xff\xfe\x80,192.0.2.1").unwrap();
+        parts.headers.insert("x-forwarded-for", bytes);
+        assert_eq!(client_address(&parts, &config), address("192.0.2.1"));
+
         // Some proxies report the port too.
         let parts = request_from("127.0.0.1", &["192.0.2.1:51234"]);
         assert_eq!(client_address(&parts, &config), address("192.0.2.1"));
@@ -841,6 +879,9 @@ mod tests {
         let parts = request_from("203.0.113.5", &[]);
         assert_eq!(client_address(&parts, &config), address("203.0.113.5"));
         let parts = request_from("203.0.113.5", &["192.0.2.1, unknown"]);
+        assert_eq!(client_address(&parts, &config), address("203.0.113.5"));
+        // Only when the proxy's own entry is what cannot be read.
+        let parts = request_from("203.0.113.5", &["192.0.2.1, é"]);
         assert_eq!(client_address(&parts, &config), address("203.0.113.5"));
 
         // Without even a peer, everyone is the same nobody.
