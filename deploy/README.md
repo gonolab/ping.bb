@@ -155,8 +155,28 @@ port 8080 can claim any address.
 
 ## The probe
 
-The probe's token goes into a file only root can read; systemd passes the
-service a copy:
+On a machine that only runs a probe, `scripts/install-probe.sh` does all of
+this section: it downloads the release for the machine's architecture,
+checks it against the release's checksums, installs the binary, the token
+and the unit, and starts the service. Read it, then run it as root:
+
+```bash
+curl -fsSLO https://raw.githubusercontent.com/gonolab/ping.bb/main/scripts/install-probe.sh
+```
+
+```bash
+sudo sh install-probe.sh --api wss://api.example.com
+```
+
+It asks for the probe's token, or takes it from `--token-file` or the
+`PINGBB_PROBE_TOKEN` variable; the command line is no place for a secret.
+Run again it updates the probe and keeps the token and the API's address;
+`--version v0.1.0` installs that release and not the latest, and
+`--uninstall` removes everything it installed. It needs systemd 247 or
+newer and an x86_64 or aarch64 machine.
+
+By hand, the steps are these. The probe's token goes into a file only root
+can read; systemd passes the service a copy:
 
 ```bash
 install -m 0600 /dev/null /etc/pingbb/probe-token
@@ -188,11 +208,13 @@ journalctl -u pingbb-probe -n 20
 
 A probe on the API's own machine can use `ws://127.0.0.1:8080` instead and
 does not depend on nginx then. A probe on another machine needs only
-`/usr/local/bin/pingbb-probe`, its token and this unit.
+`/usr/local/bin/pingbb-probe`, its token and this unit, which is what the
+script above installs.
 
 ## Updating
 
-Build, install the binaries over the old ones, and restart:
+A probe installed by the script is updated by running the script again.
+Otherwise install the new binaries over the old ones and restart:
 
 ```bash
 systemctl restart pingbb-api pingbb-probe

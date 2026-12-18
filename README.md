@@ -423,6 +423,10 @@ nginx site, with the steps to set them up on a Linux server.
 
 ## Probe
 
+To run a probe as a service on a Linux machine, see "The probe" in
+[`deploy/README.md`](deploy/README.md): `scripts/install-probe.sh` installs
+one from a release in one step.
+
 `run` serves the API. Give it the API's URL and the probe's token, either in
 the `PINGBB_PROBE_TOKEN` environment variable or in a file:
 
