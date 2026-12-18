@@ -12,7 +12,7 @@ use pingbb_api::blocklist::BlocklistFile;
 use pingbb_api::limits::Limits;
 use pingbb_api::locations::ProbeLocations;
 use pingbb_api::storage::{Storage, unix_now};
-use pingbb_api::{AppState, Auth, Config, Contact, router};
+use pingbb_api::{AppState, Auth, Config, Contact, PublicUrl, router};
 use pingbb_proto::rate::Rate;
 use tokio::net::TcpListener;
 use tracing::{info, warn};
@@ -109,6 +109,13 @@ struct ServeArgs {
     /// is where someone who is measured through this API looks for it
     #[arg(long, value_name = "ADDRESS")]
     contact: Option<Contact>,
+
+    /// The address people reach this API's pages at, e.g.
+    /// 'https://ping.example'. Probes name its abuse page in the HTTP
+    /// requests they send, so that a server that receives one can find out
+    /// what it was and how to have it stopped
+    #[arg(long, value_name = "URL")]
+    public_url: Option<PublicUrl>,
 
     /// Header in which the reverse proxy in front of the API reports the
     /// client's address, e.g. 'X-Forwarded-For'; its last address is used.
@@ -231,6 +238,7 @@ async fn main() -> ExitCode {
         anonymous: serve_args.anonymous || serve_args.no_auth,
         client_ip_header: serve_args.client_ip_header.clone(),
         contact: serve_args.contact.clone(),
+        public_url: serve_args.public_url.clone(),
         retention: Duration::from_secs(u64::from(retention_hours) * 60 * 60),
         max_stored_tests: max_stored_tests as usize,
         ..Config::default()
@@ -362,6 +370,9 @@ fn describe_limits(config: &Config, args: &ServeArgs) {
              that someone who is measured through this API can ask for it to stop"
         ),
         None => {}
+    }
+    if let Some(url) = &config.public_url {
+        info!(page = %url.abuse_page(), "probes name this page in their HTTP requests");
     }
 }
 

@@ -313,6 +313,18 @@ Without it the pages say that no contact was published, and an API started
 with `--anonymous` warns about that: the address is how the owner of a
 target asks for the measuring to stop.
 
+Someone who finds a probe's request in a server log should be able to get
+to the abuse page from there. Tell the API where its pages are with
+`--public-url`, and every probe names the abuse page in the `User-Agent` of
+its HTTP measurements:
+
+```text
+User-Agent: pingbb-probe/0.1.0 (+https://ping.example/abuse)
+```
+
+A ping or a DNS query cannot say where it comes from; for those the owner
+of a target has only the probe's address to go by.
+
 The pages describe what this software does, and take the numbers they quote
 (how long measurements are kept, the limit per target) from how the API was
 started. They are not legal advice and know nothing of the law where you

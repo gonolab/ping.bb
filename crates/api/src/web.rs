@@ -45,6 +45,57 @@ pub enum Contact {
 #[error("expected an email address or an https:// URL")]
 pub struct ContactError;
 
+/// The address people reach this service's pages at, such as
+/// `https://ping.example`. Probes are told where the abuse page is, and name
+/// it in the HTTP requests they send.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublicUrl(String);
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("expected an address like https://ping.example, without a query")]
+pub struct PublicUrlError;
+
+impl PublicUrl {
+    /// The address of the page that says what a probe's traffic is and how
+    /// to have it stopped.
+    pub fn abuse_page(&self) -> String {
+        format!("{}/abuse", self.0)
+    }
+}
+
+impl FromStr for PublicUrl {
+    type Err = PublicUrlError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let rest = text
+            .strip_prefix("https://")
+            .or_else(|| text.strip_prefix("http://"))
+            .ok_or(PublicUrlError)?;
+        // The address ends up in a request header of every probe, between
+        // brackets: nothing may be in it that a header or the brackets
+        // would take for something else.
+        let plain = text.len() <= 150
+            && text.chars().all(|c| {
+                c.is_ascii_graphic()
+                    && !matches!(
+                        c,
+                        '"' | '\'' | '<' | '>' | '(' | ')' | '`' | '\\' | '?' | '#'
+                    )
+            });
+        let host = rest.split('/').next().unwrap_or_default();
+        if !plain || host.is_empty() || host.contains('@') {
+            return Err(PublicUrlError);
+        }
+        Ok(Self(text.trim_end_matches('/').to_owned()))
+    }
+}
+
+impl fmt::Display for PublicUrl {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
 impl FromStr for Contact {
     type Err = ContactError;
 
@@ -279,6 +330,41 @@ mod tests {
         }
         let long = format!("{}@example.com", "a".repeat(250));
         assert_eq!(long.parse::<Contact>(), Err(ContactError));
+    }
+
+    #[test]
+    fn a_public_url_leads_to_the_abuse_page() {
+        for (text, page) in [
+            ("https://ping.example", "https://ping.example/abuse"),
+            ("https://ping.example/", "https://ping.example/abuse"),
+            (
+                "https://example.com/ping/",
+                "https://example.com/ping/abuse",
+            ),
+            ("http://127.0.0.1:8080", "http://127.0.0.1:8080/abuse"),
+        ] {
+            let url: PublicUrl = text.parse().unwrap();
+            assert_eq!(url.abuse_page(), page, "{text}");
+        }
+    }
+
+    #[test]
+    fn what_would_not_fit_a_request_header_is_not_a_public_url() {
+        for text in [
+            "",
+            "ping.example",
+            "ftp://ping.example",
+            "https://",
+            "https:///path",
+            "https://user@ping.example",
+            "https://ping.example/?a=1",
+            "https://ping.example/#top",
+            "https://ping.example/a b",
+            "https://ping.example/(x)",
+            "https://ping.exämple",
+        ] {
+            assert_eq!(text.parse::<PublicUrl>(), Err(PublicUrlError), "{text:?}");
+        }
     }
 
     #[test]

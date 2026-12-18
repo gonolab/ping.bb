@@ -6,7 +6,7 @@
       <ul>
         <li>a <strong>ping</strong>, <strong>traceroute</strong> or <strong>MTR</strong>: ICMP echo requests, a few hundred small packets at the very most;</li>
         <li>a <strong>DNS</strong> measurement: one query, to the resolver it names;</li>
-        <li>an <strong>HTTP</strong> measurement: one <code>HEAD</code>, <code>GET</code> or <code>OPTIONS</code> request without a body, whose <code>User-Agent</code> begins with <code>pingbb-probe/</code>. Redirects are not followed, and no more than the first 8 KiB of the answer is read.</li>
+        <li>an <strong>HTTP</strong> measurement: one <code>HEAD</code>, <code>GET</code> or <code>OPTIONS</code> request without a body, whose <code>User-Agent</code> begins with <code>pingbb-probe/</code> and, where the service has an address, names this page. Redirects are not followed, and no more than the first 8 KiB of the answer is read.</li>
       </ul>
       <p>Probes do not scan ports, do not log in anywhere and do not send anything a visitor could not. They refuse to measure private addresses.</p>
 

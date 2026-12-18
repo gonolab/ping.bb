@@ -25,7 +25,7 @@ use pingbb_proto::wire::PROBE_WS_PATH;
 
 pub use crate::auth::Auth;
 pub use crate::state::{AppState, Config};
-pub use crate::web::Contact;
+pub use crate::web::{Contact, PublicUrl};
 
 /// A measurement request is a few hundred bytes of JSON.
 const MAX_BODY_BYTES: usize = 16 * 1024;

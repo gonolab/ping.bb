@@ -1563,6 +1563,23 @@ async fn a_probe_is_told_the_blocked_addresses_when_it_connects_and_when_they_ch
 }
 
 #[tokio::test]
+async fn a_probe_is_told_where_the_service_is_described() {
+    let config = Config {
+        public_url: Some("https://ping.example/".parse().unwrap()),
+        ..Config::default()
+    };
+    let api = TestApi::serve_state(AppState::new(config, Auth::Disabled), None, None).await;
+
+    let mut probe = api.open_socket().await;
+    probe.say_hello().await;
+
+    assert_eq!(
+        probe.receive().await,
+        json!({ "type": "about", "url": "https://ping.example/abuse" })
+    );
+}
+
+#[tokio::test]
 async fn a_probe_is_told_of_an_empty_blocklist_too() {
     let api = TestApi::start().await;
     let mut probe = api.open_socket().await;

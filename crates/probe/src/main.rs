@@ -811,7 +811,14 @@ async fn run_http(args: HttpArgs) -> ExitCode {
     options.ip_version = ip_version(args.ipv4, args.ipv6);
     let policy = target_policy(args.allow_private);
 
-    let result = match http::measure(&options, policy, &Admission::unrestricted()).await {
+    let result = match http::measure(
+        &options,
+        policy,
+        &Admission::unrestricted(),
+        &http::user_agent(None),
+    )
+    .await
+    {
         Ok(result) => result,
         Err(error) => {
             eprintln!("pingbb-probe: {error}");

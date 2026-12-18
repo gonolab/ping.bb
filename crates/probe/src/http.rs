@@ -40,6 +40,28 @@ use crate::measure::{MeasureError, millis};
 use crate::target::{self, TargetPolicy};
 
 const USER_AGENT_VALUE: &str = concat!("pingbb-probe/", env!("CARGO_PKG_VERSION"));
+/// A page address longer than this is not worth a header.
+const MAX_ABOUT_CHARS: usize = 200;
+
+/// How a probe names itself in the requests it sends: its version and, if
+/// the API said where the service is described, that page, in the form
+/// crawlers use. A server that wonders about a request can look there.
+///
+/// `about` comes from the API. An address that could not stand in a header
+/// as it is, is left out rather than repaired.
+pub fn user_agent(about: Option<&str>) -> String {
+    let usable = |url: &&str| {
+        (url.starts_with("https://") || url.starts_with("http://"))
+            && url.len() <= MAX_ABOUT_CHARS
+            && url
+                .chars()
+                .all(|c| c.is_ascii_graphic() && !matches!(c, '(' | ')' | '<' | '>' | '"' | '\\'))
+    };
+    match about.filter(usable) {
+        Some(url) => format!("{USER_AGENT_VALUE} (+{url})"),
+        None => USER_AGENT_VALUE.to_owned(),
+    }
+}
 /// A response whose status line and headers are larger than this is refused.
 const MAX_RESPONSE_HEAD_BYTES: usize = 64 * 1024;
 /// Certificates for large sites can list hundreds of names.
@@ -103,6 +125,7 @@ pub async fn measure(
     options: &HttpOptions,
     policy: TargetPolicy,
     admission: &Admission,
+    user_agent: &str,
 ) -> Result<HttpResult, MeasureError> {
     options.validate().map_err(OptionsError::from)?;
     let started = Instant::now();
@@ -122,6 +145,7 @@ pub async fn measure(
     let fetch = Fetch {
         options,
         server,
+        user_agent,
         roots: public_roots(),
         started,
         dns,
@@ -144,6 +168,7 @@ fn public_roots() -> Arc<RootCertStore> {
 struct Fetch<'a> {
     options: &'a HttpOptions,
     server: SocketAddr,
+    user_agent: &'a str,
     /// The roots a server certificate is verified against.
     roots: Arc<RootCertStore>,
     started: Instant,
@@ -177,7 +202,7 @@ impl Fetch<'_> {
         let _ = tcp.set_nodelay(true);
         let tcp_time = connecting.elapsed();
 
-        let request = build_request(options)?;
+        let request = build_request(options, self.user_agent)?;
         let (exchanged, tls, tls_time) = match options.protocol {
             HttpProtocol::Http => {
                 let exchanged = exchange(tcp, request, options.method, deadline).await?;
@@ -267,12 +292,15 @@ impl Fetch<'_> {
     }
 }
 
-fn build_request(options: &HttpOptions) -> Result<Request<Empty<Bytes>>, hyper::http::Error> {
+fn build_request(
+    options: &HttpOptions,
+    user_agent: &str,
+) -> Result<Request<Empty<Bytes>>, hyper::http::Error> {
     Request::builder()
         .method(options.method.as_str())
         .uri(options.path.as_str())
         .header(HOST, host_header(options))
-        .header(USER_AGENT, USER_AGENT_VALUE)
+        .header(USER_AGENT, user_agent)
         .header(ACCEPT, "*/*")
         // One request per connection: nothing is kept alive.
         .header(CONNECTION, "close")
@@ -682,6 +710,7 @@ mod tests {
         let fetch = Fetch {
             options,
             server,
+            user_agent: USER_AGENT_VALUE,
             roots: Arc::new(roots),
             started,
             dns: Duration::ZERO,
@@ -703,6 +732,36 @@ mod tests {
             .filter(|header| header.name == name)
             .map(|header| header.value.as_str())
             .collect()
+    }
+
+    #[test]
+    fn the_user_agent_names_the_page_the_api_gave() {
+        let version = env!("CARGO_PKG_VERSION");
+
+        assert_eq!(user_agent(None), format!("pingbb-probe/{version}"));
+        assert_eq!(
+            user_agent(Some("https://example.com/abuse")),
+            format!("pingbb-probe/{version} (+https://example.com/abuse)")
+        );
+    }
+
+    #[test]
+    fn an_address_that_does_not_fit_a_header_is_left_out() {
+        let plain = user_agent(None);
+        let long = format!("https://example.com/{}", "a".repeat(200));
+
+        for about in [
+            "",
+            "example.com/abuse",
+            "ftp://example.com/abuse",
+            "https://example.com/a b",
+            "https://example.com/\r\nx-injected: 1",
+            "https://example.com/) evil (",
+            "https://exämple.com/",
+            long.as_str(),
+        ] {
+            assert_eq!(user_agent(Some(about)), plain, "{about:?}");
+        }
     }
 
     #[tokio::test]

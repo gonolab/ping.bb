@@ -3,8 +3,8 @@
 //! A probe opens a WebSocket to [`PROBE_WS_PATH`], presenting its token in the
 //! `Authorization` header of the handshake, and sends
 //! [`ProbeMessage::Hello`]. From then on both sides exchange JSON text frames:
-//! the API says what must not be measured and asks for measurements, the
-//! probe reports on them. Liveness is checked with WebSocket ping frames
+//! the API says what must not be measured, where its service is described,
+//! and asks for measurements; the probe reports on them. Liveness is checked with WebSocket ping frames
 //! rather than with messages of our own.
 
 use std::time::Duration;
@@ -52,6 +52,11 @@ pub enum ApiMessage {
     /// told before. Sent before anything else and again whenever the list
     /// changes; see [`crate::blocklist`].
     Blocklist { networks: Vec<Network> },
+    /// A page about the service this probe works for. The probe names it in
+    /// the HTTP requests it sends, so that whoever receives one can find out
+    /// what it was and how to have it stopped. Sent before any measurement,
+    /// and only by an API that was told its own address.
+    About { url: String },
 }
 
 #[cfg(test)]
@@ -105,6 +110,17 @@ mod tests {
             serde_json::from_value::<ApiMessage>(value).unwrap(),
             blocklist
         );
+    }
+
+    #[test]
+    fn about_names_a_page() {
+        let about = ApiMessage::About {
+            url: "https://example.com/abuse".into(),
+        };
+        let value = json!({ "type": "about", "url": "https://example.com/abuse" });
+
+        assert_eq!(serde_json::to_value(&about).unwrap(), value);
+        assert_eq!(serde_json::from_value::<ApiMessage>(value).unwrap(), about);
     }
 
     #[test]

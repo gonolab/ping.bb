@@ -68,6 +68,16 @@ pub struct AgentConfig {
     admission: Arc<Admission>,
 }
 
+/// What a test needs besides its request. It is the same for every test of
+/// a session, and cheap to hand to each.
+#[derive(Clone)]
+struct TestContext {
+    policy: TargetPolicy,
+    admission: Arc<Admission>,
+    /// How HTTP measurements name the probe; see [`http::user_agent`].
+    user_agent: Arc<str>,
+}
+
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum ConfigError {
     #[error("the API URL is not valid: {0}")]
@@ -246,6 +256,15 @@ async fn session(config: &AgentConfig, stop: &mut Stop) -> Result<Infallible, Se
     send(&mut sink, &hello).await?;
     eprintln!("pingbb-probe: connected to {}", config.url);
 
+    // Until this API says where its service is described, requests name
+    // the probe alone. A page from an earlier session is not carried over:
+    // the API may be another one, or no longer have one.
+    let mut context = TestContext {
+        policy: config.policy,
+        admission: Arc::clone(&config.admission),
+        user_agent: http::user_agent(None).into(),
+    };
+
     // Finished tests hand their report to this loop, the only writer.
     let (reports, mut finished) = mpsc::channel(MAX_CONCURRENT_TESTS);
     let slots = Arc::new(Semaphore::new(MAX_CONCURRENT_TESTS));
@@ -260,8 +279,10 @@ async fn session(config: &AgentConfig, stop: &mut Stop) -> Result<Infallible, Se
                 match message {
                     Message::Text(text) => match serde_json::from_str(text.as_str()) {
                         Ok(ApiMessage::Measure { measurement_id, request }) => {
-                            let admission = Arc::clone(&config.admission);
-                            spawn_test(measurement_id, request, config.policy, admission, &slots, &reports);
+                            spawn_test(measurement_id, request, context.clone(), &slots, &reports);
+                        }
+                        Ok(ApiMessage::About { url }) => {
+                            context.user_agent = http::user_agent(Some(&url)).into();
                         }
                         Ok(ApiMessage::Blocklist { networks }) => {
                             let count = networks.len();
@@ -330,8 +351,7 @@ async fn session(config: &AgentConfig, stop: &mut Stop) -> Result<Infallible, Se
 fn spawn_test(
     measurement_id: String,
     request: MeasurementRequest,
-    policy: TargetPolicy,
-    admission: Arc<Admission>,
+    context: TestContext,
     slots: &Arc<Semaphore>,
     reports: &mpsc::Sender<ProbeMessage>,
 ) {
@@ -340,7 +360,7 @@ fn spawn_test(
     tokio::spawn(async move {
         let state = match slot {
             // The slot is held until the test is over.
-            Ok(_slot) => run_test(&request, policy, &admission).await,
+            Ok(_slot) => run_test(&request, &context).await,
             Err(_) => TestState::Failed {
                 error: "the probe is busy".to_owned(),
             },
@@ -370,11 +390,8 @@ fn unknown_measurement(text: &str) -> Option<ProbeMessage> {
     })
 }
 
-async fn run_test(
-    request: &MeasurementRequest,
-    policy: TargetPolicy,
-    admission: &Admission,
-) -> TestState {
+async fn run_test(request: &MeasurementRequest, context: &TestContext) -> TestState {
+    let (policy, admission) = (context.policy, &*context.admission);
     let outcome = match request {
         MeasurementRequest::Ping(options) => ping::measure(options, policy, admission)
             .await
@@ -385,9 +402,11 @@ async fn run_test(
         MeasurementRequest::Dns(options) => dns::measure(options, policy, admission)
             .await
             .map(MeasurementResult::Dns),
-        MeasurementRequest::Http(options) => http::measure(options, policy, admission)
-            .await
-            .map(|result| MeasurementResult::Http(Box::new(result))),
+        MeasurementRequest::Http(options) => {
+            http::measure(options, policy, admission, &context.user_agent)
+                .await
+                .map(|result| MeasurementResult::Http(Box::new(result)))
+        }
         MeasurementRequest::Mtr(options) => mtr::measure(options, policy, admission)
             .await
             .map(MeasurementResult::Mtr),
@@ -544,6 +563,70 @@ mod tests {
         }
     }
 
+    fn context(policy: TargetPolicy, throttle: Throttle) -> TestContext {
+        TestContext {
+            policy,
+            admission: Arc::new(Admission::new(throttle)),
+            user_agent: http::user_agent(None).into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn http_requests_name_the_page_the_api_says_describes_the_service() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let server = TlsServer::start().await;
+        let config = server.agent_config(server.roots.clone());
+        // The web server the probe is sent to; it keeps what it was asked.
+        let web = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = web.local_addr().unwrap().port();
+        let asked = async {
+            let (mut tcp, _peer) = web.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                let mut byte = [0];
+                tcp.read_exact(&mut byte).await.unwrap();
+                request.push(byte[0]);
+            }
+            let answer = b"HTTP/1.1 204 No Content\r\nconnection: close\r\n\r\n";
+            tcp.write_all(answer).await.unwrap();
+            String::from_utf8(request).unwrap()
+        };
+
+        let api = async {
+            let (tcp, _peer) = server.listener.accept().await.unwrap();
+            let tls = server.acceptor.accept(tcp).await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(tls).await.unwrap();
+            assert_eq!(next_json(&mut socket).await["type"], "hello");
+
+            let about = json!({ "type": "about", "url": "https://example.com/abuse" });
+            socket.send(Message::text(about.to_string())).await.unwrap();
+            let measure = json!({
+                "type": "measure",
+                "measurementId": "m1",
+                "request": { "type": "http", "target": "127.0.0.1", "protocol": "http", "port": port },
+            });
+            socket
+                .send(Message::text(measure.to_string()))
+                .await
+                .unwrap();
+
+            let report = next_json(&mut socket).await;
+            assert_eq!(report["state"]["status"], "finished", "{report}");
+        };
+
+        let (request, _, _session) = tokio::time::timeout(Duration::from_secs(20), async {
+            tokio::join!(asked, api, endless_session(&config))
+        })
+        .await
+        .expect("the session should end once the server hangs up");
+
+        let version = env!("CARGO_PKG_VERSION");
+        let expected =
+            format!("\r\nuser-agent: pingbb-probe/{version} (+https://example.com/abuse)\r\n");
+        assert!(request.contains(&expected), "{request}");
+    }
+
     /// A session that runs until the API ends it.
     async fn endless_session(config: &AgentConfig) -> Result<Infallible, SessionEnd> {
         let (_stop, mut stopping) = watch::channel(false);
@@ -683,7 +766,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_address_measured_too_often_is_refused_whatever_it_is_called() {
-        let admission = Admission::new(Throttle::per_minute(1));
+        let context = context(TargetPolicy::AllowPrivate, Throttle::per_minute(1));
         let ping = |target: &str| {
             let request =
                 json!({ "type": "ping", "target": target, "packets": 1, "timeoutMs": 500 });
@@ -692,10 +775,10 @@ mod tests {
 
         // Whether this ping works depends on the machine's ICMP permissions;
         // it counts either way.
-        run_test(&ping("127.0.0.1"), TargetPolicy::AllowPrivate, &admission).await;
+        run_test(&ping("127.0.0.1"), &context).await;
 
         // The same address under another name.
-        let again = run_test(&ping("localhost"), TargetPolicy::AllowPrivate, &admission).await;
+        let again = run_test(&ping("localhost"), &context).await;
         let TestState::Failed { error } = again else {
             panic!("expected a refusal, got {again:?}");
         };
@@ -756,13 +839,13 @@ mod tests {
 
     #[tokio::test]
     async fn a_refused_target_does_not_use_up_the_allowance_of_its_address() {
-        let admission = Admission::new(Throttle::per_minute(1));
+        let context = context(TargetPolicy::PublicOnly, Throttle::per_minute(1));
         let request =
             json!({ "type": "ping", "target": "127.0.0.1", "packets": 1, "timeoutMs": 500 });
         let request: MeasurementRequest = serde_json::from_value(request).unwrap();
 
         for _ in 0..3 {
-            let refused = run_test(&request, TargetPolicy::PublicOnly, &admission).await;
+            let refused = run_test(&request, &context).await;
             let TestState::Failed { error } = refused else {
                 panic!("expected a refusal, got {refused:?}");
             };

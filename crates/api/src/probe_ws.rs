@@ -60,6 +60,15 @@ async fn serve_probe(mut socket: WebSocket, state: AppState, name: Option<String
     {
         return;
     }
+    // Likewise where its requests should say they come from.
+    if let Some(url) = &state.config().public_url {
+        let about = ApiMessage::About {
+            url: url.abuse_page(),
+        };
+        if send(&mut socket, &about).await.is_err() {
+            return;
+        }
+    }
 
     let (probe, mut outbox) = state.register_probe(name, version);
     let name = probe.name.as_deref().unwrap_or("-");
