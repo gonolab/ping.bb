@@ -218,6 +218,8 @@ target is about the same, and the rest goes to the routers on the way.
 |---|---|---|
 | Each client token | 1000 tests per hour | `--client-limit`, or `limit=` on the token's line |
 | Each address without a token | 100 tests per hour | `--anonymous-limit` |
+| The addresses of one IPv6 /48 without a token, together | 4 × `--anonymous-limit` | `--anonymous-limit-per-48` |
+| The addresses of one IPv6 /32 without a token, together | 64 × `--anonymous-limit` | `--anonymous-limit-per-32` |
 | Each target, over all callers together | 100 tests per minute | `--target-limit` |
 | Each caller, in requests of any kind | 600 requests per minute | `--request-limit` |
 
@@ -234,7 +236,12 @@ target is about the same, and the rest goes to the routers on the way.
   client has used stays used when its allowance changes.
 - Without `--anonymous`, a caller needs a client token. With it, callers
   without a token are let in and counted by address; this is what opens the
-  web page to everyone. An IPv6 address counts as its /64. A request that
+  web page to everyone. An IPv6 address counts as its /64, and the
+  addresses of a /48 and of a /32 share a wider allowance on top of their
+  own: a /48 is what one site or one free tunnel is given and holds 65,536
+  of those /64s, so without that, one such network would have as many
+  allowances. Somebody in a network whose shared allowance is used up is
+  told so, and sees nothing left in `GET /v1/limits`. A request that
   presents a token is always judged by that token, so a wrong one is
   answered `401` and is not treated as no token at all. With `--no-auth`
   nobody has a token, and everyone is counted by address.
@@ -412,8 +419,9 @@ else:
 - It is where its address is, according to the databases below. It does not
   say where it is, and the locations file says nothing about it.
 - One address has one public probe (an IPv6 /64 counts as one address), a
-  /24 has four (IPv6: a /48), and `--max-public-probes` are connected at
-  once, 500 by default. A probe there is no room for is told so and asks
+  /24 has four (IPv6: a /48), an IPv6 /32 has sixteen
+  (`--max-public-probes-per-32`), and `--max-public-probes` are connected
+  at once, 500 by default. A probe there is no room for is told so and asks
   again every five minutes. A second probe behind an address does not push
   the first one out.
 - One address may ask to connect twelve times a minute and is answered

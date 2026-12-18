@@ -106,6 +106,18 @@ struct ServeArgs {
     #[arg(long, value_name = "TESTS", default_value_t = 100, value_parser = clap::value_parser!(u32).range(1..))]
     anonymous_limit: u32,
 
+    /// Tests per hour that all the addresses of one IPv6 /48 may run
+    /// without a token, together: a /48 is what one site or tunnel is
+    /// given, and holds 65,536 of the /64s that count as an address.
+    /// [default: four times --anonymous-limit]
+    #[arg(long, value_name = "TESTS", value_parser = clap::value_parser!(u32).range(1..))]
+    anonymous_limit_per_48: Option<u32>,
+
+    /// The same for one IPv6 /32, which is what a provider is given.
+    /// [default: 64 times --anonymous-limit]
+    #[arg(long, value_name = "TESTS", value_parser = clap::value_parser!(u32).range(1..))]
+    anonymous_limit_per_32: Option<u32>,
+
     /// Tests per minute that all callers together may aim at one target
     #[arg(long, value_name = "TESTS", default_value_t = 100, value_parser = clap::value_parser!(u32).range(1..))]
     target_limit: u32,
@@ -169,6 +181,11 @@ struct ServeArgs {
     /// Probes without a token that may be connected at once
     #[arg(long, value_name = "PROBES", default_value_t = 500, value_parser = clap::value_parser!(u32).range(1..))]
     max_public_probes: u32,
+
+    /// Probes without a token that may be connected at once from one IPv6
+    /// /32, which is what a provider is given
+    #[arg(long, value_name = "PROBES", default_value_t = 16, value_parser = clap::value_parser!(u32).range(1..))]
+    max_public_probes_per_32: u32,
 
     /// Database saying which country and city an address is in, in
     /// MaxMind's format (GeoLite2 City or Country, DB-IP City Lite). Probes
@@ -363,6 +380,16 @@ async fn main() -> ExitCode {
         limits: Limits {
             client: Rate::per_hour(serve_args.client_limit),
             anonymous: Rate::per_hour(serve_args.anonymous_limit),
+            anonymous_per_48: Rate::per_hour(
+                serve_args
+                    .anonymous_limit_per_48
+                    .unwrap_or(serve_args.anonymous_limit.saturating_mul(4)),
+            ),
+            anonymous_per_32: Rate::per_hour(
+                serve_args
+                    .anonymous_limit_per_32
+                    .unwrap_or(serve_args.anonymous_limit.saturating_mul(64)),
+            ),
             target: Rate::per_minute(serve_args.target_limit),
             requests: Rate::per_minute(serve_args.request_limit),
         },
@@ -377,6 +404,7 @@ async fn main() -> ExitCode {
         public_url: serve_args.public_url.clone(),
         public_probes: serve_args.public_probes.then(|| PublicProbes {
             max: serve_args.max_public_probes as usize,
+            max_per_32: serve_args.max_public_probes_per_32 as usize,
             ..PublicProbes::default()
         }),
         min_probe_version: serve_args.min_probe_version,
@@ -586,6 +614,7 @@ fn describe_probes(config: &Config, args: &ServeArgs) {
     info!(
         at_once = public.max,
         per_network = public.max_per_network,
+        per_ipv6_32 = public.max_per_32,
         "probes are taken without a token: anyone can run one"
     );
     if args.geoip_city.is_none() {
@@ -642,6 +671,8 @@ fn describe_limits(config: &Config, args: &ServeArgs) {
     info!(
         per_client_per_hour = limits.client.tests,
         per_address_per_hour = limits.anonymous.tests,
+        per_ipv6_48_per_hour = limits.anonymous_per_48.tests,
+        per_ipv6_32_per_hour = limits.anonymous_per_32.tests,
         per_target_per_minute = limits.target.tests,
         requests_per_caller_per_minute = limits.requests.tests,
         anonymous = config.anonymous,

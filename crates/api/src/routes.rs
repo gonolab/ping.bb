@@ -47,6 +47,7 @@ pub async fn create_measurement(
             CreateError::Refused(refusal) => {
                 let limit = match &refusal {
                     Refusal::Caller { .. } => "caller",
+                    Refusal::Network { .. } => "caller's network",
                     Refusal::Target { .. } => "target",
                     Refusal::Overloaded => "tracked callers and targets",
                 };

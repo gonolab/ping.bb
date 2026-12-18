@@ -12,6 +12,9 @@
 //! - **Per caller.** A client token has an allowance, and so has every
 //!   address that calls without a token. This bounds what one caller can
 //!   ask of the probes altogether.
+//!   The addresses of one IPv6 network share a wider allowance on top of
+//!   that, see [`Limits::anonymous_per_48`]: addresses are what such a
+//!   network has no shortage of.
 //! - **Per target.** All callers together can only aim so many tests at one
 //!   target. This is what keeps the probes from being turned into a flood
 //!   against somebody: without it, many callers, or one caller with many
@@ -32,7 +35,7 @@ use std::fmt;
 use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
-use pingbb_proto::rate::{Buckets, Rate, Shortfall, address_key};
+use pingbb_proto::rate::{Buckets, Rate, Shortfall, address_key, ipv6_network};
 
 /// Addresses and targets that are kept track of at the same time. Past
 /// this, measurements from new addresses or against new targets are refused
@@ -46,6 +49,14 @@ pub struct Limits {
     pub client: Rate,
     /// For each address that calls without a token.
     pub anonymous: Rate,
+    /// For all the addresses of one IPv6 /48 that call without a token,
+    /// together. An address is a /64 here, and a /48 holds 65,536 of them
+    /// and is what one site, or one free tunnel, is handed: without this,
+    /// whoever has one has that many allowances.
+    pub anonymous_per_48: Rate,
+    /// The same for one IPv6 /32, which is what a provider is handed, and
+    /// what its customers share.
+    pub anonymous_per_32: Rate,
     /// For each target, over all callers together.
     pub target: Rate,
     /// For each caller, in requests to the API, whatever they ask.
@@ -57,6 +68,8 @@ impl Default for Limits {
         Self {
             client: Rate::per_hour(1000),
             anonymous: Rate::per_hour(100),
+            anonymous_per_48: Rate::per_hour(400),
+            anonymous_per_32: Rate::per_hour(6400),
             target: Rate::per_minute(100),
             // A page that follows a measurement asks twice a second.
             requests: Rate::per_minute(600),
@@ -108,6 +121,14 @@ pub struct Quota {
 pub enum Refusal {
     /// The caller's own allowance does not cover it.
     Caller { quota: Quota, shortfall: Shortfall },
+    /// The addresses of the caller's IPv6 network, which is this many bits
+    /// wide, have together used what they may without a token.
+    Network {
+        prefix: u32,
+        rate: Rate,
+        shortfall: Shortfall,
+        quota: Quota,
+    },
     /// The target has been measured too much, by anyone.
     Target {
         /// What the limit was counted against; see [`target_key`].
@@ -162,10 +183,17 @@ impl From<u32> for Cost {
 /// The kinds of caller, as a saved allowance names them.
 const CLIENT: &str = "client";
 const ANONYMOUS: &str = "anonymous";
+/// The IPv6 networks that callers without a token are counted in together,
+/// by their width in bits, with what a saved allowance calls each.
+const NETWORKS: [(u32, &str); 2] = [(48, "anonymous/48"), (32, "anonymous/32")];
 
 pub(crate) struct Limiter {
     clients: Buckets<String>,
     anonymous: Buckets<IpAddr>,
+    /// What the addresses of each of the [`NETWORKS`] have used together.
+    /// An entry here is charged along with one in `anonymous` and is gone
+    /// as soon, so there are never more of these than of those.
+    networks: [Buckets<IpAddr>; 2],
     targets: Buckets<String>,
     client_requests: Buckets<String>,
     anonymous_requests: Buckets<IpAddr>,
@@ -176,6 +204,10 @@ impl Limiter {
         Self {
             clients: Buckets::new(limits.client),
             anonymous: Buckets::new(limits.anonymous),
+            networks: [
+                Buckets::new(limits.anonymous_per_48),
+                Buckets::new(limits.anonymous_per_32),
+            ],
             targets: Buckets::new(limits.target),
             client_requests: Buckets::new(limits.requests),
             anonymous_requests: Buckets::new(limits.requests),
@@ -217,11 +249,33 @@ impl Limiter {
         self.clients.set_own_rates(rates);
     }
 
+    /// What `caller` may still ask for. For an address in an IPv6 network
+    /// that is what its network has left, if that is less than its own.
     pub fn quota(&self, caller: &Caller, now: Instant) -> Quota {
         match caller {
             Caller::Client(name) => quota(&self.clients, name, now),
-            Caller::Anonymous(address) => quota(&self.anonymous, address, now),
+            Caller::Anonymous(address) => {
+                let mut own = quota(&self.anonymous, address, now);
+                for (network, shared) in self.networks_of(*address) {
+                    let left = shared.remaining(&network, now);
+                    if left < own.remaining {
+                        own.remaining = left;
+                        // No sooner than this; when exactly depends on what
+                        // the neighbours do.
+                        own.reset = own.reset.max(shared.full_in(&network, now));
+                    }
+                }
+                own
+            }
         }
+    }
+
+    /// The networks `address` is counted in besides itself, each with what
+    /// it is counted against, the narrowest first.
+    fn networks_of(&self, address: IpAddr) -> impl Iterator<Item = (IpAddr, &Buckets<IpAddr>)> {
+        let networks = NETWORKS.iter().zip(&self.networks);
+        networks
+            .filter_map(move |((bits, _), shared)| Some((ipv6_network(address, *bits)?, shared)))
     }
 
     /// Charges a measurement against `target` to the caller and to the
@@ -241,6 +295,22 @@ impl Limiter {
         if let Err(shortfall) = checked {
             let quota = self.quota(caller, now);
             return Err(Refusal::Caller { quota, shortfall });
+        }
+        if let Caller::Anonymous(address) = caller {
+            let networks = NETWORKS.iter().zip(&self.networks);
+            for ((bits, _), shared) in networks {
+                let Some(network) = ipv6_network(*address, *bits) else {
+                    continue;
+                };
+                if let Err(shortfall) = shared.check(&network, cost.caller, now) {
+                    return Err(Refusal::Network {
+                        prefix: *bits,
+                        rate: shared.rate(),
+                        shortfall,
+                        quota: self.quota(caller, now),
+                    });
+                }
+            }
         }
 
         let target = target_key(target).to_owned();
@@ -272,7 +342,14 @@ impl Limiter {
 
         match caller {
             Caller::Client(name) => self.clients.charge(name.clone(), cost.caller, now),
-            Caller::Anonymous(address) => self.anonymous.charge(*address, cost.caller, now),
+            Caller::Anonymous(address) => {
+                self.anonymous.charge(*address, cost.caller, now);
+                for ((bits, _), shared) in NETWORKS.iter().zip(&mut self.networks) {
+                    if let Some(network) = ipv6_network(*address, *bits) {
+                        shared.charge(network, cost.caller, now);
+                    }
+                }
+            }
         }
         self.targets.charge(target, cost.target, now);
         Ok(self.quota(caller, now))
@@ -292,7 +369,12 @@ impl Limiter {
             .anonymous
             .in_use_all(now)
             .map(|(address, in_use)| (ANONYMOUS.to_owned(), address.to_string(), in_use));
-        clients.chain(anonymous).collect()
+        let networks = NETWORKS.iter().zip(&self.networks);
+        let networks = networks.flat_map(|((_, kind), shared)| {
+            let in_use = shared.in_use_all(now);
+            in_use.map(|(network, in_use)| ((*kind).to_owned(), network.to_string(), in_use))
+        });
+        clients.chain(anonymous).chain(networks).collect()
     }
 
     /// Puts back one entry of a [`Limiter::snapshot`] taken `age` ago.
@@ -311,7 +393,14 @@ impl Limiter {
                 Ok(address) => self.anonymous.restore(address, in_use, age, now),
                 Err(_) => return false,
             },
-            _ => return false,
+            kind => {
+                let saved = NETWORKS.iter().zip(&mut self.networks);
+                let shared = saved.into_iter().find(|((_, name), _)| *name == kind);
+                match (shared, key.parse()) {
+                    (Some((_, shared)), Ok(network)) => shared.restore(network, in_use, age, now),
+                    _ => return false,
+                }
+            }
         }
         true
     }
@@ -320,6 +409,9 @@ impl Limiter {
     pub fn sweep(&mut self, now: Instant) {
         self.clients.sweep(now);
         self.anonymous.sweep(now);
+        for shared in &mut self.networks {
+            shared.sweep(now);
+        }
         self.targets.sweep(now);
         self.client_requests.sweep(now);
         self.anonymous_requests.sweep(now);
@@ -329,6 +421,7 @@ impl Limiter {
     fn tracked(&self) -> usize {
         self.clients.len()
             + self.anonymous.len()
+            + self.networks.iter().map(Buckets::len).sum::<usize>()
             + self.targets.len()
             + self.client_requests.len()
             + self.anonymous_requests.len()
@@ -369,6 +462,8 @@ mod tests {
         Limits {
             client: Rate::per_hour(20),
             anonymous: Rate::per_hour(10),
+            anonymous_per_48: Rate::per_hour(20),
+            anonymous_per_32: Rate::per_hour(30),
             target: Rate::per_minute(12),
             requests: Rate::per_minute(6),
         }
@@ -598,6 +693,51 @@ mod tests {
     }
 
     #[test]
+    fn the_addresses_of_a_wider_ipv6_network_share_a_wider_allowance() {
+        let now = Instant::now();
+        let mut limiter = Limiter::new(limits());
+        let mut admit = |caller: &str, tests: u32| {
+            // Each at a target of its own, whose limit is not what is tested.
+            let target = format!("{}.example", caller.replace(':', "-"));
+            limiter.admit(&address(caller), &target, tests, now)
+        };
+
+        // Two subscribers of one /48 use what the /48 has.
+        admit("2001:db8:1:1::1", 10).unwrap();
+        assert_eq!(admit("2001:db8:1:2::1", 10).unwrap().remaining, 0);
+        // A third has used nothing, and is told that nothing is left.
+        let refusal = admit("2001:db8:1:3::1", 1).unwrap_err();
+        let Refusal::Network {
+            prefix,
+            rate,
+            shortfall,
+            quota,
+        } = refusal
+        else {
+            panic!("expected the network's limit, got {refusal:?}");
+        };
+        assert_eq!((prefix, rate.tests, quota.remaining), (48, 20, 0));
+        assert_eq!(shortfall.retry_after, Some(Duration::from_secs(3 * 60)));
+
+        // Another /48 of the same /32 has its own, until the /32 has none.
+        assert_eq!(admit("2001:db8:2:1::1", 6).unwrap().remaining, 4);
+        let refusal = admit("2001:db8:3:1::1", 5).unwrap_err();
+        assert!(
+            matches!(refusal, Refusal::Network { prefix: 32, .. }),
+            "{refusal:?}"
+        );
+        assert_eq!(admit("2001:db8:3:1::1", 4).unwrap().remaining, 0);
+
+        // Another /32 is somebody else, and so is every IPv4 address: there
+        // are not enough of those for anyone to have many.
+        assert_eq!(admit("2001:db9:1:1::1", 10).unwrap().remaining, 0);
+        for last in 1..=5 {
+            admit(&format!("192.0.2.{last}"), 10).unwrap();
+        }
+        assert!(admit("::ffff:192.0.2.6", 10).is_ok());
+    }
+
+    #[test]
     fn a_target_is_limited_over_all_callers_together() {
         let now = Instant::now();
         let mut limiter = Limiter::new(limits());
@@ -730,6 +870,8 @@ mod tests {
             [
                 entry("anonymous", "192.0.2.1", 4.0),
                 entry("anonymous", "2001:db8::", 2.0),
+                entry("anonymous/32", "2001:db8::", 2.0),
+                entry("anonymous/48", "2001:db8::", 2.0),
                 entry("client", "website", 5.0),
             ]
         );
@@ -761,6 +903,8 @@ mod tests {
 
         assert!(!limiter.restore("anonymous", "not an address", 3.0, Duration::ZERO, now));
         assert!(!limiter.restore("target", "ping.bb", 3.0, Duration::ZERO, now));
+        assert!(!limiter.restore("anonymous/48", "ping.bb", 3.0, Duration::ZERO, now));
+        assert!(!limiter.restore("anonymous/56", "2001:db8::", 3.0, Duration::ZERO, now));
 
         assert_eq!(limiter.tracked(), 0);
     }

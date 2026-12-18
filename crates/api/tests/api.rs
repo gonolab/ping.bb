@@ -1423,6 +1423,45 @@ fn tight(client: u32, anonymous: u32, target: u32) -> Config {
     }
 }
 
+#[tokio::test]
+async fn the_addresses_of_an_ipv6_network_are_counted_together_as_well() {
+    let mut config = open_to_everyone(tight(100, 2, 100));
+    config.limits.anonymous_per_48 = Rate::per_hour(3);
+    let api = TestApi::start_with_tokens_and(config).await;
+    let _probe = api.connect_probe().await;
+
+    // Two subscribers of one /48, each within what an address may.
+    for address in ["2001:db8:1:1::1", "2001:db8:1:1::2", "2001:db8:1:2::1"] {
+        let (status, _headers, _body) = api.create_from(address, ping()).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{address}");
+    }
+    // The second has one left of its own, and its network has none.
+    let (status, headers, body) = api.create_from("2001:db8:1:2::1", ping()).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(body["error"]["type"], "rate_limited");
+    assert_eq!(
+        body["error"]["message"],
+        "rate limit reached: the addresses of your network, a /48, may together run 3 tests \
+         per hour without a token; try again in 20 minutes"
+    );
+    assert_eq!(number(&headers, "ratelimit-remaining"), Some(0));
+    assert_eq!(number(&headers, "retry-after"), Some(20 * 60));
+
+    // So is a third that has asked for nothing yet, and says so when asked.
+    let (_status, headers, limits) = api
+        .request_from(Some("2001:db8:1:3::1"), None, "GET", "/v1/limits", None)
+        .await;
+    assert_eq!(
+        (limits["limit"].clone(), limits["remaining"].clone()),
+        (json!(2), json!(0))
+    );
+    assert_eq!(number(&headers, "ratelimit-remaining"), Some(0));
+
+    // The next /48 is someone else.
+    let (status, _headers, _body) = api.create_from("2001:db8:2:1::1", ping()).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+}
+
 /// An API that lets clients in without a token and is told their address by
 /// a reverse proxy.
 fn open_to_everyone(config: Config) -> Config {

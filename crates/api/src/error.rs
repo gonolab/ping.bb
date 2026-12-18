@@ -86,6 +86,27 @@ fn describe(refusal: &Refusal) -> (&'static str, String, Option<Duration>) {
             };
             ("rate_limited", message, shortfall.retry_after)
         }
+        Refusal::Network {
+            prefix,
+            rate,
+            shortfall,
+            ..
+        } => {
+            let (limit, per) = (rate.tests, period(rate.per));
+            let message = match shortfall.retry_after {
+                Some(after) => format!(
+                    "rate limit reached: the addresses of your network, a /{prefix}, may \
+                     together run {limit} tests per {per} without a token; try again in {}",
+                    wait(after)
+                ),
+                None => format!(
+                    "this measurement takes {}, more than the {limit} per {per} that the \
+                     addresses of a /{prefix} may ever run without a token; ask for fewer probes",
+                    tests(shortfall.cost)
+                ),
+            };
+            ("rate_limited", message, shortfall.retry_after)
+        }
         Refusal::Target {
             target,
             rate,
@@ -132,7 +153,9 @@ impl IntoResponse for ApiError {
                     headers.insert(header::RETRY_AFTER, seconds);
                 }
                 let status = match &refusal {
-                    Refusal::Caller { quota, .. } | Refusal::Target { quota, .. } => {
+                    Refusal::Caller { quota, .. }
+                    | Refusal::Network { quota, .. }
+                    | Refusal::Target { quota, .. } => {
                         headers.extend(quota_headers(quota));
                         StatusCode::TOO_MANY_REQUESTS
                     }

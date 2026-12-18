@@ -17,7 +17,7 @@ use pingbb_proto::location::LocationFilter;
 use pingbb_proto::measurement::{
     Measurement, MeasurementCreated, MeasurementRequest, ProbeInfo, TestState,
 };
-use pingbb_proto::rate::{Buckets, Rate, address_key};
+use pingbb_proto::rate::{Buckets, Rate, address_key, ipv6_network};
 use pingbb_proto::version::Version;
 use pingbb_proto::wire::ApiMessage;
 use tokio::sync::{mpsc, watch};
@@ -95,6 +95,9 @@ pub struct PublicProbes {
     /// At once, from one network: a /24 of IPv4 addresses or a /48 of IPv6
     /// addresses. One address, or one /64 of IPv6 addresses, has one.
     pub max_per_network: usize,
+    /// At once, from one /32 of IPv6 addresses, which holds 65,536 of those
+    /// networks and is handed out whole, to providers but not only to them.
+    pub max_per_32: usize,
     /// How often one address may try to connect.
     pub attempts: Rate,
 }
@@ -104,6 +107,7 @@ impl Default for PublicProbes {
         Self {
             max: 500,
             max_per_network: 4,
+            max_per_32: 16,
             // A probe that keeps losing its connection comes back six times
             // in its first minute, and once a minute after that.
             attempts: Rate::per_minute(12),
@@ -726,6 +730,12 @@ impl AppState {
                 let neighbours = others().filter(|&other| network_of(other) == network);
                 if neighbours.count() >= limits.max_per_network {
                     return Err(NoRoom::NetworkFull);
+                }
+                if let Some(wide) = ipv6_network(address, 32) {
+                    let within = others().filter(|&other| ipv6_network(other, 32) == Some(wide));
+                    if within.count() >= limits.max_per_32 {
+                        return Err(NoRoom::NetworkFull);
+                    }
                 }
                 if others().count() >= limits.max {
                     return Err(NoRoom::Full);
@@ -1491,6 +1501,32 @@ mod tests {
         // Once the first is gone, its address is free again.
         state.unregister_probe(&first.id);
         assert!(stranger(&state, "198.51.100.7").is_ok());
+    }
+
+    #[tokio::test]
+    async fn an_ipv6_provider_only_has_so_many_probes_without_a_token() {
+        let limits = PublicProbes {
+            max_per_32: 3,
+            ..PublicProbes::default()
+        };
+        let state = open_to_probes(limits);
+        let mut inboxes = Vec::new();
+        let mut connect = |address: &str| {
+            stranger(&state, address)
+                .map(|(_probe, inbox)| inboxes.push(inbox))
+                .err()
+        };
+
+        // A /32 holds 65,536 of the networks that have four each.
+        for site in 1..=3 {
+            assert_eq!(connect(&format!("2001:db8:{site}::1")), None);
+        }
+        assert_eq!(connect("2001:db8:4::1"), Some(NoRoom::NetworkFull));
+        assert_eq!(connect("2001:db9:4::1"), None);
+        // IPv4 addresses are not handed out like that.
+        for network in 1..=4 {
+            assert_eq!(connect(&format!("198.{network}.100.1")), None);
+        }
     }
 
     #[tokio::test]

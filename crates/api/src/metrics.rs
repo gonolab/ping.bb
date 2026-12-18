@@ -108,7 +108,7 @@ impl Metrics {
 
     pub fn refused(&self, error: &CreateError) {
         let reason = match error {
-            CreateError::Refused(Refusal::Caller { .. }) => 0,
+            CreateError::Refused(Refusal::Caller { .. } | Refusal::Network { .. }) => 0,
             CreateError::Refused(Refusal::Target { .. }) => 1,
             CreateError::Refused(Refusal::Overloaded) => 2,
             CreateError::Blocked(_) => 3,

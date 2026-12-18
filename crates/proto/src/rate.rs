@@ -219,11 +219,42 @@ pub fn address_key(address: IpAddr) -> IpAddr {
     }
 }
 
+/// The IPv6 network of `bits` bits that `address` is in, or `None` for an
+/// IPv4 address, mapped into IPv6 or not.
+///
+/// For what is counted over more than one [`address_key`]: a /64 is one
+/// subscriber, but a /48 is what a single site or tunnel is handed, and
+/// holds 65,536 of them.
+pub fn ipv6_network(address: IpAddr, bits: u32) -> Option<IpAddr> {
+    match address.to_canonical() {
+        IpAddr::V4(_) => None,
+        IpAddr::V6(address) => {
+            let mask = u128::MAX.checked_shl(128 - bits.min(128)).unwrap_or(0);
+            Some(IpAddr::V6((u128::from(address) & mask).into()))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const KEY: &str = "someone";
+
+    #[test]
+    fn an_ipv6_address_is_in_networks_of_any_size() {
+        let address: IpAddr = "2001:db8:1234:5678:9abc::1".parse().unwrap();
+        let network = |bits| ipv6_network(address, bits).map(|network| network.to_string());
+
+        assert_eq!(network(32).as_deref(), Some("2001:db8::"));
+        assert_eq!(network(48).as_deref(), Some("2001:db8:1234::"));
+        assert_eq!(network(64), Some(address_key(address).to_string()));
+        assert_eq!(network(128), Some(address.to_string()));
+        assert_eq!(network(0).as_deref(), Some("::"));
+        // An IPv4 address is in none, however it is written.
+        assert_eq!(ipv6_network("192.0.2.1".parse().unwrap(), 48), None);
+        assert_eq!(ipv6_network("::ffff:192.0.2.1".parse().unwrap(), 48), None);
+    }
 
     fn after(start: Instant, seconds: u64) -> Instant {
         start + Duration::from_secs(seconds)
