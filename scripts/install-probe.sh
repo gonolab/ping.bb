@@ -267,8 +267,12 @@ if systemctl is-active --quiet pingbb-probe.service; then
 else
     echo "The probe is installed, but its service is not running."
 fi
+# A unit that was given a journal of its own, as deploy/README.md shows for
+# the log's retention, is not in the one journalctl reads by default.
+namespace=$(systemctl show --property LogNamespace --value pingbb-probe.service 2>/dev/null || true)
 echo "Its last lines:"
 echo
-journalctl --unit pingbb-probe.service --lines 5 --no-pager --output cat 2>/dev/null | sed 's/^/    /' || true
+journalctl ${namespace:+--namespace "$namespace"} --unit pingbb-probe.service --lines 5 --no-pager --output cat 2>/dev/null |
+    sed 's/^/    /' || true
 echo
-echo "More with: journalctl -u pingbb-probe -f"
+echo "More with: journalctl ${namespace:+--namespace $namespace }-u pingbb-probe -f"
