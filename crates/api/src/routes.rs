@@ -35,7 +35,8 @@ pub async fn create_measurement(
 
     let (kind, target) = (create.request.kind(), create.request.aim());
     let (created, quota) = state
-        .create_measurement(&caller, create.request, create.limit, &create.locations)
+        .create(&caller, create.request, create.limit, &create.locations)
+        .await
         .map_err(|error| match error {
             CreateError::NoProbes => ApiError::NoProbes,
             CreateError::Unavailable => ApiError::Unavailable,

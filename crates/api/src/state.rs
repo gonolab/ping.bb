@@ -21,7 +21,7 @@ use pingbb_proto::measurement::{
 use pingbb_proto::rate::{Buckets, Rate, address_key, ipv6_network};
 use pingbb_proto::version::Version;
 use pingbb_proto::wire::ApiMessage;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Semaphore, mpsc, watch};
 use tokio::time::Instant;
 use tracing::{error, info, warn};
 use uuid::Uuid;
@@ -31,6 +31,7 @@ use crate::geoip::GeoIp;
 use crate::limits::{Caller, Cost, Limiter, Limits, Quota, Refusal};
 use crate::locations::ProbeLocations;
 use crate::metrics::{Gauges, Loss, Metrics, ProbeRefusal};
+use crate::redact;
 use crate::selection::{self, Candidate};
 use crate::storage::{NewMeasurement, Storage, StorageError, unix_now};
 use crate::web::{Contact, Pages, PublicUrl};
@@ -40,6 +41,15 @@ use crate::web::{Contact, Pages, PublicUrl};
 const PROBE_OUTBOX_CAPACITY: usize = 32;
 
 const SWEEP_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Names the API may be looking up at once, and how long it waits for one;
+/// see [`AppState::screen`].
+const MAX_LOOKUPS: usize = 16;
+const LOOKUP_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// What the test of a probe without a token is failed with when it turns
+/// out to have measured an address on the blocklist.
+const BLOCKED_ADDRESS: &str = "the target is on the blocklist";
 
 /// What a test is failed with when its probe did not report in time.
 const TIMED_OUT: &str = "timed out waiting for the probe";
@@ -172,6 +182,17 @@ pub enum CreateError {
     Unavailable,
 }
 
+/// Which probes may run a measurement, as far as the blocklist goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Screening {
+    /// Any of them.
+    Clear,
+    /// Those the operator vouches for, which are told the listed addresses
+    /// and refuse them themselves: where the name leads could not be found
+    /// out here.
+    OwnProbesOnly,
+}
+
 /// The storage failed. What went wrong is in the log; a caller can only
 /// try again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -206,6 +227,8 @@ struct Inner {
     limiter: Mutex<Limiter>,
     /// A channel so that the probes' connections hear of a new list.
     blocklist: watch::Sender<Arc<Blocklist>>,
+    /// Bounds the names being looked up at once.
+    lookups: Arc<Semaphore>,
     metrics: Metrics,
 }
 
@@ -327,6 +350,7 @@ impl AppState {
             }),
             storage: Mutex::new(storage),
             storage_failing: AtomicBool::new(false),
+            lookups: Arc::new(Semaphore::new(MAX_LOOKUPS)),
             limiter: Mutex::new(limiter),
             blocklist: watch::Sender::default(),
             metrics: Metrics::default(),
@@ -362,6 +386,59 @@ impl AppState {
                 entry,
             })
         })
+    }
+
+    /// Looks into where the name in `request` leads, for the probes that
+    /// cannot be left to: a probe anybody can connect is not told the
+    /// addresses on the blocklist, which name who asked to be left alone.
+    ///
+    /// A name that is not listed can lead to an address that is. The
+    /// operator's probes are told those addresses and refuse them; for the
+    /// others the API resolves the name itself before it asks any of them,
+    /// and refuses the measurement if that leads to a listed address. If
+    /// it cannot find out in time, the measurement is for the operator's
+    /// probes alone.
+    ///
+    /// This is done only while it matters: while addresses are listed and
+    /// such a probe is connected. A name may lead elsewhere where a probe
+    /// is than where the API is; for that, see [`AppState::take_report`].
+    pub async fn screen(&self, request: &MeasurementRequest) -> Result<Screening, BlockedTarget> {
+        if let Some(blocked) = self.blocked(request) {
+            return Err(blocked);
+        }
+        let Some(host) = request.destination() else {
+            return Ok(Screening::Clear);
+        };
+        let blocklist = self.0.blocklist.borrow().clone();
+        let nothing_to_find = host.parse::<IpAddr>().is_ok() || blocklist.networks().is_empty();
+        if nothing_to_find || self.public_probe_count() == 0 {
+            return Ok(Screening::Clear);
+        }
+
+        // On a thread of its own, since the system's resolver blocks, and
+        // only so many at once: it may take longer than is waited for it.
+        let Ok(permit) = Arc::clone(&self.0.lookups).try_acquire_owned() else {
+            return Ok(Screening::OwnProbesOnly);
+        };
+        let name = host.to_owned();
+        let lookup = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let found = std::net::ToSocketAddrs::to_socket_addrs(&(name.as_str(), 0))?;
+            Ok::<Vec<IpAddr>, std::io::Error>(found.map(|address| address.ip()).collect())
+        });
+        let Ok(Ok(Ok(addresses))) = tokio::time::timeout(LOOKUP_TIMEOUT, lookup).await else {
+            return Ok(Screening::OwnProbesOnly);
+        };
+        let listed = addresses
+            .iter()
+            .find_map(|address| blocklist.blocking(&address.to_string()));
+        match listed {
+            Some(entry) => Err(BlockedTarget {
+                host: host.to_owned(),
+                entry,
+            }),
+            None => Ok(Screening::Clear),
+        }
     }
 
     pub(crate) fn auth(&self) -> Arc<Auth> {
@@ -866,8 +943,38 @@ impl AppState {
         limit: Option<u16>,
         locations: &[LocationFilter],
     ) -> Result<(MeasurementCreated, Quota), CreateError> {
+        self.create_screened(caller, request, limit, locations, Screening::Clear)
+    }
+
+    /// [`AppState::create_measurement`], after [`AppState::screen`] has
+    /// looked into where the request's name leads.
+    pub async fn create(
+        &self,
+        caller: &Caller,
+        request: MeasurementRequest,
+        limit: Option<u16>,
+        locations: &[LocationFilter],
+    ) -> Result<(MeasurementCreated, Quota), CreateError> {
+        match self.screen(&request).await {
+            Ok(screening) => self.create_screened(caller, request, limit, locations, screening),
+            Err(blocked) => {
+                let error = CreateError::Blocked(blocked);
+                self.0.metrics.refused(&error);
+                Err(error)
+            }
+        }
+    }
+
+    fn create_screened(
+        &self,
+        caller: &Caller,
+        request: MeasurementRequest,
+        limit: Option<u16>,
+        locations: &[LocationFilter],
+        screening: Screening,
+    ) -> Result<(MeasurementCreated, Quota), CreateError> {
         let kind = request.kind();
-        let created = self.try_create(caller, request, limit, locations);
+        let created = self.try_create(caller, request, limit, locations, screening);
         match &created {
             Ok((created, _quota)) => {
                 let tests = u64::from(created.probes_count);
@@ -884,6 +991,7 @@ impl AppState {
         request: MeasurementRequest,
         limit: Option<u16>,
         locations: &[LocationFilter],
+        screening: Screening,
     ) -> Result<(MeasurementCreated, Quota), CreateError> {
         if let Some(blocked) = self.blocked(&request) {
             return Err(CreateError::Blocked(blocked));
@@ -891,7 +999,10 @@ impl AppState {
 
         let chosen: Vec<(ProbeInfo, mpsc::Sender<ApiMessage>)> = {
             let probes = self.probes();
-            let connected: Vec<&ConnectedProbe> = probes.connected.values().collect();
+            let may_run =
+                |probe: &&ConnectedProbe| screening == Screening::Clear || !probe.info.public;
+            let connected: Vec<&ConnectedProbe> =
+                probes.connected.values().filter(may_run).collect();
             let places: Vec<_> = connected
                 .iter()
                 .map(|probe| Candidate {
@@ -961,6 +1072,41 @@ impl AppState {
             probes_count: chosen.len() as u16,
         };
         Ok((created, quota))
+    }
+
+    /// Takes in what `probe`, which connects from `address`, reports on a
+    /// test: [`AppState::record_report`], after the result is made fit to
+    /// be read by anyone.
+    ///
+    /// What would say where the probe is, is left out; see
+    /// [`redact::own_network`]. And a probe without a token that measured
+    /// an address on the blocklist has its test failed: it is not told
+    /// those addresses, and [`AppState::screen`] can miss a name that leads
+    /// somewhere else where the probe is. The traffic has been sent by
+    /// then. What can still be done is to not hand out the result, and to
+    /// say so in the log.
+    pub(crate) fn take_report(
+        &self,
+        probe: &ProbeInfo,
+        address: IpAddr,
+        measurement_id: &str,
+        mut state: TestState,
+    ) -> bool {
+        if let TestState::Finished { result } = &mut state {
+            let measured = result.measured_address().filter(|_| probe.public);
+            if measured.is_some_and(|measured| self.0.blocklist.borrow().blocks_address(measured)) {
+                warn!(
+                    probe = %probe.id,
+                    measurement = measurement_id,
+                    "a probe without a token measured an address on the blocklist: the name \
+                     leads there for the probe, and did not for the API"
+                );
+                state = failed(BLOCKED_ADDRESS);
+            } else {
+                redact::own_network(result, address);
+            }
+        }
+        self.record_report(&probe.id, measurement_id, state)
     }
 
     /// Stores a probe's final word on a test. Returns `false`, changing

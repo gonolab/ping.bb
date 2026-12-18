@@ -99,6 +99,19 @@ impl MeasurementRequest {
             .collect()
     }
 
+    /// The host the probe itself sends traffic to, as the request names
+    /// it: the target, or for a DNS measurement the resolver. `None` for a
+    /// DNS measurement that names no resolver, which asks the probe's own.
+    pub fn destination(&self) -> Option<&str> {
+        match self {
+            Self::Ping(options) => Some(&options.target),
+            Self::Traceroute(options) => Some(&options.target),
+            Self::Dns(options) => options.resolver.as_deref(),
+            Self::Http(options) => Some(&options.target),
+            Self::Mtr(options) => Some(&options.target),
+        }
+    }
+
     /// Who the measurement sends traffic to, in the one spelling every
     /// request for the same host shares. The API counts measurements per
     /// target by this.
@@ -142,6 +155,19 @@ impl MeasurementResult {
             Self::Dns(_) => "dns",
             Self::Http(_) => "http",
             Self::Mtr(_) => "mtr",
+        }
+    }
+
+    /// The address the probe says it sent its traffic to: what
+    /// [`MeasurementRequest::destination`] led to. `None` where a DNS
+    /// measurement asked the probe's own resolver.
+    pub fn measured_address(&self) -> Option<IpAddr> {
+        match self {
+            Self::Ping(result) => Some(result.resolved_address),
+            Self::Traceroute(result) => Some(result.resolved_address),
+            Self::Dns(result) => result.resolver,
+            Self::Http(result) => Some(result.resolved_address),
+            Self::Mtr(result) => Some(result.resolved_address),
         }
     }
 

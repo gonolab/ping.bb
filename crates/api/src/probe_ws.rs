@@ -14,7 +14,7 @@ use axum::extract::State;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade, close_code};
 use axum::response::{IntoResponse, Response};
 use pingbb_proto::blocklist::Blocklist;
-use pingbb_proto::measurement::{ProbeInfo, TestState};
+use pingbb_proto::measurement::ProbeInfo;
 use pingbb_proto::version::Version;
 use pingbb_proto::wire::{
     self, ApiMessage, HEARTBEAT_INTERVAL, HEARTBEAT_TIMEOUT, MAX_PROBE_MESSAGE_BYTES,
@@ -27,7 +27,6 @@ use tracing::{info, warn};
 use crate::auth::ProbeAccess;
 use crate::error::ApiError;
 use crate::metrics::ProbeRefusal;
-use crate::redact;
 use crate::state::{AppState, is_measurement_id};
 
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
@@ -98,9 +97,15 @@ async fn serve_probe(mut socket: WebSocket, state: AppState, access: ProbeAccess
     }
 
     // The probe is told what not to measure before it is registered, and so
-    // before any measurement can be on its way to it.
+    // before any measurement can be on its way to it. A probe anybody can
+    // connect is told of no address: the list names who asked to be left
+    // alone, and the API looks into where a name leads before it asks such
+    // a probe. It is still sent a list, for the probe waits for one.
     let mut blocklist = state.watch_blocklist();
-    let current = blocklist.borrow_and_update().clone();
+    let current = match public {
+        Some(_) => Arc::default(),
+        None => blocklist.borrow_and_update().clone(),
+    };
     if send(&mut socket, &blocklist_message(&current))
         .await
         .is_err()
@@ -273,7 +278,8 @@ async fn run_session(
                     return "the API is shutting down";
                 }
                 let current = blocklist.borrow_and_update().clone();
-                if send(socket, &blocklist_message(&current)).await.is_err() {
+                // Only to the probes that were told the list before.
+                if !probe.public && send(socket, &blocklist_message(&current)).await.is_err() {
                     return "sending to the probe failed";
                 }
             }
@@ -287,7 +293,7 @@ async fn run_session(
                 last_seen = Instant::now();
                 match message {
                     Message::Text(text) => match serde_json::from_str(text.as_str()) {
-                        Ok(ProbeMessage::Report { measurement_id, state: mut test_state }) => {
+                        Ok(ProbeMessage::Report { measurement_id, state: test_state }) => {
                             // The ID is the probe's to write, and goes into
                             // the log below: nothing but an ID is let that
                             // far.
@@ -295,12 +301,7 @@ async fn run_session(
                                 return UNASKED;
                             }
                             owed -= 1;
-                            // Before it is stored, and so before anyone can
-                            // read it.
-                            if let TestState::Finished { result } = &mut test_state {
-                                redact::own_network(result, address);
-                            }
-                            if !state.record_report(&probe.id, &measurement_id, test_state) {
+                            if !state.take_report(probe, address, &measurement_id, test_state) {
                                 // Normal after a timeout: the report is late.
                                 info!(probe = %probe.id, measurement = %measurement_id, "report ignored");
                             }

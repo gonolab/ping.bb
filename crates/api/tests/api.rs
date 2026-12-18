@@ -2454,6 +2454,127 @@ fn open_to_probes(limits: PublicProbes) -> Config {
     }
 }
 
+#[tokio::test]
+async fn a_probe_without_a_token_is_not_told_who_asked_to_be_left_alone() {
+    let api = TestApi::start_with_tokens_and(open_to_probes(PublicProbes::default())).await;
+    api.state.set_blocklist(blocklist("192.0.2.0/24\n"));
+
+    // The operator's probe is told the addresses, anybody's is told none.
+    let token = api.probe_token.clone();
+    let mut own = api.open_socket_as(token.as_deref()).await.unwrap();
+    assert_eq!(
+        own.say_hello().await,
+        json!({ "type": "blocklist", "networks": ["192.0.2.0/24"] })
+    );
+    let mut public = api.open_socket_from("198.51.100.7").await.unwrap();
+    assert_eq!(
+        public.say_hello().await,
+        json!({ "type": "blocklist", "networks": [] })
+    );
+    api.wait_for_probes(2).await;
+
+    // Nor when the list changes.
+    api.state
+        .set_blocklist(blocklist("192.0.2.0/24\n203.0.113.5\n"));
+    assert_eq!(
+        own.receive().await,
+        json!({ "type": "blocklist", "networks": ["192.0.2.0/24", "203.0.113.5"] })
+    );
+    public.expect_silence().await;
+}
+
+#[tokio::test]
+async fn the_api_looks_into_a_name_before_a_probe_without_a_token_is_asked() {
+    let api = TestApi::start_with_tokens_and(open_to_probes(PublicProbes::default())).await;
+    // What this machine's own name leads to, with or without IPv6.
+    api.state.set_blocklist(blocklist("127.0.0.0/8\n::1\n"));
+    let mut public = api.open_socket_from("198.51.100.7").await.unwrap();
+    public.say_hello().await;
+    api.wait_for_probes(1).await;
+
+    // The name is on no list. Where it leads is.
+    let (status, body) = api
+        .create(json!({ "type": "ping", "target": "localhost" }))
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["error"]["type"], "target_blocked");
+    let text = api.state.metrics_text();
+    assert!(
+        text.contains("pingbb_measurements_refused_total{reason=\"blocked\"} 1"),
+        "{text}"
+    );
+
+    // A name that leads nowhere the API can see is not for this probe.
+    let (status, body) = api
+        .create(json!({ "type": "http", "target": "no-such-name.invalid" }))
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(body["error"]["type"], "no_probes");
+    // An address is looked up nowhere, and asked of it as before.
+    let (status, _body) = api
+        .create(json!({ "type": "ping", "target": "198.51.100.1" }))
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(public.receive().await["request"]["target"], "198.51.100.1");
+
+    // The operator's probe knows the list and is left to it: with one
+    // connected, the name that could not be looked into goes to it alone.
+    let token = api.probe_token.clone();
+    let mut own = api.open_socket_as(token.as_deref()).await.unwrap();
+    own.say_hello().await;
+    api.wait_for_probes(2).await;
+    let (status, created) = api
+        .create(json!({ "type": "ping", "target": "no-such-name.invalid", "limit": 2 }))
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(created["probesCount"], 1);
+    assert_eq!(
+        own.receive().await["request"]["target"],
+        "no-such-name.invalid"
+    );
+    // What is known to lead to a listed address is asked of nobody.
+    let (status, _body) = api
+        .create(json!({ "type": "ping", "target": "localhost" }))
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    own.expect_silence().await;
+    public.expect_silence().await;
+}
+
+#[tokio::test]
+async fn a_result_from_a_listed_address_is_not_handed_out_for_a_probe_without_a_token() {
+    let api = TestApi::start_with_tokens_and(open_to_probes(PublicProbes::default())).await;
+    api.state.set_blocklist(blocklist("192.0.2.0/24\n"));
+    let mut public = api.open_socket_from("198.51.100.7").await.unwrap();
+    public.say_hello().await;
+    api.wait_for_probes(1).await;
+
+    // Asked for one address, the probe says it went to another, a listed
+    // one: as a name that leads elsewhere where the probe is would end.
+    let (_status, created) = api
+        .create(json!({ "type": "ping", "target": "198.51.100.1" }))
+        .await;
+    let id = created["id"].as_str().unwrap().to_owned();
+    public.receive().await;
+    public
+        .send(json!({
+            "type": "report",
+            "measurementId": id,
+            "state": { "status": "finished", "result": ping_result() },
+        }))
+        .await;
+
+    let path = format!("/v1/measurements/{id}");
+    let finished = api
+        .eventually(&path, |measurement| measurement["status"] == "finished")
+        .await;
+    assert_eq!(finished["results"][0]["status"], "failed");
+    assert_eq!(
+        finished["results"][0]["error"],
+        "the target is on the blocklist"
+    );
+}
+
 /// The status a probe's request for a WebSocket was answered with.
 fn status_of(attempt: Result<FakeProbe, tungstenite::Error>) -> StatusCode {
     match attempt {

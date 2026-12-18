@@ -67,7 +67,9 @@ pub enum ApiMessage {
     },
     /// The addresses the probe must not measure, in place of those it was
     /// told before. Sent before anything else and again whenever the list
-    /// changes; see [`crate::blocklist`].
+    /// changes; see [`crate::blocklist`]. A probe that came without a token
+    /// is sent an empty list once: the API keeps the addresses from it and
+    /// looks into where a name leads itself.
     Blocklist { networks: Vec<Network> },
     /// A page about the service this probe works for. The probe names it in
     /// the HTTP requests it sends, so that whoever receives one can find out

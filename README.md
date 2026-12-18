@@ -339,9 +339,17 @@ cargo run -p pingbb-api -- --tokens tokens.txt --blocklist blocklist.txt
 - Listed addresses are also refused by the probes. A name that is not
   listed can lead to an address that is, and only the probe sees the
   address behind a name. The API sends the addresses and networks to every
-  probe when it connects and whenever the list changes; the test of a probe
-  that resolves a target to one of them fails with a message saying so.
-  The names stay with the API.
+  probe with a token when it connects and whenever the list changes; the
+  test of a probe that resolves a target to one of them fails with a
+  message saying so. The names stay with the API.
+- A public probe is told none of it: the list names who asked to be left
+  alone, and anybody can connect such a probe. While one is connected the
+  API resolves the name in a request itself, and answers `403` if that
+  leads to a listed address. A name it cannot resolve within two seconds
+  goes to the probes with a token only. The API and a probe may be given
+  different addresses for a name, so this can miss; a public probe's
+  result from a listed address is then not handed out, and the log says
+  that it happened.
 - The file is read again within five seconds of a change, with no restart.
   If it then holds a mistake, or is gone, the API logs that and keeps the
   list it had. At startup a file that cannot be used stops the API instead.
@@ -500,7 +508,8 @@ its connection, next to the ID its results carry.
 it reports. The API checks that a result is of the kind that was asked
 for, and nothing more; whoever reads a result sees whether its probe was
 public and decides what that is worth. A public probe learns the targets of
-the measurements it is given, and the addresses on the blocklist.
+the measurements it is given. It is not told the blocklist; see
+"Blocklist" for what that leaves open.
 
 ### Probe versions
 
@@ -697,8 +706,7 @@ nginx site, with the steps to set them up on a Linux server.
 - **The blocklist only knows what it is told.** Listing a name does not
   list the addresses behind it. A traceroute to somewhere else still names
   the routers of a listed network it passes through. And whoever runs a
-  probe sees the listed addresses and networks, which with
-  `--public-probes` is anyone.
+  probe with a token sees the listed addresses and networks.
 - **Every client token has the same allowance.**
 - **No TLS in the API itself.** It relies on a reverse proxy for that.
 - **A single API instance.** The database is a local file and the probes
