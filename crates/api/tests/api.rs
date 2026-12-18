@@ -233,6 +233,22 @@ impl TestApi {
         Ok(FakeProbe { socket })
     }
 
+    /// Opens the socket of the probe that has the token, as the reverse
+    /// proxy passes it on for a probe at `address`.
+    async fn open_socket_with_token_from(&self, address: &str) -> FakeProbe {
+        let url = format!("ws://{}/v1/probes/ws", self.address);
+        let mut request = url.into_client_request().unwrap();
+        let token = self.probe_token.as_deref().unwrap();
+        let headers = request.headers_mut();
+        headers.insert(
+            header::AUTHORIZATION,
+            format!("Bearer {token}").parse().unwrap(),
+        );
+        headers.insert("x-forwarded-for", address.parse().unwrap());
+        let (socket, _response) = tokio_tungstenite::connect_async(request).await.unwrap();
+        FakeProbe { socket }
+    }
+
     async fn wait_for_probes(&self, count: usize) {
         self.eventually("/v1/probes", |probes| {
             probes.as_array().unwrap().len() == count
@@ -726,6 +742,67 @@ async fn a_traceroute_travels_to_a_probe_and_its_hops_back() {
         .await;
     assert_eq!(finished["request"]["type"], "traceroute");
     assert_eq!(finished["results"][0]["result"], result);
+}
+
+#[tokio::test]
+async fn a_path_does_not_name_the_routers_next_to_the_probe() {
+    let api = TestApi::start_with_tokens_and(Config {
+        client_ip_header: Some("x-forwarded-for".parse().unwrap()),
+        ..Config::default()
+    })
+    .await;
+    let mut probe = api.open_socket_with_token_from("198.51.100.7").await;
+    probe.say_hello().await;
+    api.wait_for_probes(1).await;
+
+    let reply = |from: &str| json!({ "status": "reply", "from": from, "hostname": "router.example", "rttMs": 1.5 });
+    let nameless = json!({ "status": "reply", "rttMs": 1.5 });
+    let result = |first: &Value, second: &Value| {
+        json!({
+            "type": "traceroute",
+            "target": "ping.bb",
+            "resolvedAddress": "192.0.2.1",
+            "reached": true,
+            "hops": [
+                { "ttl": 1, "probes": [first] },
+                { "ttl": 2, "probes": [second] },
+                { "ttl": 3, "probes": [reply("203.0.113.3")] },
+                { "ttl": 4, "probes": [reply("192.0.2.1")] },
+            ],
+        })
+    };
+
+    let (status, created) = api
+        .create(json!({ "type": "traceroute", "target": "ping.bb" }))
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{created}");
+    let id = created["id"].as_str().unwrap();
+    probe.receive().await;
+    // The gateway has an address of its own, the router behind it one from
+    // the network the probe connects from.
+    probe
+        .send(json!({
+            "type": "report",
+            "measurementId": id,
+            "state": {
+                "status": "finished",
+                "result": result(&reply("203.0.113.1"), &reply("198.51.100.1")),
+            },
+        }))
+        .await;
+
+    let finished = api
+        .eventually(&format!("/v1/measurements/{id}"), |measurement| {
+            measurement["status"] == "finished"
+        })
+        .await;
+    // Neither is named; the rest of the path is, and so is the target.
+    assert_eq!(
+        finished["results"][0]["result"],
+        result(&nameless, &nameless),
+        "{finished}"
+    );
+    assert!(!finished.to_string().contains("198.51.100."), "{finished}");
 }
 
 #[tokio::test]

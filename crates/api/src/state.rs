@@ -220,9 +220,10 @@ struct NewProbe {
     version: String,
 }
 
-/// The network a probe without a token is counted in: a /24 of IPv4
-/// addresses, a /48 of IPv6 addresses.
-fn network_of(address: IpAddr) -> IpAddr {
+/// The network a probe without a token is counted in, and the one whose
+/// routers are kept out of a probe's results: a /24 of IPv4 addresses, a /48
+/// of IPv6 addresses.
+pub(crate) fn network_of(address: IpAddr) -> IpAddr {
     match address.to_canonical() {
         IpAddr::V4(address) => IpAddr::V4((u32::from(address) & !0xff).into()),
         IpAddr::V6(address) => IpAddr::V6((u128::from(address) & !((1 << 80) - 1)).into()),

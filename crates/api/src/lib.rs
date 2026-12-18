@@ -16,6 +16,7 @@ pub mod limits;
 pub mod locations;
 mod metrics;
 mod probe_ws;
+mod redact;
 mod routes;
 mod selection;
 mod state;

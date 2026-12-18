@@ -131,12 +131,21 @@ Results never describe the network a probe sits in:
 
 - A router's address is left out of traceroute, MTR and ping results when it
   is private.
+- So are the address and the name of the first hop of a path, which is the
+  probe's own gateway, and of every router in the network the probe
+  connects from (the /24 of an IPv4 address, the /48 of an IPv6 address):
+  they would give away most of the probe's address. The API takes them out
+  before it stores a result, so this holds for every probe. The hop's
+  round-trip times stay.
 - The address of a probe's system resolver is never reported, and an answer
   from it that contains a private address fails the measurement.
 - Reverse lookups of private addresses are refused.
 
-The probe's public address is not hidden, and cannot be: any server a probe
-sends an HTTP request to sees it, and may put it into its response.
+The probe's public address is not hidden from the target of a measurement,
+and cannot be: any server a probe sends a packet to sees where it comes
+from, and one that answers an HTTP request may put it into its response.
+Whoever runs a measurement against a server of their own learns the address
+of the probe that ran it.
 
 ### Authentication
 

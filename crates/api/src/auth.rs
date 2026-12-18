@@ -503,6 +503,10 @@ pub struct ProbeAccess {
     /// that is known about it. `None` for one with a token, and when
     /// authentication is disabled and nobody is told apart.
     pub(crate) public: Option<IpAddr>,
+    /// Where the probe connects from, with a token or without. It is never
+    /// shown, and it says which routers are too close to the probe to be
+    /// named in its results.
+    pub(crate) address: IpAddr,
 }
 
 impl FromRequestParts<AppState> for ProbeAccess {
@@ -513,11 +517,13 @@ impl FromRequestParts<AppState> for ProbeAccess {
         let without_token = config.public_probes.is_some()
             && !parts.headers.contains_key(AUTHORIZATION)
             && matches!(*state.auth(), Auth::Tokens(_));
+        let address = client_address(parts, config);
         if without_token {
             return Ok(Self {
                 name: None,
                 token: None,
-                public: Some(client_address(parts, config)),
+                public: Some(address),
+                address,
             });
         }
         let name = check(parts, state, Role::Probe)?;
@@ -532,6 +538,7 @@ impl FromRequestParts<AppState> for ProbeAccess {
             name,
             token,
             public: None,
+            address,
         })
     }
 }

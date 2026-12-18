@@ -128,8 +128,9 @@ pub struct MtrHop {
     /// Who answered at this TTL, in the order they first did; more than one
     /// when the path changes or is balanced over several routers. Private
     /// addresses are left out: a probe does not reveal the layout of the
-    /// network it sits in. A hop that answered but names nobody is such a
-    /// private one.
+    /// network it sits in. So are, by the API, the first hop's and those in
+    /// the network the probe connects from, which would say where the probe
+    /// is. A hop that answered but names nobody is one of these.
     pub hosts: Vec<MtrHost>,
     /// Loss and round-trip statistics over this hop's packets.
     pub stats: PingStats,

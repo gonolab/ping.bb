@@ -191,8 +191,11 @@ pub struct Hop {
 /// What came back for one packet.
 ///
 /// `from` is who answered. It is left out when that address is private: a
-/// probe does not reveal the layout of the network it sits in. `hostname` is
-/// the name a reverse lookup gave for that address, if it gave one.
+/// probe does not reveal the layout of the network it sits in. The API
+/// leaves it out as well, with the hostname, at the first hop and for a
+/// router in the network the probe connects from, which would say where the
+/// probe is. `hostname` is the name a reverse lookup gave for that address,
+/// if it gave one.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "camelCase")]
 pub enum HopProbe {

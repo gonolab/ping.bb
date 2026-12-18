@@ -5,6 +5,7 @@
 //! from and by nothing else: it is counted and located by that address, it
 //! gets no name, and everything it reports is marked as a stranger's.
 
+use std::net::IpAddr;
 use std::ops::Not;
 use std::sync::Arc;
 
@@ -13,7 +14,7 @@ use axum::extract::State;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade, close_code};
 use axum::response::{IntoResponse, Response};
 use pingbb_proto::blocklist::Blocklist;
-use pingbb_proto::measurement::ProbeInfo;
+use pingbb_proto::measurement::{ProbeInfo, TestState};
 use pingbb_proto::version::Version;
 use pingbb_proto::wire::{
     self, ApiMessage, HEARTBEAT_INTERVAL, HEARTBEAT_TIMEOUT, PROTOCOL_VERSION, ProbeMessage,
@@ -25,6 +26,7 @@ use tracing::{info, warn};
 use crate::auth::ProbeAccess;
 use crate::error::ApiError;
 use crate::metrics::ProbeRefusal;
+use crate::redact;
 use crate::state::AppState;
 
 /// A report holds one measurement result, a few kilobytes at most.
@@ -60,9 +62,10 @@ async fn serve_probe(mut socket: WebSocket, state: AppState, access: ProbeAccess
         name,
         token,
         public,
+        address,
     } = access;
     // Who was turned away, for the log. The address of a probe with a token
-    // is not looked at.
+    // is not logged: its name says who it is.
     let from = public.map_or_else(|| "-".to_owned(), |address| address.to_string());
     let hello = tokio::time::timeout(HELLO_TIMEOUT, read_hello(&mut socket)).await;
     let version = match hello {
@@ -139,7 +142,15 @@ async fn serve_probe(mut socket: WebSocket, state: AppState, access: ProbeAccess
     // may have been replaced since. From here on, replacing them finds this
     // probe among the connected ones.
     let reason = if state.accepts_probe(probe.name.as_deref(), token.as_ref()) {
-        let reason = run_session(&mut socket, &state, &probe, &mut outbox, &mut blocklist).await;
+        let reason = run_session(
+            &mut socket,
+            &state,
+            &probe,
+            address,
+            &mut outbox,
+            &mut blocklist,
+        )
+        .await;
         // Whoever closed the outbox did so for one of three reasons.
         if reason != REPLACED {
             reason
@@ -215,10 +226,14 @@ const BANNED: &str = "the API takes no probes from this address";
 
 /// Relays measurement requests to the probe and its reports into the state
 /// until the connection ends. Returns why it ended.
+///
+/// `address` is where the probe connects from, for what its results must
+/// not show.
 async fn run_session(
     socket: &mut WebSocket,
     state: &AppState,
     probe: &ProbeInfo,
+    address: IpAddr,
     outbox: &mut mpsc::Receiver<ApiMessage>,
     blocklist: &mut watch::Receiver<Arc<Blocklist>>,
 ) -> &'static str {
@@ -260,7 +275,12 @@ async fn run_session(
                 last_seen = Instant::now();
                 match message {
                     Message::Text(text) => match serde_json::from_str(text.as_str()) {
-                        Ok(ProbeMessage::Report { measurement_id, state: test_state }) => {
+                        Ok(ProbeMessage::Report { measurement_id, state: mut test_state }) => {
+                            // Before it is stored, and so before anyone can
+                            // read it.
+                            if let TestState::Finished { result } = &mut test_state {
+                                redact::own_network(result, address);
+                            }
                             if !state.record_report(&probe.id, &measurement_id, test_state) {
                                 // Normal after a timeout: the report is late.
                                 info!(probe = %probe.id, measurement = %measurement_id, "report ignored");

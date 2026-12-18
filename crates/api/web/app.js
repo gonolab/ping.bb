@@ -659,7 +659,7 @@ function drawPing(result, card, badge) {
 
 /// How a hop's routers are named: by hostname with the address after it.
 function hostLabel(address, hostname) {
-  if (!address) return '(private)';
+  if (!address) return '(not shown)';
   return hostname ? `${hostname} (${address})` : address;
 }
 
@@ -701,7 +701,7 @@ function drawMtr(result, card, badge) {
     const { stats } = hop;
     let hosts;
     if (stats.received === 0) hosts = 'no reply';
-    else if (hop.hosts.length === 0) hosts = '(private)';
+    else if (hop.hosts.length === 0) hosts = '(not shown)';
     else hosts = hop.hosts.map((host) => hostLabel(host.address, host.hostname)).join(', ');
     const last = [...hop.rttsMs].reverse().find((rtt) => rtt !== null);
     const rtt = stats.rtt || {};
