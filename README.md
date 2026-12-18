@@ -418,6 +418,11 @@ else:
   the first one out.
 - One address may ask to connect twelve times a minute and is answered
   `429` beyond that.
+- It is given a measurement only where the operator has no probe: one that
+  names a place gets public probes if no probe with a token is there, and
+  one that names none gets them only while no probe with a token is
+  connected at all. Public probes add places to the service; where it has
+  probes of its own, how many strangers connect changes nothing.
 
 Behind a reverse proxy this needs `--client-ip-header`, and should have
 `--proxy-secret-file` (see "Rate limits"): otherwise every probe seems to

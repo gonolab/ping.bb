@@ -30,7 +30,7 @@ use crate::geoip::GeoIp;
 use crate::limits::{Caller, Cost, Limiter, Limits, Quota, Refusal};
 use crate::locations::ProbeLocations;
 use crate::metrics::{Gauges, Loss, Metrics, ProbeRefusal};
-use crate::selection;
+use crate::selection::{self, Candidate};
 use crate::storage::{NewMeasurement, Storage, StorageError, unix_now};
 use crate::web::{Contact, Pages, PublicUrl};
 
@@ -839,7 +839,10 @@ impl AppState {
             let connected: Vec<&ConnectedProbe> = probes.connected.values().collect();
             let places: Vec<_> = connected
                 .iter()
-                .map(|probe| probe.info.location.as_ref())
+                .map(|probe| Candidate {
+                    location: probe.info.location.as_ref(),
+                    own: !probe.info.public,
+                })
                 .collect();
             selection::select(&places, limit, locations)
                 .into_iter()
@@ -1567,8 +1570,9 @@ mod tests {
         let state = open_to_probes(PublicProbes::default());
         let (bad, mut bad_inbox) = stranger(&state, "198.51.100.7").unwrap();
         let (good, _inbox) = stranger(&state, "203.0.113.9").unwrap();
-        let (named, _inbox2) = state.register_probe(Some("tokyo-1".into()), "0.1.0".into());
         let created = create(&state, Some(3), &[]).unwrap();
+        // After the measurement, which would otherwise go to this one alone.
+        let (named, _inbox2) = state.register_probe(Some("tokyo-1".into()), "0.1.0".into());
 
         let banned = Blocklist::parse("198.51.100.0/24\n").unwrap();
         assert_eq!(state.set_banned_probes(banned.clone()), Some(1));
