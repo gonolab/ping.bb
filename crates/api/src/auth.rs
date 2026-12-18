@@ -32,6 +32,10 @@ use crate::state::AppState;
 /// secret to protect with a slow hash.
 pub(crate) type TokenDigest = [u8; 32];
 
+/// What `limit=` in the tokens file may say. Zero would be a token that can
+/// do nothing, which is said by leaving it out of the file.
+const LIMITS: std::ops::RangeInclusive<u32> = 1..=10_000_000;
+
 const TOKEN_BYTES: usize = 32;
 const MAX_NAME_LEN: usize = 32;
 /// Longer credentials are refused without being hashed.
@@ -86,6 +90,8 @@ pub enum Auth {
 struct Identity {
     role: Role,
     name: String,
+    /// The tests per hour a client may run, if its line says so.
+    limit: Option<u32>,
 }
 
 /// The tokens the API accepts, keyed by digest.
@@ -128,7 +134,7 @@ impl TokenSet {
 
     fn add_line(&mut self, line: &str) -> Result<(), String> {
         let fields: Vec<&str> = line.split_whitespace().collect();
-        let &[role, name, digest] = fields.as_slice() else {
+        let [role, name, digest, options @ ..] = fields.as_slice() else {
             return Err("expected '<role> <name> <sha256>'".to_owned());
         };
         let role: Role = role.parse()?;
@@ -136,17 +142,45 @@ impl TokenSet {
         let digest = decode_digest(digest)
             .ok_or("the digest must be 64 hexadecimal characters (a SHA-256 digest)")?;
 
+        let mut limit = None;
+        for option in options {
+            match option.split_once('=') {
+                Some(("limit", _)) if role != Role::Client => {
+                    return Err("only a client has an allowance to set".to_owned());
+                }
+                Some(("limit", _)) if limit.is_some() => {
+                    return Err("'limit' is given twice".to_owned());
+                }
+                Some(("limit", tests)) => {
+                    let tests = tests.parse().ok().filter(|tests| LIMITS.contains(tests));
+                    limit = Some(tests.ok_or_else(|| {
+                        format!(
+                            "'limit' must be a number of tests per hour, {} to {}",
+                            LIMITS.start(),
+                            LIMITS.end()
+                        )
+                    })?);
+                }
+                _ => {
+                    return Err(format!(
+                        "'{option}' is not understood: expected 'limit=<tests>'"
+                    ));
+                }
+            }
+        }
+
         // The name identifies a probe, so two tokens cannot share one.
         let taken = self
             .by_digest
             .values()
-            .any(|identity| identity.role == role && identity.name == name);
+            .any(|identity| identity.role == role && identity.name == *name);
         if taken {
             return Err(format!("there is already a {role} named '{name}'"));
         }
         let identity = Identity {
             role,
-            name: name.to_owned(),
+            name: (*name).to_owned(),
+            limit,
         };
         if self.by_digest.insert(digest, identity).is_some() {
             return Err("this token is already listed".to_owned());
@@ -170,6 +204,15 @@ impl TokenSet {
         self.by_digest
             .get(token)
             .is_some_and(|identity| identity.role == role && identity.name == name)
+    }
+
+    /// The clients whose line sets an allowance of its own, in tests per
+    /// hour, by name.
+    pub(crate) fn client_limits(&self) -> HashMap<String, u32> {
+        self.by_digest
+            .values()
+            .filter_map(|identity| Some((identity.name.clone(), identity.limit?)))
+            .collect()
     }
 
     /// How many tokens of a role are listed.
@@ -451,6 +494,51 @@ mod tests {
                 "for {:?}",
                 header.as_deref().map(String::from_utf8_lossy)
             );
+        }
+    }
+
+    #[test]
+    fn a_client_line_can_set_its_allowance() {
+        let digest = "ab".repeat(32);
+        let other = "cd".repeat(32);
+        let file = format!(
+            "client monitoring {digest} limit=5000\nclient website {other}\nprobe tokyo-1 {}\n",
+            "ef".repeat(32)
+        );
+
+        let set = TokenSet::parse(&file).unwrap();
+
+        assert_eq!(
+            set.client_limits(),
+            HashMap::from([("monitoring".to_owned(), 5000)])
+        );
+        // A different allowance is a different set of tokens.
+        let changed = TokenSet::parse(&file.replace("5000", "6000")).unwrap();
+        assert_ne!(set, changed);
+    }
+
+    #[test]
+    fn an_allowance_that_makes_no_sense_is_a_mistake_in_the_file() {
+        let digest = "ab".repeat(32);
+        for (line, problem) in [
+            ("client a {digest} limit=0", "'limit' must be a number"),
+            ("client a {digest} limit=-5", "'limit' must be a number"),
+            ("client a {digest} limit=many", "'limit' must be a number"),
+            (
+                "client a {digest} limit=99999999999",
+                "'limit' must be a number",
+            ),
+            (
+                "client a {digest} limit=5 limit=6",
+                "'limit' is given twice",
+            ),
+            ("client a {digest} limit", "'limit' is not understood"),
+            ("client a {digest} burst=5", "'burst=5' is not understood"),
+            ("probe a {digest} limit=5", "only a client has an allowance"),
+        ] {
+            let error = TokenSet::parse(&line.replace("{digest}", &digest)).unwrap_err();
+            assert_eq!(error.line, 1);
+            assert!(error.problem.starts_with(problem), "{line}: {error}");
         }
     }
 

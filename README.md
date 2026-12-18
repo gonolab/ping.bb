@@ -158,12 +158,21 @@ target is about the same, and the rest goes to the routers on the way.
 
 | Limit | Default | Flag |
 |---|---|---|
-| Each client token | 1000 tests per hour | `--client-limit` |
+| Each client token | 1000 tests per hour | `--client-limit`, or `limit=` on the token's line |
 | Each address without a token | 100 tests per hour | `--anonymous-limit` |
 | Each target, over all callers together | 100 tests per minute | `--target-limit` |
 
 - An allowance refills evenly: with 100 per hour, one test comes back every
   36 seconds. There is no window that has to end first.
+- A client that should have more than the others, or less, gets its own
+  allowance in the tokens file, in tests per hour:
+
+  ```text
+  client monitoring  <sha256 of the token>  limit=20000
+  ```
+
+  Like the rest of that file it takes effect within seconds. What the
+  client has used stays used when its allowance changes.
 - Without `--anonymous`, a caller needs a client token. With it, callers
   without a token are let in and counted by address; this is what opens the
   web page to everyone. An IPv6 address counts as its /64. A request that

@@ -1650,6 +1650,51 @@ async fn a_heavier_measurement_takes_more_of_the_allowance() {
 }
 
 #[tokio::test]
+async fn a_client_whose_line_sets_an_allowance_has_that_allowance() {
+    let tokens = Tokens::start().await;
+    let api = &tokens.api;
+    let limit = async || {
+        let (_status, limits) = api.get("/v1/limits").await;
+        (limits["limit"].clone(), limits["remaining"].clone())
+    };
+    assert_eq!(limit().await, (json!(1000), json!(1000)));
+    tokens.connect(&tokens.tokyo).await;
+    api.wait_for_probes(1).await;
+    let (status, body) = api
+        .create(json!({ "type": "ping", "target": "example.com" }))
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+
+    // Raised while the API runs; what was used stays used.
+    let lines = |limit: &str| {
+        [
+            format!("probe tokyo-1 {}", tokens.tokyo.digest),
+            format!("probe osaka-1 {}", tokens.osaka.digest),
+            format!("client website {}{limit}", tokens.client.digest),
+        ]
+    };
+    assert_eq!(tokens.replace(&lines(" limit=5000")), Some(0));
+    assert_eq!(limit().await, (json!(5000), json!(4999)));
+
+    // And lowered to less than it has used.
+    assert_eq!(tokens.replace(&lines(" limit=1")), Some(0));
+    assert_eq!(limit().await, (json!(1), json!(0)));
+    let (status, body) = api
+        .create(json!({ "type": "ping", "target": "example.com" }))
+        .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+    let message = body["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("0 of your 1 per hour are left"),
+        "{message}"
+    );
+
+    // Without it the client is back on what everybody gets.
+    assert_eq!(tokens.replace(&lines("")), Some(0));
+    assert_eq!(limit().await, (json!(1000), json!(999)));
+}
+
+#[tokio::test]
 async fn a_token_added_while_the_api_runs_is_accepted() {
     let tokens = Tokens::start().await;
     let api = &tokens.api;

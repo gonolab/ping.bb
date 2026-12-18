@@ -48,7 +48,8 @@ struct ServeArgs {
     listen: SocketAddr,
 
     /// File listing the tokens of probes and clients, one
-    /// '<role> <name> <sha256>' per line (see the 'token' command)
+    /// '<role> <name> <sha256>' per line (see the 'token' command). A client's
+    /// line may end in 'limit=<tests per hour>' to give it its own allowance
     #[arg(long, value_name = "FILE", conflicts_with = "no_auth")]
     tokens: Option<PathBuf>,
 

@@ -181,6 +181,9 @@ impl AppState {
     ) -> Self {
         let clock = Clock::start();
         let mut limiter = Limiter::new(config.limits);
+        if let Auth::Tokens(tokens) = &auth {
+            limiter.set_client_limits(tokens.client_limits());
+        }
         let now = Instant::now().into_std();
         let saved = stored(storage.allowances(), "reading the saved allowances");
         if !saved.is_empty() {
@@ -260,6 +263,7 @@ impl AppState {
             }
             *auth = Arc::new(Auth::Tokens(tokens.clone()));
         }
+        self.limiter().set_client_limits(tokens.client_limits());
 
         // After the swap: a probe that registers from here on is checked
         // against the new tokens by its own connection.

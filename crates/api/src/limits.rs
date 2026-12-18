@@ -20,6 +20,7 @@
 //! A measurement that breaks either limit is refused as a whole and costs
 //! nothing.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::net::IpAddr;
 use std::time::{Duration, Instant};
@@ -143,6 +144,18 @@ impl Limiter {
         }
     }
 
+    /// Says which clients have an allowance of their own, by name, in
+    /// place of those that had one before. It refills over the same time as
+    /// everybody's.
+    pub fn set_client_limits(&mut self, limits: HashMap<String, u32>) {
+        let per = self.clients.rate().per;
+        let rates = limits
+            .into_iter()
+            .map(|(name, tests)| (name, Rate { tests, per }))
+            .collect();
+        self.clients.set_own_rates(rates);
+    }
+
     pub fn quota(&self, caller: &Caller, now: Instant) -> Quota {
         match caller {
             Caller::Client(name) => quota(&self.clients, name, now),
@@ -257,7 +270,7 @@ impl Limiter {
 
 fn quota<K: std::hash::Hash + Eq>(buckets: &Buckets<K>, key: &K, now: Instant) -> Quota {
     Quota {
-        rate: buckets.rate(),
+        rate: buckets.rate_of(key),
         remaining: buckets.remaining(key, now),
         reset: buckets.full_in(key, now),
     }
@@ -352,6 +365,37 @@ mod tests {
             .admit(&client("fourth"), "ping.bb", cost, now)
             .unwrap_err();
         assert!(matches!(refusal, Refusal::Target { .. }), "{refusal:?}");
+    }
+
+    #[test]
+    fn a_client_with_an_allowance_of_its_own_is_held_to_that() {
+        let now = Instant::now();
+        let mut limiter = Limiter::new(limits());
+        limiter.set_client_limits(HashMap::from([("monitoring".to_owned(), 500)]));
+
+        // Target after target: this is about the caller's limit.
+        let mut left = 0;
+        for index in 0..50 {
+            let target = format!("{index}.example");
+            left = limiter
+                .admit(&client("monitoring"), &target, 10, now)
+                .unwrap()
+                .remaining;
+        }
+        assert_eq!(left, 0);
+        let quota = limiter.quota(&client("monitoring"), now);
+        assert_eq!(quota.rate, Rate::per_hour(500));
+        assert_eq!(quota.reset, Duration::from_secs(60 * 60));
+        // Everybody else has what everybody has.
+        assert_eq!(
+            limiter.quota(&client("website"), now).rate,
+            Rate::per_hour(20)
+        );
+
+        // Taken away again, what it used is still used.
+        limiter.set_client_limits(HashMap::new());
+        let quota = limiter.quota(&client("monitoring"), now);
+        assert_eq!((quota.rate, quota.remaining), (Rate::per_hour(20), 0));
     }
 
     #[test]

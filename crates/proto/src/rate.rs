@@ -50,7 +50,8 @@ pub struct Shortfall {
     pub retry_after: Option<Duration>,
 }
 
-/// One bucket per key, all with the same [`Rate`].
+/// One bucket per key, all with the same [`Rate`] except the keys that
+/// were given one of their own.
 ///
 /// Only keys that have used something are stored; a key whose credits have
 /// all come back is the same as one never seen and [`Buckets::sweep`] drops
@@ -58,6 +59,8 @@ pub struct Shortfall {
 #[derive(Debug)]
 pub struct Buckets<K> {
     rate: Rate,
+    /// The keys that do not go by `rate`.
+    own: HashMap<K, Rate>,
     used: HashMap<K, Used>,
 }
 
@@ -72,12 +75,26 @@ impl<K: Hash + Eq> Buckets<K> {
     pub fn new(rate: Rate) -> Self {
         Self {
             rate,
+            own: HashMap::new(),
             used: HashMap::new(),
         }
     }
 
+    /// The rate of every key that has none of its own.
     pub fn rate(&self) -> Rate {
         self.rate
+    }
+
+    /// The rate `key` goes by.
+    pub fn rate_of(&self, key: &K) -> Rate {
+        self.own.get(key).copied().unwrap_or(self.rate)
+    }
+
+    /// Says which keys have a rate of their own, in place of those that had
+    /// one before. What a key has in use stays in use: a key whose rate is
+    /// lowered below that has nothing left until enough has come back.
+    pub fn set_own_rates(&mut self, rates: HashMap<K, Rate>) {
+        self.own = rates;
     }
 
     /// How many keys are being kept track of.
@@ -96,21 +113,21 @@ impl<K: Hash + Eq> Buckets<K> {
     fn in_use(&self, key: &K, now: Instant) -> f64 {
         self.used.get(key).map_or(0.0, |used| {
             let returned =
-                now.saturating_duration_since(used.at).as_secs_f64() * self.rate.refill();
+                now.saturating_duration_since(used.at).as_secs_f64() * self.rate_of(key).refill();
             (used.amount - returned).max(0.0)
         })
     }
 
     /// Whole credits `key` can spend right now.
     pub fn remaining(&self, key: &K, now: Instant) -> u32 {
-        let free = f64::from(self.rate.tests) - self.in_use(key, now);
+        let free = f64::from(self.rate_of(key).tests) - self.in_use(key, now);
         // A credit that is back but for a rounding error counts as back.
         (free + 1e-6).floor().max(0.0) as u32
     }
 
     /// How long until `key` has all of its credits again.
     pub fn full_in(&self, key: &K, now: Instant) -> Duration {
-        seconds(self.in_use(key, now) / self.rate.refill())
+        seconds(self.in_use(key, now) / self.rate_of(key).refill())
     }
 
     /// Whether `key` could spend `cost` credits now, without spending them.
@@ -119,9 +136,10 @@ impl<K: Hash + Eq> Buckets<K> {
         if cost <= remaining {
             return Ok(());
         }
-        let retry_after = (cost <= self.rate.tests).then(|| {
-            let missing = f64::from(cost) - (f64::from(self.rate.tests) - self.in_use(key, now));
-            seconds(missing / self.rate.refill())
+        let rate = self.rate_of(key);
+        let retry_after = (cost <= rate.tests).then(|| {
+            let missing = f64::from(cost) - (f64::from(rate.tests) - self.in_use(key, now));
+            seconds(missing / rate.refill())
         });
         Err(Shortfall {
             cost,
@@ -159,8 +177,9 @@ impl<K: Hash + Eq> Buckets<K> {
     /// than the whole amount is ever in use, should the limit have been
     /// lowered since.
     pub fn restore(&mut self, key: K, in_use: f64, age: Duration, now: Instant) {
-        let returned = age.as_secs_f64() * self.rate.refill();
-        let amount = (in_use - returned).min(f64::from(self.rate.tests));
+        let rate = self.rate_of(&key);
+        let returned = age.as_secs_f64() * rate.refill();
+        let amount = (in_use - returned).min(f64::from(rate.tests));
         // What was saved is read from a file, so it may not be a number.
         if in_use.is_finite() && amount > 0.0 {
             self.used.insert(key, Used { amount, at: now });
@@ -169,8 +188,9 @@ impl<K: Hash + Eq> Buckets<K> {
 
     /// Forgets the keys whose credits have all come back.
     pub fn sweep(&mut self, now: Instant) {
-        let refill = self.rate.refill();
-        self.used.retain(|_, used| {
+        let (rate, own) = (self.rate, &self.own);
+        self.used.retain(|key, used| {
+            let refill = own.get(key).copied().unwrap_or(rate).refill();
             let returned = now.saturating_duration_since(used.at).as_secs_f64() * refill;
             used.amount - returned > 0.0
         });
@@ -207,6 +227,48 @@ mod tests {
 
     fn after(start: Instant, seconds: u64) -> Instant {
         start + Duration::from_secs(seconds)
+    }
+
+    #[test]
+    fn a_key_with_a_rate_of_its_own_goes_by_that_rate() {
+        let now = Instant::now();
+        let mut buckets = Buckets::new(Rate::per_hour(10));
+        buckets.set_own_rates(HashMap::from([("big", Rate::per_hour(100))]));
+
+        assert_eq!(buckets.rate_of(&"big"), Rate::per_hour(100));
+        assert_eq!(buckets.rate_of(&"small"), Rate::per_hour(10));
+        assert!(buckets.take("big", 60, now).is_ok());
+        assert_eq!(buckets.remaining(&"big", now), 40);
+        assert!(buckets.take("small", 60, now).is_err());
+        // Sixty of a hundred per hour are back after thirty-six minutes.
+        assert_eq!(buckets.full_in(&"big", now), Duration::from_secs(36 * 60));
+        let later = now + Duration::from_secs(18 * 60);
+        assert_eq!(buckets.remaining(&"big", later), 70);
+
+        buckets.sweep(later);
+        assert!(buckets.contains(&"big"));
+        buckets.sweep(now + Duration::from_secs(36 * 60));
+        assert!(!buckets.contains(&"big"));
+    }
+
+    #[test]
+    fn a_rate_lowered_under_what_is_in_use_leaves_nothing_until_it_is_back() {
+        let now = Instant::now();
+        let mut buckets = Buckets::new(Rate::per_hour(100));
+        buckets.charge("key", 60, now);
+
+        buckets.set_own_rates(HashMap::from([("key", Rate::per_hour(20))]));
+
+        assert_eq!(buckets.remaining(&"key", now), 0);
+        // Forty too many, at twenty an hour.
+        let shortfall = buckets.check(&"key", 1, now).unwrap_err();
+        assert_eq!(
+            shortfall.retry_after,
+            Some(Duration::from_secs(41 * 3 * 60))
+        );
+        // Without a rate of its own it is back on the common one.
+        buckets.set_own_rates(HashMap::new());
+        assert_eq!(buckets.remaining(&"key", now), 40);
     }
 
     #[test]
