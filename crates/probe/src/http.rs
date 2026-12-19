@@ -15,7 +15,7 @@ use http_body_util::{BodyExt, Empty};
 use hyper::body::Bytes;
 use hyper::header::{ACCEPT, CONNECTION, HOST, USER_AGENT};
 use hyper::{Request, Version};
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::rt::TokioIo;
 use pingbb_proto::http::{
     CertificateInfo, HttpHeader, HttpMethod, HttpOptions, HttpProtocol, HttpResult, HttpTimings,
     HttpVersion, MAX_BODY_BYTES, MAX_HEADER_BYTES, TlsInfo,
@@ -413,8 +413,10 @@ where
 {
     let requesting = Instant::now();
     let stream = TokioIo::new(stream);
-    // hyper drives the connection from a task of its own. It is stopped when
-    // this function returns, however it returns.
+    // hyper drives the connection from tasks of its own. They are stopped
+    // when this function returns, however it returns.
+    let tasks = Tasks::default();
+    let _stop = StopTasks(tasks.clone());
     let (driver, response) = match wire {
         Wire::Http1 => {
             let (mut sender, connection) = deadline
@@ -435,7 +437,7 @@ where
             let (mut sender, connection) = deadline
                 .stage(
                     "sending the request",
-                    hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+                    hyper::client::conn::http2::Builder::new(tasks.clone())
                         .max_header_list_size(MAX_RESPONSE_HEAD_BYTES as u32)
                         .handshake(stream),
                 )
@@ -490,6 +492,47 @@ where
         first_byte,
         download,
     })
+}
+
+/// Starts the tasks hyper wants for an HTTP/2 connection, and remembers
+/// them so that they can be stopped: see [`StopTasks`].
+///
+/// hyper hands the socket of an HTTP/2 connection to a task it starts
+/// through the executor it is given, and with tokio's own that task is on
+/// its own: when the request is over it says goodbye to the server and
+/// closes the socket, but only once the goodbye is written. A server that
+/// sends frames that want an answer and reads none of the answers keeps
+/// the task from ever writing it, and the probe would hold that socket for
+/// as long as the server likes, one more for every such measurement.
+#[derive(Clone, Default)]
+struct Tasks(Arc<Mutex<Vec<tokio::task::AbortHandle>>>);
+
+impl<F> hyper::rt::Executor<F> for Tasks
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    fn execute(&self, future: F) {
+        let task = tokio::spawn(future).abort_handle();
+        let mut started = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        started.retain(|task| !task.is_finished());
+        started.push(task);
+    }
+}
+
+/// Stops the tasks that were started through a [`Tasks`] when it is
+/// dropped, and with them closes the connection they hold. hyper keeps
+/// copies of the executor inside those very tasks, so the executor going
+/// out of use is not something to wait for.
+struct StopTasks(Tasks);
+
+impl Drop for StopTasks {
+    fn drop(&mut self) {
+        let mut started = self.0.0.lock().unwrap_or_else(PoisonError::into_inner);
+        for task in started.drain(..) {
+            task.abort();
+        }
+    }
 }
 
 struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
@@ -734,6 +777,7 @@ mod tests {
     use hyper::Response;
     use hyper::body::Incoming;
     use hyper::service::service_fn;
+    use hyper_util::rt::TokioExecutor;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
     use tokio::sync::{mpsc, oneshot};
@@ -1225,6 +1269,44 @@ mod tests {
         assert_eq!(request.headers[USER_AGENT], USER_AGENT_VALUE);
         assert!(!request.headers.contains_key(CONNECTION));
         assert!(!request.headers.contains_key(HOST));
+    }
+
+    #[tokio::test]
+    async fn an_http2_server_that_never_reads_does_not_keep_its_connection() {
+        use tokio::io::AsyncWriteExt;
+
+        // A server that speaks just enough HTTP/2 to keep a client busy:
+        // its settings, then pings without end, each of which wants an
+        // answer. It reads nothing, so the answers pile up at the client
+        // until the client cannot write any more, not even a goodbye.
+        let identity = testing::self_signed(&["localhost"]);
+        let acceptor = identity.acceptor_speaking(&[ALPN_HTTP2]);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = listener.local_addr().unwrap();
+        let flooding = tokio::spawn(async move {
+            let (tcp, _client) = listener.accept().await.unwrap();
+            let mut stream = acceptor.accept(tcp).await.unwrap();
+            let settings = [0, 0, 0, 4, 0, 0, 0, 0, 0];
+            let ping = [0, 0, 8, 6, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8];
+            stream.write_all(&settings).await.unwrap();
+            // Ends when the client hangs up, and not before.
+            let pings = ping.repeat(1024);
+            while stream.write_all(&pings).await.is_ok() {}
+        });
+
+        let options = options(HttpProtocol::Https, HttpMethod::Get, server);
+        let failed = fetch_with(&options, server, identity.roots.clone(), 1_000).await;
+        assert!(
+            matches!(failed, Err(HttpError::Timeout { .. })),
+            "{failed:?}"
+        );
+
+        // The measurement is over, and so is the connection: a socket
+        // that outlived it would be one fewer for the probe each time.
+        tokio::time::timeout(Duration::from_secs(5), flooding)
+            .await
+            .expect("the probe should hang up when the measurement ends")
+            .unwrap();
     }
 
     #[tokio::test]
