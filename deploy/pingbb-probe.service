@@ -13,7 +13,12 @@ Wants=network-online.target
 #
 #     [Service]
 #     Environment=PINGBB_API=wss://api.example.com
-Environment=PINGBB_API=wss://api.example.com
+#
+# It is empty here on purpose. A probe that is started before it is set
+# says that it has no API and stays stopped (exit status 2, see below); a
+# name in this place would be somebody's to register, and the probe would
+# hand its token to whoever did.
+Environment=PINGBB_API=
 
 # The probe keeps nothing on disk, so it runs as a user that exists only
 # while it does. systemd hands it a private copy of the token, which lets the

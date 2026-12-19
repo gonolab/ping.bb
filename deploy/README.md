@@ -421,6 +421,9 @@ Environment=PINGBB_API=wss://api.example.com
 systemctl daemon-reload && systemctl enable --now pingbb-probe
 ```
 
+The unit names no API of its own: started without that drop-in, the probe
+logs that the API URL is not valid and stays stopped.
+
 ```bash
 journalctl -u pingbb-probe -n 20
 ```
