@@ -77,6 +77,11 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+      # For the statement of where the archives were built: GitHub hands
+      # this run a token that says which workflow it is, and stores what is
+      # signed with it.
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -87,6 +92,15 @@ jobs:
         run: |
           sha256sum -- *.tar.gz > SHA256SUMS
           cat SHA256SUMS
+      # The checksums sit next to the archives, so they only show that a
+      # download is what the release holds. This is kept by GitHub apart
+      # from the release, and says that the archives were built by this
+      # workflow from this commit: `gh attestation verify`, or `--verify`
+      # of the scripts, checks a download against it.
+      - name: Attest where the archives were built
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/*.tar.gz
       - name: Create the release
         env:
           GH_TOKEN: ${{ github.token }}

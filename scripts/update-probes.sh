@@ -36,6 +36,7 @@ version="latest"
 identity=""
 jobs=8
 check=false
+verify=false
 api=""
 hosts=""
 
@@ -49,6 +50,9 @@ Usage: update-probes.sh [options] <FILE>
   --identity <FILE>   Private key to log in with (default: what ssh uses)
   --jobs <N>          Machines updated at once after the first (default: 8)
   --check             Say what each machine runs, and change nothing
+  --verify            Download the release here, check that it was built by
+                      the project's release workflow at GitHub, and copy it
+                      to every machine. Needs the gh program on this machine
   --api <URL>         Afterwards, count the probes this API lists by version,
                       e.g. https://api.example.com. It has to take requests
                       without a token
@@ -73,6 +77,7 @@ while [ "$#" -gt 0 ]; do
         --identity) identity=$(value "$@"); shift 2 ;;
         --jobs) jobs=$(value "$@"); shift 2 ;;
         --check) check=true; shift ;;
+        --verify) verify=true; shift ;;
         --api) api=$(value "$@"); shift 2 ;;
         -h | --help) usage; exit 0 ;;
         -*) usage >&2; fail "unknown option '$1'" ;;
@@ -303,14 +308,31 @@ if [ "$version" = latest ]; then
     echo "The latest release is $version."
 fi
 
+# Checks that an archive was built by this repository's release workflow on
+# one of GitHub's own machines: GitHub signs a statement of that for every
+# release, and keeps it apart from the release's files. The checksums only
+# say that the download is what the release holds.
+verify_provenance() {
+    command -v gh >/dev/null 2>&1 ||
+        fail "--verify needs gh, GitHub's command line program (https://cli.github.com), signed in with 'gh auth login'"
+    gh attestation verify "$1" --repo "$REPOSITORY" \
+        --signer-workflow "$REPOSITORY/.github/workflows/release.yml" \
+        --deny-self-hosted-runners >"$work/verified" 2>&1 || {
+        sed 's/^/    /' "$work/verified" >&2
+        fail "GitHub does not vouch for $2 as a build of $REPOSITORY: nothing was installed"
+    }
+    echo "GitHub vouches for $2 as a build of $REPOSITORY's release workflow."
+}
+
 # A machine gets a directory: the installer, and for one that is offline the
 # release for its architecture, checked here as the installer would check it
-# there.
+# there. With --verify every machine counts as offline: what was checked
+# here is what they install.
 mkdir "$work/online"
 cp "$installer" "$work/online/install-probe.sh"
 while read -r number destination port offline; do
     grep -q -x "$number" "$work/ready" || continue
-    [ "$offline" = yes ] || continue
+    [ "$offline" = yes ] || $verify || continue
     case "$(said "$number.look" arch)" in
         x86_64 | amd64) arch=x86_64 ;;
         aarch64 | arm64) arch=aarch64 ;;
@@ -320,7 +342,7 @@ while read -r number destination port offline; do
     mkdir "$work/offline-$arch"
     cp "$installer" "$work/offline-$arch/install-probe.sh"
     name="pingbb-linux-$arch.tar.gz"
-    echo "Downloading $name ($version) for the machines that are offline ..."
+    echo "Downloading $name ($version) to copy it to the machines ..."
     download "$base/$name" "$work/offline-$arch/release.tar.gz" || fail "cannot download $base/$name"
     [ -f "$work/SHA256SUMS" ] || download "$base/SHA256SUMS" "$work/SHA256SUMS" ||
         fail "cannot download the checksums of the release"
@@ -328,6 +350,9 @@ while read -r number destination port offline; do
     [ -n "$expected" ] || fail "the release lists no checksum for $name"
     [ "$expected" = "$(checksum "$work/offline-$arch/release.tar.gz")" ] ||
         fail "the download of $name does not match its checksum: nothing was installed"
+    if $verify; then
+        verify_provenance "$work/offline-$arch/release.tar.gz" "$name"
+    fi
 done <"$machines"
 
 # --- Updating ---------------------------------------------------------------
@@ -361,7 +386,7 @@ echo "active=$(systemctl is-active pingbb-probe.service 2>/dev/null)"
 
 update() {
     files="$work/online"
-    if [ "$4" = yes ]; then
+    if [ "$4" = yes ] || $verify; then
         case "$(said "$1.look" arch)" in
             x86_64 | amd64) files="$work/offline-x86_64" ;;
             *) files="$work/offline-aarch64" ;;

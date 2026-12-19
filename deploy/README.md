@@ -27,6 +27,23 @@ before unpacking it:
 sha256sum --check --ignore-missing SHA256SUMS
 ```
 
+The checksums come from the same release as the archive, so they show
+that the download is whole, not where it was built. For that, GitHub signs
+a statement for each release, from 0.2.4 on, that its archives were built
+by this repository's release workflow from the tagged commit, and keeps it
+apart from the release's files. GitHub's command line program, `gh`,
+checks an archive against it:
+
+```bash
+gh attestation verify pingbb-linux-x86_64.tar.gz --repo gonolab/ping.bb --signer-workflow gonolab/ping.bb/.github/workflows/release.yml --deny-self-hosted-runners
+```
+
+`install-probe.sh`, `update-api.sh` and `update-probes.sh` do the same
+with `--verify`, and install nothing that does not pass. The first two
+need `gh` on the machine that is installed to; the third checks on your
+own machine and copies what it checked to the probes, so that they need
+nothing.
+
 ```bash
 tar -xzf pingbb-linux-x86_64.tar.gz && cd pingbb-linux-x86_64
 ```

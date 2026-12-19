@@ -36,6 +36,7 @@ token_file=""
 no_token=false
 version="latest"
 archive=""
+verify=false
 root=""
 uninstall=false
 
@@ -52,6 +53,8 @@ Usage: install-probe.sh --api <URL> [options]
                        from anyone. Forgets a token installed before.
   --version <TAG>      Release to install, e.g. v0.1.0 (default: the latest)
   --archive <FILE>     Install from this release archive and download nothing
+  --verify             Also check that the archive was built by the project's
+                       release workflow at GitHub. Needs the gh program
   --root <DIR>         Install into DIR instead of / and leave systemd alone,
                        to look at what would be installed
   --uninstall          Stop the probe and remove everything this installs
@@ -77,6 +80,7 @@ while [ "$#" -gt 0 ]; do
         --no-token) no_token=true; shift ;;
         --version) version=$(value "$@"); shift 2 ;;
         --archive) archive=$(value "$@"); shift 2 ;;
+        --verify) verify=true; shift ;;
         --root) root=$(value "$@"); shift 2 ;;
         --uninstall) uninstall=true; shift ;;
         -h | --help) usage; exit 0 ;;
@@ -192,6 +196,22 @@ download() {
     fi
 }
 
+# Checks that the archive was built by this repository's release workflow on
+# one of GitHub's own machines: GitHub signs a statement of that for every
+# release, and keeps it apart from the release's files. The checksums only
+# say that the download is what the release holds.
+verify_provenance() {
+    command -v gh >/dev/null 2>&1 ||
+        fail "--verify needs gh, GitHub's command line program (https://cli.github.com), signed in with 'gh auth login'"
+    gh attestation verify "$1" --repo "$REPOSITORY" \
+        --signer-workflow "$REPOSITORY/.github/workflows/release.yml" \
+        --deny-self-hosted-runners >"$work/verified" 2>&1 || {
+        sed 's/^/    /' "$work/verified" >&2
+        fail "GitHub does not vouch for $(basename "$1") as a build of $REPOSITORY: nothing was installed"
+    }
+    echo "GitHub vouches for $(basename "$1") as a build of $REPOSITORY's release workflow."
+}
+
 if [ -z "$archive" ]; then
     case "$version" in
         latest) base="https://github.com/$REPOSITORY/releases/latest/download" ;;
@@ -210,6 +230,9 @@ if [ -z "$archive" ]; then
     [ "$expected" = "$actual" ] || fail "the download does not match its checksum: nothing was installed"
 else
     [ -r "$archive" ] || fail "cannot read $archive"
+fi
+if $verify; then
+    verify_provenance "$archive"
 fi
 
 tar -xzf "$archive" -C "$work" "$name/pingbb-probe" "$name/deploy/pingbb-probe.service" ||

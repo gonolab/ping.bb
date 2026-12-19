@@ -37,6 +37,7 @@ root=""
 check=false
 backup=true
 keep_units=false
+verify=false
 
 usage() {
     cat <<'USAGE'
@@ -46,6 +47,8 @@ Usage: update-api.sh [options]
   --archive <FILE>  Install from this release archive and download nothing.
                     Its checksum is not looked at: check it where you
                     downloaded it
+  --verify          Also check that the archive was built by the project's
+                    release workflow at GitHub. Needs the gh program
   --check           Say what would change, and change nothing
   --no-backup       Do not run the backup service first
   --keep-units      Replace the binary only, and leave the units and scripts
@@ -74,6 +77,7 @@ while [ "$#" -gt 0 ]; do
         --check) check=true; shift ;;
         --no-backup) backup=false; shift ;;
         --keep-units) keep_units=true; shift ;;
+        --verify) verify=true; shift ;;
         --root) root=$(value "$@"); shift 2 ;;
         -h | --help) usage; exit 0 ;;
         *) usage >&2; fail "unknown option '$1'" ;;
@@ -124,6 +128,22 @@ download() {
     fi
 }
 
+# Checks that the archive was built by this repository's release workflow on
+# one of GitHub's own machines: GitHub signs a statement of that for every
+# release, and keeps it apart from the release's files. The checksums only
+# say that the download is what the release holds.
+verify_provenance() {
+    command -v gh >/dev/null 2>&1 ||
+        fail "--verify needs gh, GitHub's command line program (https://cli.github.com), signed in with 'gh auth login'"
+    gh attestation verify "$1" --repo "$REPOSITORY" \
+        --signer-workflow "$REPOSITORY/.github/workflows/release.yml" \
+        --deny-self-hosted-runners >"$work/verified" 2>&1 || {
+        sed 's/^/    /' "$work/verified" >&2
+        fail "GitHub does not vouch for $(basename "$1") as a build of $REPOSITORY: nothing was installed"
+    }
+    echo "GitHub vouches for $(basename "$1") as a build of $REPOSITORY's release workflow."
+}
+
 if [ -z "$archive" ]; then
     case "$version" in
         latest) base="https://github.com/$REPOSITORY/releases/latest/download" ;;
@@ -142,6 +162,9 @@ if [ -z "$archive" ]; then
     [ "$expected" = "$actual" ] || fail "the download does not match its checksum: nothing was installed"
 else
     [ -r "$archive" ] || fail "cannot read $archive"
+fi
+if $verify; then
+    verify_provenance "$archive"
 fi
 
 tar -xzf "$archive" -C "$work" "$name/pingbb-api" "$name/deploy" ||
