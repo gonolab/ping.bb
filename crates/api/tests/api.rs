@@ -562,6 +562,37 @@ async fn a_probe_is_not_asked_to_measure_the_address_it_connects_from() {
 }
 
 #[tokio::test]
+async fn a_probe_on_the_apis_own_machine_can_measure_that_machine() {
+    // No proxy passes an address on, so the probe is seen at 127.0.0.1:
+    // that says nothing of where it is, and the smoke test lives on it.
+    let api = TestApi::start().await;
+    let mut probe = api.connect_probe().await;
+
+    let (status, created) = api
+        .create(json!({ "type": "ping", "target": "127.0.0.1" }))
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let id = created["id"].as_str().unwrap().to_owned();
+    assert_eq!(probe.receive().await["request"]["target"], "127.0.0.1");
+
+    let mut result = ping_result();
+    result["target"] = json!("127.0.0.1");
+    result["resolvedAddress"] = json!("127.0.0.1");
+    probe
+        .send(json!({
+            "type": "report",
+            "measurementId": id,
+            "state": { "status": "finished", "result": result },
+        }))
+        .await;
+    let path = format!("/v1/measurements/{id}");
+    let finished = api
+        .eventually(&path, |measurement| measurement["status"] == "finished")
+        .await;
+    assert_eq!(finished["results"][0]["status"], "finished");
+}
+
+#[tokio::test]
 async fn a_probe_that_disconnects_fails_its_test() {
     let api = TestApi::start().await;
     let mut probe = api.connect_probe().await;

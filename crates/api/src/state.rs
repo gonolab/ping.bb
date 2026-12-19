@@ -281,6 +281,17 @@ pub(crate) fn network_of(address: IpAddr) -> IpAddr {
     pingbb_proto::rate::network_of(address)
 }
 
+/// The address a probe connects from, in the one spelling it is compared
+/// in, if it says where the probe is. A loopback address does not: it is
+/// what a probe on the API's own machine has, and every probe behind a
+/// reverse proxy that passes no address on. Nothing public answers there,
+/// and a probe that takes private targets is run by whoever develops on
+/// that machine.
+fn place_of(address: IpAddr) -> Option<IpAddr> {
+    let address = address.to_canonical();
+    (!address.is_loopback()).then_some(address)
+}
+
 /// The time of day, for what is written to storage. It moves with tokio's
 /// clock from the moment the API started, so it never jumps while the API
 /// runs, and tests that stop that clock stop this one with it.
@@ -795,7 +806,7 @@ impl AppState {
             name,
             token,
             address: None,
-            seen_from: seen_from.map(|address| address.to_canonical()),
+            seen_from: seen_from.and_then(place_of),
             version,
         };
         match self.register(new) {
@@ -822,7 +833,7 @@ impl AppState {
             name: None,
             token: None,
             address: Some(address.to_canonical()),
-            seen_from: Some(address.to_canonical()),
+            seen_from: place_of(address),
             version,
         };
         let registered = self.register(new);
@@ -1121,8 +1132,8 @@ impl AppState {
     ) -> bool {
         if let TestState::Finished { result } = &mut state {
             let measured = result.measured_address();
-            let own =
-                measured.map(|measured| measured.to_canonical()) == Some(address.to_canonical());
+            let place = place_of(address);
+            let own = place.is_some() && measured.map(|measured| measured.to_canonical()) == place;
             let measured = measured.filter(|_| probe.public);
             if own {
                 warn!(
