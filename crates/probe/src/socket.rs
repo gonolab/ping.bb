@@ -206,6 +206,44 @@ fn recv_message(fd: RawFd, buffer: &mut [u8]) -> io::Result<Received> {
     })
 }
 
+/// The addresses of this machine's network interfaces.
+pub fn interface_addresses() -> io::Result<Vec<IpAddr>> {
+    let mut list: *mut libc::ifaddrs = ptr::null_mut();
+    // SAFETY: `list` is a live place for the pointer `getifaddrs` writes.
+    if unsafe { libc::getifaddrs(&raw mut list) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    let mut addresses = Vec::new();
+    let mut cursor = list;
+    // SAFETY: `getifaddrs` succeeded, so `list` heads a chain of entries
+    // that stay valid until `freeifaddrs`, each ending in a null `ifa_next`.
+    // An entry's address is either null or a sockaddr of the layout its
+    // family names; it is read unaligned, as nothing promises more.
+    unsafe {
+        while !cursor.is_null() {
+            let entry = &*cursor;
+            let address = entry.ifa_addr;
+            if !address.is_null() {
+                match c_int::from(ptr::read_unaligned(address).sa_family) {
+                    libc::AF_INET => {
+                        let v4 = ptr::read_unaligned(address.cast::<libc::sockaddr_in>());
+                        addresses.push(Ipv4Addr::from(u32::from_be(v4.sin_addr.s_addr)).into());
+                    }
+                    libc::AF_INET6 => {
+                        let v6 = ptr::read_unaligned(address.cast::<libc::sockaddr_in6>());
+                        addresses.push(Ipv6Addr::from(v6.sin6_addr.s6_addr).into());
+                    }
+                    _ => {}
+                }
+            }
+            cursor = entry.ifa_next;
+        }
+        libc::freeifaddrs(list);
+    }
+    Ok(addresses)
+}
+
 fn source_address(storage: &libc::sockaddr_storage) -> Option<IpAddr> {
     let storage = ptr::from_ref(storage);
     // SAFETY: `ss_family` says which sockaddr layout the kernel wrote, and

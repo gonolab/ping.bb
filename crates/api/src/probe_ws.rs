@@ -124,7 +124,7 @@ async fn serve_probe(mut socket: WebSocket, state: AppState, access: ProbeAccess
 
     let registered = match public {
         Some(address) => state.register_public_probe(address, version),
-        None => Ok(state.register_probe_with_token(name, token, version)),
+        None => Ok(state.register_probe_with_token(name, token, Some(address), version)),
     };
     let (probe, mut outbox) = match registered {
         Ok(registered) => registered,

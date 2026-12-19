@@ -52,6 +52,10 @@ const LOOKUP_TIMEOUT: Duration = Duration::from_secs(2);
 /// out to have measured an address on the blocklist.
 const BLOCKED_ADDRESS: &str = "the target is on the blocklist";
 
+/// What a test is failed with when the probe turns out to have measured
+/// the address it connects from.
+const OWN_ADDRESS: &str = "the target is the probe's own address";
+
 /// What a test is failed with when its probe did not report in time.
 const TIMED_OUT: &str = "timed out waiting for the probe";
 /// How long past its time a test is read as timed out although the storage
@@ -254,6 +258,10 @@ struct ConnectedProbe {
     /// The address of a probe that came without a token: what it is
     /// counted and located by. It is never shown to anyone.
     address: Option<IpAddr>,
+    /// Where the probe connects from, with a token or without, if that is
+    /// known: the one target it is not asked to measure. A request can get
+    /// to things there that only answer the machine itself.
+    seen_from: Option<IpAddr>,
     outbox: mpsc::Sender<ApiMessage>,
 }
 
@@ -262,6 +270,7 @@ struct NewProbe {
     name: Option<String>,
     token: Option<TokenDigest>,
     address: Option<IpAddr>,
+    seen_from: Option<IpAddr>,
     version: String,
 }
 
@@ -773,20 +782,23 @@ impl AppState {
         name: Option<String>,
         version: String,
     ) -> (ProbeInfo, mpsc::Receiver<ApiMessage>) {
-        self.register_probe_with_token(name, None, version)
+        self.register_probe_with_token(name, None, None, version)
     }
 
-    /// [`AppState::register_probe`], for a probe that presented `token`.
+    /// [`AppState::register_probe`], for a probe that presented `token`
+    /// and connects from `seen_from`.
     pub(crate) fn register_probe_with_token(
         &self,
         name: Option<String>,
         token: Option<TokenDigest>,
+        seen_from: Option<IpAddr>,
         version: String,
     ) -> (ProbeInfo, mpsc::Receiver<ApiMessage>) {
         let new = NewProbe {
             name,
             token,
             address: None,
+            seen_from: seen_from.map(|address| address.to_canonical()),
             version,
         };
         match self.register(new) {
@@ -813,6 +825,7 @@ impl AppState {
             name: None,
             token: None,
             address: Some(address.to_canonical()),
+            seen_from: Some(address.to_canonical()),
             version,
         };
         let registered = self.register(new);
@@ -832,6 +845,7 @@ impl AppState {
             name,
             token,
             address,
+            seen_from,
             version,
         } = new;
         let (outbox, inbox) = mpsc::channel(PROBE_OUTBOX_CAPACITY);
@@ -890,6 +904,7 @@ impl AppState {
                 info: info.clone(),
                 token,
                 address,
+                seen_from,
                 outbox,
             };
             probes.connected.insert(info.id.clone(), probe);
@@ -1000,8 +1015,18 @@ impl AppState {
 
         let chosen: Vec<(ProbeInfo, mpsc::Sender<ApiMessage>)> = {
             let probes = self.probes();
-            let may_run =
-                |probe: &&ConnectedProbe| screening == Screening::Clear || !probe.info.public;
+            // A probe is not asked to measure itself; see
+            // [`ConnectedProbe::seen_from`]. Where a name leads there, the
+            // probe refuses or its result is not kept; see
+            // [`AppState::take_report`].
+            let destination = request
+                .destination()
+                .and_then(|host| host.parse::<IpAddr>().ok())
+                .map(|address| address.to_canonical());
+            let may_run = |probe: &&ConnectedProbe| {
+                (screening == Screening::Clear || !probe.info.public)
+                    && (destination.is_none() || probe.seen_from != destination)
+            };
             let connected: Vec<&ConnectedProbe> =
                 probes.connected.values().filter(may_run).collect();
             let places: Vec<_> = connected
@@ -1086,6 +1111,10 @@ impl AppState {
     /// somewhere else where the probe is. The traffic has been sent by
     /// then. What can still be done is to not hand out the result, and to
     /// say so in the log.
+    ///
+    /// The same goes for any probe that measured the address it connects
+    /// from, which a name can lead to as well: what answers there may be
+    /// meant for that machine alone.
     pub(crate) fn take_report(
         &self,
         probe: &ProbeInfo,
@@ -1094,8 +1123,20 @@ impl AppState {
         mut state: TestState,
     ) -> bool {
         if let TestState::Finished { result } = &mut state {
-            let measured = result.measured_address().filter(|_| probe.public);
-            if measured.is_some_and(|measured| self.0.blocklist.borrow().blocks_address(measured)) {
+            let measured = result.measured_address();
+            let own =
+                measured.map(|measured| measured.to_canonical()) == Some(address.to_canonical());
+            let measured = measured.filter(|_| probe.public);
+            if own {
+                warn!(
+                    probe = %probe.id,
+                    measurement = measurement_id,
+                    "a probe measured the address it connects from: its result is not kept"
+                );
+                state = failed(OWN_ADDRESS);
+            } else if measured
+                .is_some_and(|measured| self.0.blocklist.borrow().blocks_address(measured))
+            {
                 warn!(
                     probe = %probe.id,
                     measurement = measurement_id,

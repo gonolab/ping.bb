@@ -6,6 +6,8 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use pingbb_proto::ping::IpVersion;
 use tokio::net::lookup_host;
 
+use crate::socket;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TargetPolicy {
     /// Refuse private, loopback and otherwise reserved addresses, so a probe
@@ -23,6 +25,8 @@ pub enum TargetError {
     NoAddress(String, &'static str),
     #[error("{0} is a private or reserved address")]
     NotPublic(IpAddr),
+    #[error("the target is an address of the probe itself")]
+    Own,
 }
 
 /// Resolves `target` to the address to measure. The policy is applied to that
@@ -59,10 +63,28 @@ pub async fn resolve(
         TargetError::NoAddress(target.to_owned(), family)
     })?;
 
-    if policy == TargetPolicy::PublicOnly && !is_public(address) {
-        return Err(TargetError::NotPublic(address));
+    if policy == TargetPolicy::PublicOnly {
+        if !is_public(address) {
+            return Err(TargetError::NotPublic(address));
+        }
+        // If the interfaces cannot be listed, the API still keeps the
+        // address the probe connects from away from it.
+        let own = socket::interface_addresses().unwrap_or_default();
+        if is_one_of(address, &own) {
+            return Err(TargetError::Own);
+        }
     }
     Ok(address)
+}
+
+/// Whether `address` is among `own`, the addresses of this machine. A probe
+/// does not measure itself: a public address of its own machine is one that
+/// services may answer which answer nobody outside, and what they say would
+/// end up in a result anyone can read. An address the machine is only
+/// reached at through a router is not among them; the API knows that one.
+fn is_one_of(address: IpAddr, own: &[IpAddr]) -> bool {
+    let address = address.to_canonical();
+    own.iter().any(|own| own.to_canonical() == address)
 }
 
 /// Whether a result may name `address`. Under the public-only policy a
@@ -180,6 +202,34 @@ mod tests {
         ] {
             assert!(!public(address), "{address} should be refused");
         }
+    }
+
+    #[test]
+    fn the_machines_own_addresses_are_known() {
+        let own = socket::interface_addresses().unwrap();
+
+        // Every machine has a loopback interface.
+        assert!(own.iter().any(IpAddr::is_loopback), "{own:?}");
+        assert!(own.iter().all(|address| !address.is_unspecified()));
+    }
+
+    #[test]
+    fn an_address_of_the_machine_is_told_from_any_other() {
+        let own: Vec<IpAddr> = ["198.51.100.7", "2001:db8::7"]
+            .iter()
+            .map(|address| address.parse().unwrap())
+            .collect();
+        let is_own = |address: &str| is_one_of(address.parse().unwrap(), &own);
+
+        assert!(is_own("198.51.100.7"));
+        assert!(is_own("::ffff:198.51.100.7"));
+        assert!(is_own("2001:db8::7"));
+        assert!(!is_own("198.51.100.8"));
+        assert!(!is_own("2001:db8::8"));
+        assert_eq!(
+            TargetError::Own.to_string(),
+            "the target is an address of the probe itself"
+        );
     }
 
     #[tokio::test]

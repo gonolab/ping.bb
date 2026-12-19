@@ -835,8 +835,16 @@ hostnames that resolve to one, so a probe cannot be used to scan the network
 it sits in. This covers the resolver a DNS measurement names, too, and an
 HTTP request goes to exactly the address that was checked. For the
 same reason results leave out what would describe the probe's own network
-(see "Measurement types"). `--allow-private` lifts all of it for local
-development.
+(see "Measurement types").
+
+A probe does not measure itself either: services on its machine may answer
+a request from the machine's own public address that they answer from
+nowhere else. The probe refuses the addresses of its own interfaces. The
+API does not ask a probe for the address it connects from, which behind a
+router is on no interface of the probe, and if a name leads a probe there
+all the same, its result is not kept.
+
+`--allow-private` lifts all of it for local development.
 
 ## Tests
 

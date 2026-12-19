@@ -498,6 +498,70 @@ async fn a_ping_sent_one_hop_far_does_not_name_the_probes_gateway() {
 }
 
 #[tokio::test]
+async fn a_probe_is_not_asked_to_measure_the_address_it_connects_from() {
+    let api = TestApi::start_with_tokens_and(open_to_probes(PublicProbes::default())).await;
+    let mut own = api.open_socket_with_token_from("198.51.100.7").await;
+    own.say_hello().await;
+    let mut public = api.open_socket_from("203.0.113.9").await.unwrap();
+    public.say_hello().await;
+    api.wait_for_probes(2).await;
+
+    // Whatever kind of probe it is, and however the address is written.
+    // The operator's probe would be preferred; here the other one is asked.
+    let (status, created) = api
+        .create(json!({ "type": "http", "target": "198.51.100.7", "limit": 2 }))
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(created["probesCount"], 1);
+    assert_eq!(public.receive().await["request"]["target"], "198.51.100.7");
+    own.expect_silence().await;
+
+    let (status, created) = api
+        .create(
+            json!({ "type": "dns", "target": "ping.bb", "resolver": "203.0.113.9", "limit": 2 }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(created["probesCount"], 1);
+    assert_eq!(own.receive().await["request"]["resolver"], "203.0.113.9");
+    public.expect_silence().await;
+
+    // With nobody else to ask, there is no probe for it.
+    public.socket.close(None).await.unwrap();
+    api.wait_for_probes(1).await;
+    let (status, body) = api
+        .create(json!({ "type": "ping", "target": "198.51.100.7" }))
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(body["error"]["type"], "no_probes");
+
+    // A name can lead there as well, which only the probe finds out. If
+    // it measures all the same, what it found is not handed out.
+    let (_status, created) = api
+        .create(json!({ "type": "ping", "target": "ping.bb" }))
+        .await;
+    let id = created["id"].as_str().unwrap().to_owned();
+    own.receive().await;
+    let mut result = ping_result();
+    result["resolvedAddress"] = json!("198.51.100.7");
+    own.send(json!({
+        "type": "report",
+        "measurementId": id,
+        "state": { "status": "finished", "result": result },
+    }))
+    .await;
+    let path = format!("/v1/measurements/{id}");
+    let finished = api
+        .eventually(&path, |measurement| measurement["status"] == "finished")
+        .await;
+    assert_eq!(finished["results"][0]["status"], "failed");
+    assert_eq!(
+        finished["results"][0]["error"],
+        "the target is the probe's own address"
+    );
+}
+
+#[tokio::test]
 async fn a_probe_that_disconnects_fails_its_test() {
     let api = TestApi::start().await;
     let mut probe = api.connect_probe().await;
