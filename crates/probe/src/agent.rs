@@ -10,8 +10,8 @@ use pingbb_proto::blocklist::Blocklist;
 use pingbb_proto::http::HttpResult;
 use pingbb_proto::measurement::{MeasurementRequest, MeasurementResult, TestState};
 use pingbb_proto::wire::{
-    ApiMessage, HEARTBEAT_INTERVAL, HEARTBEAT_TIMEOUT, MAX_PROBE_MESSAGE_BYTES, PROBE_WS_PATH,
-    PROTOCOL_VERSION, ProbeMessage, close,
+    ApiMessage, HEARTBEAT_INTERVAL, HEARTBEAT_TIMEOUT, MAX_API_MESSAGE_BYTES,
+    MAX_PROBE_MESSAGE_BYTES, PROBE_WS_PATH, PROTOCOL_VERSION, ProbeMessage, close,
 };
 use rustls::ClientConfig;
 use tokio::sync::{Semaphore, mpsc, watch};
@@ -20,8 +20,8 @@ use tokio_tungstenite::Connector;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::header::AUTHORIZATION;
 use tokio_tungstenite::tungstenite::http::{HeaderValue, StatusCode, Uri};
-use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+use tokio_tungstenite::tungstenite::protocol::{CloseFrame, WebSocketConfig};
 use tokio_tungstenite::tungstenite::{self, Message};
 
 use crate::admission::Admission;
@@ -284,8 +284,18 @@ async fn session(config: &AgentConfig, stop: &mut Stop) -> Result<Infallible, Se
     }
     // Only used for wss:// URLs; a ws:// connection stays plain.
     let connector = Connector::Rustls(Arc::clone(&config.tls));
-    let connecting =
-        tokio_tungstenite::connect_async_tls_with_config(request, None, false, Some(connector));
+    // The API is not trusted to keep its messages short: by default a
+    // message may be 64 MiB, read and parsed on the one thread the
+    // measurements run on.
+    let limits = WebSocketConfig::default()
+        .max_message_size(Some(MAX_API_MESSAGE_BYTES))
+        .max_frame_size(Some(MAX_API_MESSAGE_BYTES));
+    let connecting = tokio_tungstenite::connect_async_tls_with_config(
+        request,
+        Some(limits),
+        false,
+        Some(connector),
+    );
     let (socket, _response) = tokio::select! {
         connected = tokio::time::timeout(CONNECT_TIMEOUT, connecting) => {
             connected.map_err(|_elapsed| SessionEnd::ConnectTimeout)??
@@ -1251,6 +1261,46 @@ mod tests {
         let (_, session) = tokio::join!(server, endless_session(&config));
         let Err(end) = session;
         end
+    }
+
+    #[tokio::test]
+    async fn a_message_longer_than_any_the_api_has_ends_the_session() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api = format!("ws://{}", listener.local_addr().unwrap());
+        let config = config(&api, None).unwrap();
+
+        let server = async {
+            let (tcp, _peer) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            assert_eq!(next_json(&mut socket).await["type"], "hello");
+            // A list of the length a probe takes, and then one beyond it.
+            let list = |entries: usize| {
+                let networks = vec!["192.0.2.1"; entries];
+                Message::text(json!({ "type": "blocklist", "networks": networks }).to_string())
+            };
+            socket.send(list(50_000)).await.unwrap();
+            // The probe hangs up on it, so the end of it may not get out.
+            let _ = socket.send(list(120_000)).await;
+            while socket.next().await.is_some_and(|message| message.is_ok()) {}
+        };
+        let (_, session) = tokio::time::timeout(Duration::from_secs(20), async {
+            tokio::join!(server, endless_session(&config))
+        })
+        .await
+        .expect("the probe should hang up");
+        let Err(end) = session;
+
+        assert!(
+            matches!(&end, SessionEnd::WebSocket(error) if matches!(**error, tungstenite::Error::Capacity(_))),
+            "{end}"
+        );
+        // What fitted was taken, the repeats in it as one.
+        assert!(
+            config
+                .admission
+                .admit("192.0.2.1".parse().unwrap())
+                .is_err()
+        );
     }
 
     #[tokio::test]

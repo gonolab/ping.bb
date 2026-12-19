@@ -26,6 +26,12 @@ pub const PROBE_WS_PATH: &str = "/v1/probes/ws";
 /// this whatever a target answered it.
 pub const MAX_PROBE_MESSAGE_BYTES: usize = 64 * 1024;
 
+/// The longest message the API may send, as the JSON text it is sent as.
+/// The longest it has is the blocklist, a dozen to fifty bytes an entry; a
+/// probe ends the connection to an API that sends more, so that an API it
+/// was pointed at by mistake cannot have it read without end.
+pub const MAX_API_MESSAGE_BYTES: usize = 1024 * 1024;
+
 /// How often the API pings a probe.
 pub const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
 /// Either side gives up on a connection that stayed silent this long.

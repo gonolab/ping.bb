@@ -189,16 +189,28 @@ impl Blocklist {
                 problem,
             })?;
         }
+        list.drop_repeats();
         Ok(list)
     }
 
     /// A list of addresses only, as a probe is given it.
     pub fn from_networks(networks: impl IntoIterator<Item = Network>) -> Self {
-        let mut list = Self::default();
-        for network in networks {
-            list.add_network(network);
-        }
+        let mut list = Self {
+            networks: networks.into_iter().collect(),
+            ..Self::default()
+        };
+        list.drop_repeats();
         list
+    }
+
+    /// Leaves one of every network that is listed more than once, in the
+    /// order they came in. Done once for the whole list: looking through
+    /// what is there for every entry that comes in takes time with the
+    /// square of the list's length, and a probe is sent the list by an API
+    /// it cannot hold to a sensible one.
+    fn drop_repeats(&mut self) {
+        let mut seen = HashSet::with_capacity(self.networks.len());
+        self.networks.retain(|network| seen.insert(*network));
     }
 
     fn add(&mut self, entry: &str) -> Result<(), String> {
@@ -215,7 +227,7 @@ impl Blocklist {
             let network = entry
                 .parse()
                 .map_err(|error: NetworkError| error.to_string())?;
-            self.add_network(network);
+            self.networks.push(network);
             return Ok(());
         }
 
@@ -236,12 +248,6 @@ impl Blocklist {
         }
         self.domains.insert(name);
         Ok(())
-    }
-
-    fn add_network(&mut self, network: Network) {
-        if !self.networks.contains(&network) {
-            self.networks.push(network);
-        }
     }
 
     /// The entry that keeps `host` from being measured, if there is one.
@@ -495,5 +501,25 @@ mod tests {
         assert_eq!(list.len(), 1);
         assert!(list.blocks_address(address("192.0.2.1")));
         assert!(!list.blocks_address(address("192.0.3.1")));
+    }
+
+    #[test]
+    fn a_network_listed_twice_counts_once_however_long_the_list() {
+        let twice = list("192.0.2.0/24\n198.51.100.7\n192.0.2.0/24\n198.51.100.7/32\n");
+        let expected: Vec<Network> = vec![
+            "192.0.2.0/24".parse().unwrap(),
+            "198.51.100.7".parse().unwrap(),
+        ];
+        assert_eq!(twice.networks(), expected);
+
+        // A list as long as a probe can be sent, every entry twice: with a
+        // search through the list for each entry this takes minutes.
+        let many = (0..80_000u32)
+            .map(|index| Ipv4Addr::from(0x0100_0000 + index).to_string())
+            .map(|address| address.parse::<Network>().unwrap());
+        let started = std::time::Instant::now();
+        let long = Blocklist::from_networks(many.clone().chain(many));
+        assert_eq!(long.len(), 80_000);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
     }
 }

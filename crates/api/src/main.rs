@@ -19,6 +19,7 @@ use pingbb_api::{
 use pingbb_proto::blocklist::Blocklist;
 use pingbb_proto::rate::Rate;
 use pingbb_proto::version::Version;
+use pingbb_proto::wire::{ApiMessage, MAX_API_MESSAGE_BYTES};
 use tokio::net::TcpListener;
 use tracing::{info, warn};
 
@@ -561,7 +562,22 @@ fn parse_locations(text: &str) -> Result<ProbeLocations, String> {
 }
 
 fn parse_blocklist(text: &str) -> Result<Blocklist, String> {
-    Blocklist::parse(text).map_err(|error| error.to_string())
+    let list = Blocklist::parse(text).map_err(|error| error.to_string())?;
+    // A probe hangs up on a longer message, and would on every reconnect.
+    let message = ApiMessage::Blocklist {
+        networks: list.networks().to_vec(),
+    };
+    let fits =
+        serde_json::to_string(&message).is_ok_and(|text| text.len() <= MAX_API_MESSAGE_BYTES);
+    if !fits {
+        return Err(format!(
+            "its {} addresses and networks are more than a probe takes in one message ({} \
+             bytes): list wider networks in place of the addresses in them",
+            list.networks().len(),
+            MAX_API_MESSAGE_BYTES,
+        ));
+    }
+    Ok(list)
 }
 
 /// The same lines as the blocklist, but a probe has no name to go by.
