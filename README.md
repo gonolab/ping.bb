@@ -113,7 +113,8 @@ broken or slow.
   to three times. An answer that does not fit a datagram is asked for again
   over TCP, here only.
 - When a zone's servers are named in another zone, their addresses are not
-  part of the referral, and the probe's own resolver is asked for them.
+  part of the referral, and the probe's own resolver is asked for those of
+  up to four of them.
 - The servers are named by the zones above them, so each one is checked
   like a target: a private address is never asked, and neither is one on
   the blocklist.
@@ -129,6 +130,15 @@ A certificate that does not verify does not fail the measurement: the request
 is still made, and `tls.verified` and `tls.error` say what was wrong. With
 `host`, the request goes to the target's address but asks for another name,
 which shows what one particular server of a site answers.
+
+What a target can make long is cut short in a result, and the result says
+so: a DNS result holds the first 50 records of the answer and of the
+authority section (`recordsTruncated`) and the first 1024 characters of a
+record's data (`truncated` on the record), and a certificate its first 50
+alternative names (`subjectAltNamesTruncated`). A router's name is left
+out if it is longer than a hostname can be. A result that is still too
+large for the API loses an HTTP body, then the headers, and fails
+otherwise.
 
 Results never describe the network a probe sits in:
 

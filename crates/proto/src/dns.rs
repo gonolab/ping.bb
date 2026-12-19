@@ -18,6 +18,16 @@ pub const DEFAULT_TIMEOUT_MS: u64 = 3_000;
 pub const MIN_TIMEOUT_MS: u64 = 500;
 pub const MAX_TIMEOUT_MS: u64 = 5_000;
 
+/// The most records of one section of a response that a result holds. A
+/// server can send some thousands in an answer over TCP, and a result has
+/// to fit a message to the API; ordinary answers have a dozen.
+pub const MAX_SECTION_RECORDS: usize = 50;
+
+/// The longest text of a record's data that a result holds, in characters.
+/// Long enough for the keys and signatures that are the longest of the
+/// ordinary records.
+pub const MAX_RECORD_VALUE_CHARS: usize = 1024;
+
 /// The port resolvers listen on.
 pub const DNS_PORT: u16 = 53;
 
@@ -275,6 +285,14 @@ pub struct DnsResult {
     /// order. The last step is the answer the fields above repeat.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub trace: Vec<DnsTraceStep>,
+    /// Whether the response held more records than `answers` and
+    /// `authority` name: each holds the first [`MAX_SECTION_RECORDS`].
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub records_truncated: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// One step of a trace: what one server said.
@@ -298,6 +316,9 @@ pub struct DnsTraceStep {
     /// For every step but the last, the name servers of the zone the next
     /// step asks.
     pub authority: Vec<DnsRecord>,
+    /// As for the result as a whole.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub records_truncated: bool,
 }
 
 /// Header flags of the response.
@@ -323,6 +344,10 @@ pub struct DnsRecord {
     pub ttl: u32,
     /// The record's data in text form, close to zone-file notation.
     pub value: String,
+    /// Whether `value` is only the start of the data: its first
+    /// [`MAX_RECORD_VALUE_CHARS`] characters.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub truncated: bool,
 }
 
 #[cfg(test)]
@@ -470,7 +495,9 @@ mod tests {
                 record_type: "NS".into(),
                 ttl: 172_800,
                 value: "ns1.nic.bb.".into(),
+                truncated: false,
             }],
+            records_truncated: false,
         };
         let value = json!({
             "zone": ".",
@@ -512,9 +539,11 @@ mod tests {
                 record_type: "A".into(),
                 ttl: 300,
                 value: "192.0.2.1".into(),
+                truncated: false,
             }],
             authority: Vec::new(),
             trace: Vec::new(),
+            records_truncated: false,
         };
         let value = json!({
             "target": "ping.bb",

@@ -691,6 +691,7 @@ mod tests {
             record_type: "TXT".to_owned(),
             ttl: 60,
             value: "\\001".repeat(250),
+            truncated: false,
         };
         let result = DnsResult {
             target: "example.com".to_owned(),
@@ -704,6 +705,7 @@ mod tests {
             answers: vec![record; 68],
             authority: Vec::new(),
             trace: Vec::new(),
+            records_truncated: false,
         };
         let state = TestState::Finished {
             result: MeasurementResult::Dns(result),

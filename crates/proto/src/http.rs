@@ -317,11 +317,19 @@ pub struct CertificateInfo {
     pub issuer: String,
     /// The names and addresses the certificate is valid for.
     pub subject_alt_names: Vec<String>,
+    /// Whether the certificate lists more names than that: a result holds
+    /// the first fifty.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub subject_alt_names_truncated: bool,
     /// Start and end of the validity period in UTC, as RFC 3339 timestamps.
     pub not_before: String,
     pub not_after: String,
     /// SHA-256 of the certificate, in lower-case hexadecimal.
     pub fingerprint_sha256: String,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 #[cfg(test)]
@@ -537,6 +545,7 @@ mod tests {
                 subject: "CN=ping.bb".into(),
                 issuer: "CN=Example CA".into(),
                 subject_alt_names: vec!["ping.bb".into()],
+                subject_alt_names_truncated: false,
                 not_before: "2026-01-01T00:00:00Z".into(),
                 not_after: "2026-04-01T00:00:00Z".into(),
                 fingerprint_sha256: "ab".repeat(32),

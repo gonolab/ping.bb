@@ -842,6 +842,9 @@ fn print_answer(result: &DnsResult) {
 
     print_records("ANSWER", &result.answers);
     print_records("AUTHORITY", &result.authority);
+    if result.records_truncated {
+        println!("\nThe response held more records than are shown.");
+    }
 }
 
 fn print_records(section: &str, records: &[DnsRecord]) {
@@ -850,8 +853,13 @@ fn print_records(section: &str, records: &[DnsRecord]) {
     }
     println!("\n{section}");
     for record in records {
+        let cut = if record.truncated {
+            "... (cut short)"
+        } else {
+            ""
+        };
         println!(
-            "{}\t{}\t{}\t{}",
+            "{}\t{}\t{}\t{}{cut}",
             record.name, record.ttl, record.record_type, record.value
         );
     }

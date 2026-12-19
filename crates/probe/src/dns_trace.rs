@@ -195,6 +195,7 @@ impl<A: Ask> Trace<'_, A> {
             zone = referral.zone;
         };
 
+        let (answers, authority, records_truncated) = dns::sections(&last.response);
         Ok(DnsResult {
             target: self.options.target.clone(),
             query_name: self.name.to_string(),
@@ -204,9 +205,10 @@ impl<A: Ask> Trace<'_, A> {
             rtt_ms: millis(last.rtt),
             rcode: dns::rcode_name(&last.response),
             flags: dns::flags(&last.response),
-            answers: last.response.answers.iter().map(dns::record).collect(),
-            authority: last.response.authorities.iter().map(dns::record).collect(),
+            answers,
+            authority,
             trace: steps,
+            records_truncated,
         })
     }
 
@@ -391,6 +393,7 @@ fn referral(response: &Message, zone: &Name, name: &Name) -> Option<Referral> {
 }
 
 fn step(zone: &Name, answer: &Answer) -> DnsTraceStep {
+    let (answers, authority, records_truncated) = dns::sections(&answer.response);
     DnsTraceStep {
         zone: zone.to_string(),
         server: answer.server.address,
@@ -399,13 +402,9 @@ fn step(zone: &Name, answer: &Answer) -> DnsTraceStep {
         rtt_ms: millis(answer.rtt),
         rcode: dns::rcode_name(&answer.response),
         flags: dns::flags(&answer.response),
-        answers: answer.response.answers.iter().map(dns::record).collect(),
-        authority: answer
-            .response
-            .authorities
-            .iter()
-            .map(dns::record)
-            .collect(),
+        answers,
+        authority,
+        records_truncated,
     }
 }
 

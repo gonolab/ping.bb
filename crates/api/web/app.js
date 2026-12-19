@@ -727,7 +727,7 @@ function recordRows(records) {
       el('td', { text: record.name }),
       el('td', { class: 'num dim', text: record.ttl }),
       el('td', { text: record.type }),
-      el('td', { class: 'wrap', text: record.value }),
+      el('td', { class: 'wrap', text: record.truncated ? `${record.value}… (cut short)` : record.value }),
     ),
   );
 }
@@ -773,6 +773,7 @@ function drawDns(result, card, badge) {
   if (result.authority.length) {
     card.append(el('details', null, el('summary', { text: 'Authority section' }), table(headers, recordRows(result.authority))));
   }
+  if (result.recordsTruncated) card.append(el('p', { class: 'note', text: 'The response held more records; only the first of each section are shown.' }));
 }
 
 function drawHttp(result, card, badge) {
@@ -813,7 +814,7 @@ function drawHttp(result, card, badge) {
       const rows = [
         ['Subject', certificate.subject],
         ['Issuer', certificate.issuer],
-        ['Names', certificate.subjectAltNames.join(', ')],
+        ['Names', certificate.subjectAltNames.join(', ') + (certificate.subjectAltNamesTruncated ? ', and more' : '')],
         ['Valid', `${certificate.notBefore} to ${certificate.notAfter}`],
         ['SHA-256', certificate.fingerprintSha256],
       ].map(([name, value]) => el('tr', null, el('td', { class: 'dim', text: name }), el('td', { class: 'wrap', text: value })));

@@ -10,7 +10,8 @@ use futures_util::stream::{self, StreamExt};
 use hickory_proto::op::{Edns, Message, MessageType, Query};
 use hickory_proto::rr::{Name, RData, Record, RecordType};
 use pingbb_proto::dns::{
-    DNS_PORT, DnsFlags, DnsOptions, DnsProtocol, DnsRecord, DnsResult, QueryType,
+    DNS_PORT, DnsFlags, DnsOptions, DnsProtocol, DnsRecord, DnsResult, MAX_RECORD_VALUE_CHARS,
+    MAX_SECTION_RECORDS, QueryType,
 };
 use pingbb_proto::measurement::OptionsError;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -26,6 +27,9 @@ use crate::target::{self, TargetPolicy};
 /// Internet without being fragmented; larger ones come back truncated.
 const UDP_PAYLOAD_SIZE: u16 = 1232;
 const RESOLV_CONF: &str = "/etc/resolv.conf";
+/// The longest name a host can have, as text without the root's dot.
+const MAX_HOSTNAME_LEN: usize = 253;
+
 /// How long a reverse lookup for a result may take. Names are a courtesy, so
 /// they must not hold a measurement up for long.
 const REVERSE_LOOKUP_TIMEOUT: Duration = Duration::from_secs(1);
@@ -135,6 +139,7 @@ async fn ask(
         return Err(DnsError::PrivateAnswer);
     }
 
+    let (answers, authority, records_truncated) = sections(&response);
     Ok(DnsResult {
         target: options.target.clone(),
         query_name: name.to_string(),
@@ -144,9 +149,10 @@ async fn ask(
         rtt_ms: millis(rtt),
         rcode: rcode_name(&response),
         flags: flags(&response),
-        answers: response.answers.iter().map(record).collect(),
-        authority: response.authorities.iter().map(record).collect(),
+        answers,
+        authority,
         trace: Vec::new(),
+        records_truncated,
     })
 }
 
@@ -201,7 +207,11 @@ async fn reverse_names_from(
             })?;
         // Hostnames are written without the root's trailing dot.
         let name = name.trim_end_matches('.');
-        (!name.is_empty()).then(|| (address, name.to_owned()))
+        // Whoever has the reverse zone of a router's address writes this
+        // name, once for every packet the router answered. A hostname is
+        // no longer than this; anything longer is not one.
+        let plausible = !name.is_empty() && name.len() <= MAX_HOSTNAME_LEN;
+        plausible.then(|| (address, name.to_owned()))
     };
     let mut lookups = stream::iter(addresses.to_vec())
         .map(lookup)
@@ -395,12 +405,40 @@ pub(crate) fn rcode_name(response: &Message) -> String {
     format!("{:?}", response.metadata.response_code).to_uppercase()
 }
 
+/// The answer and authority records of `response` as a result holds
+/// them, and whether any were left out: see [`MAX_SECTION_RECORDS`].
+pub(crate) fn sections(response: &Message) -> (Vec<DnsRecord>, Vec<DnsRecord>, bool) {
+    let first = |section: &[Record]| -> Vec<DnsRecord> {
+        section
+            .iter()
+            .take(MAX_SECTION_RECORDS)
+            .map(record)
+            .collect()
+    };
+    let left_out = response.answers.len() > MAX_SECTION_RECORDS
+        || response.authorities.len() > MAX_SECTION_RECORDS;
+    (
+        first(&response.answers),
+        first(&response.authorities),
+        left_out,
+    )
+}
+
+/// One record as a result holds it. What the server of a zone puts in a
+/// record is up to that server, so the text is no longer than
+/// [`MAX_RECORD_VALUE_CHARS`]: the rest is cut off, and the record says so.
 pub(crate) fn record(record: &Record) -> DnsRecord {
+    let mut value = record.data.to_string();
+    let end = value.char_indices().nth(MAX_RECORD_VALUE_CHARS);
+    if let Some((end, _)) = end {
+        value.truncate(end);
+    }
     DnsRecord {
         name: record.name.to_string(),
         record_type: record.record_type().to_string(),
         ttl: record.ttl,
-        value: record.data.to_string(),
+        value,
+        truncated: end.is_some(),
     }
 }
 
@@ -624,9 +662,40 @@ nameserver not-an-address
                 record_type: "CNAME".into(),
                 ttl: 60,
                 value: "ping.bb.".into(),
+                truncated: false,
             }
         );
         assert_eq!(record(&a_record("ping.bb.", [1, 1, 1, 1])).value, "1.1.1.1");
+    }
+
+    #[test]
+    fn a_record_and_a_section_are_only_so_long_in_a_result() {
+        use hickory_proto::rr::rdata::TXT;
+
+        let query = build_query(name("ping.bb."), QueryType::Txt, Recursion::Desired, false);
+        let txt = |strings: usize| {
+            let strings = vec!["x".repeat(200).into_bytes(); strings];
+            let data = RData::TXT(TXT::try_new(strings.into_iter()).unwrap());
+            Record::from_rdata(name("ping.bb."), 60, data)
+        };
+
+        // A record that fits is whole; a longer one is cut and says so.
+        let short = record(&txt(2));
+        assert!(!short.truncated);
+        assert_eq!(short.value, txt(2).data.to_string());
+        let long = record(&txt(40));
+        assert!(long.truncated);
+        assert_eq!(long.value.chars().count(), MAX_RECORD_VALUE_CHARS);
+        assert!(txt(40).data.to_string().starts_with(&long.value));
+
+        let mut response = response_to(&query, vec![a_record("ping.bb.", [1, 1, 1, 1]); 50]);
+        let (answers, authority, left_out) = sections(&response);
+        assert_eq!((answers.len(), authority.len(), left_out), (50, 0, false));
+
+        response.add_answers(vec![a_record("ping.bb.", [1, 1, 1, 2])]);
+        let (answers, _authority, left_out) = sections(&response);
+        assert_eq!((answers.len(), left_out), (50, true));
+        assert!(answers.iter().all(|record| record.value == "1.1.1.1"));
     }
 
     #[test]
@@ -984,6 +1053,7 @@ nameserver not-an-address
         let named: IpAddr = "1.1.1.1".parse().unwrap();
         let unnamed: IpAddr = "9.9.9.9".parse().unwrap();
         let silent: IpAddr = "8.8.8.8".parse().unwrap();
+        let overlong: IpAddr = "7.7.7.7".parse().unwrap();
         let server = udp_resolver(|query| {
             let asked = query.queries[0].name().clone();
             match asked.to_string().as_str() {
@@ -996,13 +1066,23 @@ nameserver not-an-address
                     response.metadata.response_code = ResponseCode::NXDomain;
                     vec![response]
                 }
+                // As long as a name can be made: bytes that are written
+                // as four characters each, as many as fit.
+                "7.7.7.7.in-addr.arpa." => {
+                    let labels = vec![[1u8; 60]; 4];
+                    let host = Name::from_labels(labels.iter().map(|label| &label[..])).unwrap();
+                    assert!(host.to_string().len() > 900);
+                    let ptr = RData::PTR(PTR(host));
+                    vec![response_to(query, vec![Record::from_rdata(asked, 60, ptr)])]
+                }
                 _ => Vec::new(),
             }
         })
         .await;
 
         let patience = (Duration::from_millis(200), TIMEOUT);
-        let names = reverse_names_from(server, &[named, unnamed, silent], patience).await;
+        let asked = [named, unnamed, silent, overlong];
+        let names = reverse_names_from(server, &asked, patience).await;
 
         assert_eq!(
             names,

@@ -636,7 +636,7 @@ impl ServerCertVerifier for RecordingVerifier {
 fn certificate_info(der: &[u8]) -> Option<CertificateInfo> {
     let (_rest, certificate) = x509_parser::parse_x509_certificate(der).ok()?;
 
-    let subject_alt_names = certificate
+    let mut subject_alt_names: Vec<String> = certificate
         .subject_alternative_name()
         .ok()
         .flatten()
@@ -646,16 +646,22 @@ fn certificate_info(der: &[u8]) -> Option<CertificateInfo> {
                 .general_names
                 .iter()
                 .filter_map(alt_name)
-                .take(MAX_REPORTED_ALT_NAMES)
+                // One more than is reported, to know whether there are more.
+                .take(MAX_REPORTED_ALT_NAMES + 1)
+                // A name is as long as the server's certificate makes it.
+                .map(shortened)
                 .collect()
         })
         .unwrap_or_default();
+    let subject_alt_names_truncated = subject_alt_names.len() > MAX_REPORTED_ALT_NAMES;
+    subject_alt_names.truncate(MAX_REPORTED_ALT_NAMES);
     let validity = certificate.validity();
 
     Some(CertificateInfo {
         subject: shortened(certificate.subject().to_string()),
         issuer: shortened(certificate.issuer().to_string()),
         subject_alt_names,
+        subject_alt_names_truncated,
         not_before: rfc3339(validity.not_before.timestamp()),
         not_after: rfc3339(validity.not_after.timestamp()),
         fingerprint_sha256: hex(&Sha256::digest(der)),
@@ -1367,6 +1373,24 @@ mod tests {
         assert_eq!(rfc3339(4_102_444_800), "2100-01-01T00:00:00Z");
         assert_eq!(rfc3339(-1), "1969-12-31T23:59:59Z");
         assert_eq!(rfc3339(1_709_210_096), "2024-02-29T12:34:56Z");
+    }
+
+    #[test]
+    fn a_certificate_with_a_great_many_names_is_described_by_the_first_of_them() {
+        let names: Vec<String> = (0..60)
+            .map(|index| format!("host{index}.example"))
+            .collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+
+        let few = testing::self_signed(&names[..MAX_REPORTED_ALT_NAMES]).certificate;
+        let few = certificate_info(&few).unwrap();
+        assert_eq!(few.subject_alt_names.len(), MAX_REPORTED_ALT_NAMES);
+        assert!(!few.subject_alt_names_truncated);
+
+        let many = testing::self_signed(&names).certificate;
+        let many = certificate_info(&many).unwrap();
+        assert_eq!(many.subject_alt_names, names[..MAX_REPORTED_ALT_NAMES]);
+        assert!(many.subject_alt_names_truncated);
     }
 
     #[test]
