@@ -519,6 +519,43 @@ Stopping the API fails the tests that are running at that moment; finished
 measurements and used allowances are kept (see "Storage" in the README).
 Probes reconnect by themselves.
 
+## The probe's own addresses
+
+A probe does not measure the machine it runs on, and does not name the
+routers next to it. It goes by the addresses of its interfaces, and the API
+by the address the probe connects from. Three kinds of probe have an
+address that neither sees:
+
+- a machine with a private address on its interface that is reached at a
+  public one, as most machines in a cloud are, whose probe runs next to
+  the API and connects to it at `127.0.0.1`;
+- such a machine with an address of the other IP family than the one it
+  reaches the API over;
+- a probe that reaches its API through a VPN or a private network.
+
+Compare the addresses the machine has with the one it is reached at, which
+is the one you log in to it at, or the one its provider shows for it:
+
+```bash
+ip -brief address
+```
+
+If the public address is not among the interfaces' addresses, name it to
+the probe, with every other public address of the machine:
+
+```ini
+# systemctl edit pingbb-probe
+[Service]
+Environment=PINGBB_PROBE_OPTIONS=--own-address 203.0.113.7
+```
+
+```bash
+systemctl daemon-reload && systemctl restart pingbb-probe
+```
+
+The option may be given up to eight times. The probe tells the API these
+addresses, which then asks other probes for them; nobody else is told.
+
 ## Tighter limits on the network
 
 The units bound what the services take of the machine: memory, threads and

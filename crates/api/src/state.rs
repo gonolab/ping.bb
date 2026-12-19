@@ -21,7 +21,7 @@ use pingbb_proto::measurement::{
 };
 use pingbb_proto::rate::{Buckets, Rate, address_key, ipv6_network};
 use pingbb_proto::version::Version;
-use pingbb_proto::wire::ApiMessage;
+use pingbb_proto::wire::{ApiMessage, MAX_PROBE_ADDRESSES};
 use tokio::sync::{Semaphore, mpsc, watch};
 use tokio::time::Instant;
 use tracing::{error, info, warn};
@@ -267,6 +267,9 @@ struct ConnectedProbe {
     /// known: the one target it is not asked to measure. A request can get
     /// to things there that only answer the machine itself.
     seen_from: Option<IpAddr>,
+    /// The addresses the probe said are its own besides: targets it is not
+    /// asked to measure either. See [`AppState::declare_addresses`].
+    declared: Vec<IpAddr>,
     outbox: mpsc::Sender<ApiMessage>,
 }
 
@@ -820,6 +823,25 @@ impl AppState {
         }
     }
 
+    /// Notes the addresses a probe says are its own, besides the one it
+    /// connects from, which is the only one the API sees. A machine can be
+    /// reached at an address that a router in front of it holds, it can
+    /// have one of the other family, and a probe on the API's own machine
+    /// connects from 127.0.0.1.
+    ///
+    /// The probe is believed, with or without a token: all it gains is not
+    /// to be asked to measure these addresses, which it could refuse
+    /// anyway, and fewer routers named in its own results.
+    pub(crate) fn declare_addresses(&self, probe_id: &str, addresses: &[IpAddr]) {
+        if let Some(probe) = self.probes().connected.get_mut(probe_id) {
+            probe.declared = addresses
+                .iter()
+                .take(MAX_PROBE_ADDRESSES)
+                .map(IpAddr::to_canonical)
+                .collect();
+        }
+    }
+
     /// Adds a probe that came without a token from `address`, if there is
     /// room for it: see [`PublicProbes`]. It is located by that address and
     /// has no name.
@@ -918,6 +940,7 @@ impl AppState {
                 token,
                 address,
                 seen_from,
+                declared: Vec::new(),
                 outbox,
             };
             probes.connected.insert(info.id.clone(), probe);
@@ -1038,7 +1061,10 @@ impl AppState {
                 .map(|address| address.to_canonical());
             let may_run = |probe: &&ConnectedProbe| {
                 (screening == Screening::Clear || !probe.info.public)
-                    && (destination.is_none() || probe.seen_from != destination)
+                    && destination.is_none_or(|destination| {
+                        probe.seen_from != Some(destination)
+                            && !probe.declared.contains(&destination)
+                    })
             };
             let connected: Vec<&ConnectedProbe> =
                 probes.connected.values().filter(may_run).collect();
@@ -1126,8 +1152,8 @@ impl AppState {
     /// say so in the log.
     ///
     /// The same goes for any probe that measured the address it connects
-    /// from, which a name can lead to as well: what answers there may be
-    /// meant for that machine alone.
+    /// from, or one it said is its own, which a name can lead to as well:
+    /// what answers there may be meant for that machine alone.
     pub(crate) fn take_report(
         &self,
         probe: &ProbeInfo,
@@ -1138,13 +1164,19 @@ impl AppState {
         if let TestState::Finished { result } = &mut state {
             let measured = result.measured_address();
             let place = place_of(address);
-            let own = place.is_some() && measured.map(|measured| measured.to_canonical()) == place;
+            let declared = match self.probes().connected.get(&probe.id) {
+                Some(connected) => connected.declared.clone(),
+                None => Vec::new(),
+            };
+            let own = measured
+                .map(|measured| measured.to_canonical())
+                .is_some_and(|measured| place == Some(measured) || declared.contains(&measured));
             let measured = measured.filter(|_| probe.public);
             if own {
                 warn!(
                     probe = %probe.id,
                     measurement = measurement_id,
-                    "a probe measured the address it connects from: its result is not kept"
+                    "a probe measured an address of its own: its result is not kept"
                 );
                 state = failed(OWN_ADDRESS);
             } else if measured
@@ -1159,6 +1191,9 @@ impl AppState {
                 state = failed(BLOCKED_ADDRESS);
             } else {
                 redact::own_network(result, address);
+                for address in declared {
+                    redact::own_network(result, address);
+                }
                 // Only a ping can be asked for a TTL, and what was asked
                 // for is not the probe's to say.
                 if matches!(result, MeasurementResult::Ping(_)) {

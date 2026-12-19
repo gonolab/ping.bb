@@ -40,6 +40,7 @@ use pingbb_proto::traceroute::{
     self as trace, HopProbe, TraceProtocol, TracerouteOptions, TracerouteResult,
 };
 
+use pingbb_proto::wire::MAX_PROBE_ADDRESSES;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch;
 
@@ -97,6 +98,14 @@ struct RunArgs {
     /// Allow private and reserved targets (local development only)
     #[arg(long)]
     allow_private: bool,
+
+    /// An address of this machine that none of its interfaces has: the
+    /// public address a router in front of it holds, as on most cloud
+    /// machines. The probe does not measure its own addresses and keeps
+    /// the routers next to them out of its results; this one it has to be
+    /// told, and it tells the API. May be given up to 8 times
+    #[arg(long = "own-address", value_name = "ADDRESS")]
+    own_addresses: Vec<IpAddr>,
 }
 
 #[derive(Args)]
@@ -435,6 +444,13 @@ async fn stop_signal() {
 }
 
 fn agent_config(args: &RunArgs) -> Result<AgentConfig, String> {
+    if args.own_addresses.len() > MAX_PROBE_ADDRESSES {
+        return Err(format!(
+            "--own-address was given {} times, and the API takes {MAX_PROBE_ADDRESSES} at most",
+            args.own_addresses.len()
+        ));
+    }
+    target::declare_own(&args.own_addresses);
     let token = read_token(args.token_file.as_deref())?;
     let tls = tls::client_config(args.ca_file.as_deref()).map_err(|error| error.to_string())?;
     AgentConfig::new(

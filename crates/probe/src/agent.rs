@@ -26,7 +26,7 @@ use tokio_tungstenite::tungstenite::protocol::{CloseFrame, WebSocketConfig};
 use tokio_tungstenite::tungstenite::{self, Message};
 
 use crate::admission::Admission;
-use crate::target::TargetPolicy;
+use crate::target::{self, TargetPolicy};
 use crate::throttle::Throttle;
 use crate::{dns, http, mtr, ping, traceroute};
 
@@ -315,6 +315,8 @@ async fn session(config: &AgentConfig, stop: &mut Stop) -> Result<Infallible, Se
     let hello = ProbeMessage::Hello {
         protocol: PROTOCOL_VERSION,
         version: env!("CARGO_PKG_VERSION").to_owned(),
+        // So that the API does not ask this probe to measure them.
+        addresses: target::declared().to_vec(),
     };
     send(&mut sink, &hello).await?;
     log!("pingbb-probe: connected to {}", config.url);

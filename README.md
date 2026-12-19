@@ -881,6 +881,19 @@ API does not ask a probe for the address it connects from, which behind a
 router is on no interface of the probe, and if a name leads a probe there
 all the same, its result is not kept.
 
+That leaves the addresses neither of them can see: the public address of a
+machine behind a router when the probe reaches its API another way, from
+127.0.0.1 on the API's own machine or over the other IP family. Name them
+to the probe, up to eight:
+
+```bash
+pingbb-probe run --api wss://api.example.com --own-address 203.0.113.7 --own-address 2001:db8:7::1
+```
+
+The probe then treats them as it treats the addresses of its interfaces,
+for what it measures and for the routers it names, and tells the API, which
+asks another probe for them.
+
 `--allow-private` lifts all of it for local development.
 
 ## Tests

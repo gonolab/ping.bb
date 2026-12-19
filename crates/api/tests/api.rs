@@ -284,8 +284,16 @@ impl FakeProbe {
     /// Opens the session and returns the API's answer: the addresses that
     /// must not be measured.
     async fn say_hello(&mut self) -> Value {
-        self.send(json!({ "type": "hello", "protocol": 1, "version": "0.0.0-test" }))
-            .await;
+        self.say_hello_owning(&[]).await
+    }
+
+    /// [`FakeProbe::say_hello`], naming `addresses` as the probe's own.
+    async fn say_hello_owning(&mut self, addresses: &[&str]) -> Value {
+        let mut hello = json!({ "type": "hello", "protocol": 1, "version": "0.0.0-test" });
+        if !addresses.is_empty() {
+            hello["addresses"] = json!(addresses);
+        }
+        self.send(hello).await;
         let blocklist = self.receive().await;
         assert_eq!(blocklist["type"], "blocklist", "{blocklist}");
         blocklist
@@ -558,6 +566,85 @@ async fn a_probe_is_not_asked_to_measure_the_address_it_connects_from() {
     assert_eq!(
         finished["results"][0]["error"],
         "the target is the probe's own address"
+    );
+}
+
+#[tokio::test]
+async fn a_probe_is_not_asked_to_measure_an_address_it_says_is_its_own() {
+    // Both connect from 127.0.0.1, as a probe on the API's machine does:
+    // where they are reached from outside is theirs to say.
+    let api = TestApi::start().await;
+    let mut here = api.open_socket().await;
+    here.say_hello_owning(&["203.0.113.7", "2001:db8:7::1"])
+        .await;
+    let mut elsewhere = api.open_socket().await;
+    elsewhere.say_hello().await;
+    api.wait_for_probes(2).await;
+
+    for own in ["203.0.113.7", "2001:db8:7:0::1"] {
+        let (status, created) = api
+            .create(json!({ "type": "http", "target": own, "limit": 2 }))
+            .await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert_eq!(created["probesCount"], 1, "{own}");
+        assert_eq!(elsewhere.receive().await["request"]["target"], own);
+        here.expect_silence().await;
+    }
+
+    // Any other address is for both.
+    let (_status, created) = api
+        .create(json!({ "type": "ping", "target": "203.0.113.8", "limit": 2 }))
+        .await;
+    assert_eq!(created["probesCount"], 2);
+    here.receive().await;
+    elsewhere.receive().await;
+
+    // Where a name leads only the probe finds out. If it measures its own
+    // address all the same, what it found is not handed out.
+    elsewhere.socket.close(None).await.unwrap();
+    api.wait_for_probes(1).await;
+    let (_status, created) = api
+        .create(json!({ "type": "ping", "target": "ping.bb" }))
+        .await;
+    let id = created["id"].as_str().unwrap().to_owned();
+    here.receive().await;
+    let mut result = ping_result();
+    result["resolvedAddress"] = json!("203.0.113.7");
+    here.send(json!({
+        "type": "report",
+        "measurementId": id,
+        "state": { "status": "finished", "result": result },
+    }))
+    .await;
+    let path = format!("/v1/measurements/{id}");
+    let finished = api
+        .eventually(&path, |measurement| measurement["status"] == "finished")
+        .await;
+    assert_eq!(finished["results"][0]["status"], "failed");
+    assert_eq!(
+        finished["results"][0]["error"],
+        "the target is the probe's own address"
+    );
+}
+
+#[tokio::test]
+async fn a_probe_that_names_too_many_addresses_of_its_own_is_refused() {
+    let api = TestApi::start().await;
+    let mut probe = api.open_socket().await;
+    let addresses: Vec<String> = (1..=9).map(|last| format!("203.0.113.{last}")).collect();
+    probe
+        .send(json!({
+            "type": "hello", "protocol": 1, "version": "0.0.0-test", "addresses": addresses,
+        }))
+        .await;
+
+    let closed = probe.socket.next().await.unwrap().unwrap();
+    let Message::Close(Some(frame)) = closed else {
+        panic!("the API should close the connection: {closed:?}");
+    };
+    assert_eq!(
+        frame.reason.as_str(),
+        "too many addresses of the probe's own"
     );
 }
 

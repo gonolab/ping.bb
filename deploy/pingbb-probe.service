@@ -20,6 +20,15 @@ Wants=network-online.target
 # hand its token to whoever did.
 Environment=PINGBB_API=
 
+# Options to add to the command below. A machine that is reached at an
+# address none of its interfaces has, which is most machines in a cloud, and
+# a probe next to its API say which address that is ("The probe's own
+# addresses" in deploy/README.md):
+#
+#     [Service]
+#     Environment=PINGBB_PROBE_OPTIONS=--own-address 203.0.113.7
+Environment=PINGBB_PROBE_OPTIONS=
+
 # The probe keeps nothing on disk, so it runs as a user that exists only
 # while it does. systemd hands it a private copy of the token, which lets the
 # file itself stay readable by root alone.
@@ -29,7 +38,7 @@ LoadCredential=token:/etc/pingbb/probe-token
 # The directory of that copy is taken from the environment, where systemd has
 # put it since 247. The `%d` specifier for the same path came with 250 only,
 # and an older systemd refuses the whole unit over it.
-ExecStart=/usr/local/bin/pingbb-probe run --api ${PINGBB_API} --token-file ${CREDENTIALS_DIRECTORY}/token
+ExecStart=/usr/local/bin/pingbb-probe run --api ${PINGBB_API} --token-file ${CREDENTIALS_DIRECTORY}/token $PINGBB_PROBE_OPTIONS
 
 # The probe reconnects by itself; this is for when the process is gone.
 Restart=always

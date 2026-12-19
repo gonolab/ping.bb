@@ -7,6 +7,7 @@
 //! and asks for measurements; the probe reports on them. Liveness is checked with WebSocket ping frames
 //! rather than with messages of our own.
 
+use std::net::IpAddr;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -48,12 +49,25 @@ pub mod close {
     pub const OUTDATED: u16 = 4000;
 }
 
+/// The most addresses a probe may say are its own in its hello.
+pub const MAX_PROBE_ADDRESSES: usize = 8;
+
 /// Sent by a probe.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum ProbeMessage {
     /// Must be the first message on a connection.
-    Hello { protocol: u32, version: String },
+    Hello {
+        protocol: u32,
+        version: String,
+        /// Addresses of the probe's machine that the API cannot see: it
+        /// knows the one the probe connects from. Whoever runs the probe
+        /// names them, at most [`MAX_PROBE_ADDRESSES`], for a machine whose
+        /// public address is held by a router in front of it, or that has
+        /// one of the other family. The probe is not asked to measure them.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        addresses: Vec<IpAddr>,
+    },
     /// The final state of a test the API asked for.
     #[serde(rename_all = "camelCase")]
     Report {
@@ -96,12 +110,34 @@ mod tests {
         let hello = ProbeMessage::Hello {
             protocol: PROTOCOL_VERSION,
             version: "0.1.0".into(),
+            addresses: Vec::new(),
         };
 
         assert_eq!(
             serde_json::to_value(&hello).unwrap(),
             json!({ "type": "hello", "protocol": 1, "version": "0.1.0" })
         );
+    }
+
+    #[test]
+    fn hello_names_the_addresses_a_probe_says_are_its_own() {
+        let hello = ProbeMessage::Hello {
+            protocol: PROTOCOL_VERSION,
+            version: "0.2.5".into(),
+            addresses: vec!["203.0.113.7".parse().unwrap()],
+        };
+        let json = json!({
+            "type": "hello", "protocol": 1, "version": "0.2.5", "addresses": ["203.0.113.7"]
+        });
+        assert_eq!(serde_json::to_value(&hello).unwrap(), json);
+        assert_eq!(serde_json::from_value::<ProbeMessage>(json).unwrap(), hello);
+
+        // A probe from before there were any says none.
+        let old = json!({ "type": "hello", "protocol": 1, "version": "0.2.4" });
+        let ProbeMessage::Hello { addresses, .. } = serde_json::from_value(old).unwrap() else {
+            panic!("a hello");
+        };
+        assert!(addresses.is_empty());
     }
 
     #[test]

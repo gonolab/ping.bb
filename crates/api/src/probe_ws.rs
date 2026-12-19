@@ -17,8 +17,8 @@ use pingbb_proto::blocklist::Blocklist;
 use pingbb_proto::measurement::ProbeInfo;
 use pingbb_proto::version::Version;
 use pingbb_proto::wire::{
-    self, ApiMessage, HEARTBEAT_INTERVAL, HEARTBEAT_TIMEOUT, MAX_PROBE_MESSAGE_BYTES,
-    PROTOCOL_VERSION, ProbeMessage,
+    self, ApiMessage, HEARTBEAT_INTERVAL, HEARTBEAT_TIMEOUT, MAX_PROBE_ADDRESSES,
+    MAX_PROBE_MESSAGE_BYTES, PROTOCOL_VERSION, ProbeMessage,
 };
 use tokio::sync::{mpsc, watch};
 use tokio::time::{Duration, Instant, MissedTickBehavior};
@@ -69,8 +69,8 @@ async fn serve_probe(mut socket: WebSocket, state: AppState, access: ProbeAccess
     // is not logged: its name says who it is.
     let from = public.map_or_else(|| "-".to_owned(), |address| address.to_string());
     let hello = tokio::time::timeout(HELLO_TIMEOUT, read_hello(&mut socket)).await;
-    let version = match hello {
-        Ok(Ok(version)) => version,
+    let (version, own_addresses) = match hello {
+        Ok(Ok(hello)) => hello,
         Ok(Err(reason)) => {
             warn!(reason, address = %from, "probe refused");
             return close(&mut socket, close_code::POLICY, reason).await;
@@ -133,6 +133,7 @@ async fn serve_probe(mut socket: WebSocket, state: AppState, access: ProbeAccess
             return close(&mut socket, wire::close::NO_ROOM, &reason.to_string()).await;
         }
     };
+    state.declare_addresses(&probe.id, &own_addresses);
     let name = probe.name.as_deref().unwrap_or("-");
     // The address of a probe without a token is logged because it is the
     // only handle on it: what a ban of a misbehaving probe has to name.
@@ -179,8 +180,9 @@ async fn serve_probe(mut socket: WebSocket, state: AppState, access: ProbeAccess
 }
 
 /// Waits for the hello that must open every connection and returns the
-/// probe's version, or why the probe is refused.
-async fn read_hello(socket: &mut WebSocket) -> Result<String, &'static str> {
+/// probe's version and the addresses it says are its own, or why the probe
+/// is refused.
+async fn read_hello(socket: &mut WebSocket) -> Result<(String, Vec<IpAddr>), &'static str> {
     loop {
         let text = match socket.recv().await {
             Some(Ok(Message::Text(text))) => text,
@@ -188,14 +190,20 @@ async fn read_hello(socket: &mut WebSocket) -> Result<String, &'static str> {
             _ => return Err("the connection closed before a hello"),
         };
         return match serde_json::from_str(text.as_str()) {
-            Ok(ProbeMessage::Hello { protocol, version }) => {
+            Ok(ProbeMessage::Hello {
+                protocol,
+                version,
+                addresses,
+            }) => {
                 let printable = version.chars().all(|c| c.is_ascii_graphic());
                 if protocol != PROTOCOL_VERSION {
                     Err("unsupported protocol version")
                 } else if version.is_empty() || version.len() > MAX_VERSION_LEN || !printable {
                     Err("invalid probe version")
+                } else if addresses.len() > MAX_PROBE_ADDRESSES {
+                    Err("too many addresses of the probe's own")
                 } else {
-                    Ok(version)
+                    Ok((version, addresses))
                 }
             }
             _ => Err("the first message must be a hello"),
