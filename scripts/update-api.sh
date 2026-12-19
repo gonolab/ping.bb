@@ -15,7 +15,9 @@
 #   came from an earlier release, where the new release changed them
 #
 # then restarts the API and waits for it to answer. If it does not, the old
-# files are put back and the old API is started again.
+# files are put back and the old API is started again. They are put back as
+# well if a file cannot be replaced, or if the update is interrupted, so
+# that what is installed is one release or the other and never some of each.
 #
 # Only what is installed is replaced: a machine without the backup timer does
 # not get one. Drop-ins, /etc/pingbb and the database are not touched. The
@@ -107,7 +109,10 @@ name="pingbb-linux-$arch"
 # --- The release ------------------------------------------------------------
 
 work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+# Set to keep that directory: it then holds the only copy of a file that
+# could not be put back.
+keep_work=false
+trap '$keep_work || rm -rf "$work"' EXIT
 
 download() {
     if command -v curl >/dev/null 2>&1; then
@@ -202,20 +207,69 @@ fi
 
 # --- Installing -------------------------------------------------------------
 
-# What is replaced is kept until the new API has answered.
+# What is replaced is kept until the new API has answered: a copy of every
+# file is made before the first one is touched.
 kept="$work/kept"
 mkdir "$kept"
 number=0
-while IFS='	' read -r source target mode; do
+while IFS='	' read -r _ target _; do
     number=$((number + 1))
-    cp -p "$target" "$kept/$number"
+    cp -p "$target" "$kept/$number" ||
+        fail "cannot keep a copy of ${target#"$root"}: nothing was installed"
+done <"$plan"
+
+# How many files of the plan were replaced, the one that is being replaced
+# included, and whether systemd has been told of them: what there is to undo.
+installed=0
+reloaded=false
+
+# Puts the files that were replaced back as they were.
+put_back_files() {
+    number=0
+    while IFS='	' read -r _ target _; do
+        number=$((number + 1))
+        [ "$number" -le "$installed" ] || break
+        rm -f "$target.new"
+        # The one that was being replaced may be as it was.
+        if cmp -s "$kept/$number" "$target"; then
+            continue
+        fi
+        if ! { cp -p "$kept/$number" "$target.new" && mv -f "$target.new" "$target"; }; then
+            keep_work=true
+            echo "update-api: cannot put back ${target#"$root"}: what it was is kept as $kept/$number" >&2
+        fi
+    done <"$plan"
+    installed=0
+}
+
+# For an update that is cut off, by a closed terminal for one: the machine
+# is left with what it had.
+interrupted() {
+    trap '' HUP INT TERM
+    echo "update-api: interrupted: putting back what was installed" >&2
+    put_back_files
+    if $reloaded; then
+        systemctl daemon-reload
+        systemctl restart pingbb-api.service || true
+    fi
+    exit 1
+}
+trap interrupted HUP INT TERM
+
+while IFS='	' read -r source target mode; do
     # Moved into place, so that a program that is running keeps the file it
     # started from until it is restarted.
-    install -m "$mode" "$source" "$target.new"
-    mv -f "$target.new" "$target"
+    installed=$((installed + 1))
+    if ! { install -m "$mode" "$source" "$target.new" && mv -f "$target.new" "$target"; }; then
+        failed=${target#"$root"}
+        # Nothing was restarted yet, so the old API has run all along.
+        put_back_files
+        fail "cannot install $failed: what was replaced before it was put back"
+    fi
 done <"$plan"
 
 if staged; then
+    trap - HUP INT TERM
     echo "Installed into $root; systemd was left alone."
     exit 0
 fi
@@ -245,16 +299,12 @@ answers() {
 }
 
 put_back() {
-    number=0
-    while IFS='	' read -r _ target _; do
-        number=$((number + 1))
-        cp -p "$kept/$number" "$target.new"
-        mv -f "$target.new" "$target"
-    done <"$plan"
+    put_back_files
     systemctl daemon-reload
     systemctl restart pingbb-api.service || true
 }
 
+reloaded=true
 systemctl daemon-reload
 if ! systemctl restart pingbb-api.service || ! answers; then
     echo "The new API does not answer. Its last lines:" >&2
@@ -267,6 +317,8 @@ if ! systemctl restart pingbb-api.service || ! answers; then
     fi
     fail "$new_version did not start, and $old_version, put back, does not answer either"
 fi
+# From here on the update stands.
+trap - HUP INT TERM
 
 # A timer whose unit changed goes by the old one until it is started again.
 for timer in pingbb-backup.timer pingbb-geoip-update.timer; do
