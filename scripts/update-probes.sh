@@ -17,6 +17,13 @@
 # The first machine is updated alone: if that fails, the others are left as
 # they are. The rest follow several at a time. A probe keeps its token and
 # the address of its API, and is away for a few seconds while it restarts.
+# Without --version the latest release is looked up once, here, and every
+# machine is given that one: a release published halfway through does not
+# leave the machines on two versions.
+#
+# What a machine answers is shown in plain ASCII, whatever it sent: a
+# machine that somebody else got into does not get to write to this
+# terminal in its own colors, or to move what is already on it.
 #
 # SSH has to get in without asking: with a key the agent holds, or one named
 # with --identity. Each machine is logged in to as the user the line names,
@@ -138,6 +145,14 @@ while IFS= read -r line || [ -n "$line" ]; do
 done <"$hosts"
 [ "$count" -gt 0 ] || fail "$hosts names no machine"
 
+# What a machine sent, as it is safe to show: every byte that is not a
+# printable ASCII character, a tab or the end of a line becomes a question
+# mark. That takes the escape sequences a terminal obeys, in all their
+# encodings, and the letters of other alphabets with them.
+plain() {
+    LC_ALL=C tr -c '\11\12\40-\176' '?'
+}
+
 # Runs a command on a machine. What it reads is this function's input.
 on() {
     destination=$1
@@ -157,7 +172,7 @@ each() {
     running=0
     while read -r number destination port offline; do
         grep -q -x "$number" "$2" || continue
-        "$1" "$number" "$destination" "$port" "$offline" >"$work/$number.$1" 2>&1 </dev/null &
+        "$1" "$number" "$destination" "$port" "$offline" 2>&1 </dev/null | plain >"$work/$number.$1" &
         running=$((running + 1))
         if [ "$running" -ge "$jobs" ]; then
             wait
@@ -258,6 +273,35 @@ list_probes() {
         wget --quiet --timeout 20 --output-document "$2" "$1"
     fi
 }
+
+# The latest release is named by where its page leads to. Asked once, so
+# that every machine installs the same one.
+latest_release() {
+    page="https://github.com/$REPOSITORY/releases/latest"
+    if command -v curl >/dev/null 2>&1; then
+        leads_to=$(curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
+            --max-time 30 --output /dev/null --write-out '%{url_effective}' "$page") || return 1
+    elif command -v wget >/dev/null 2>&1; then
+        leads_to=$(wget --quiet --https-only --server-response --spider "$page" 2>&1 |
+            sed -n 's/^ *[Ll]ocation: *//p' | tail -n 1 | tr -d '\r') || return 1
+    else
+        fail "curl or wget is needed to look up the latest release"
+    fi
+    case "$leads_to" in
+        */releases/tag/?*) printf '%s' "${leads_to##*/}" ;;
+        *) return 1 ;;
+    esac
+}
+
+if [ "$version" = latest ]; then
+    version=$(latest_release) ||
+        fail "cannot find out which release is the latest: name one with --version"
+    case "$version" in
+        *[!A-Za-z0-9._-]*) fail "'$version' is not the name of a release: name one with --version" ;;
+    esac
+    base="https://github.com/$REPOSITORY/releases/download/$version"
+    echo "The latest release is $version."
+fi
 
 # A machine gets a directory: the installer, and for one that is offline the
 # release for its architecture, checked here as the installer would check it
@@ -379,7 +423,8 @@ if [ -n "$api" ]; then
     sleep 5
     if list_probes "$api/v1/probes" "$work/probes"; then
         echo "The probes $api lists, by version:"
-        grep -o '"version":"[^"]*"' "$work/probes" | cut -d '"' -f 4 | sort | uniq -c | sed 's/^/  /'
+        # A probe names its own version, so that is not trusted either.
+        plain <"$work/probes" | grep -o '"version":"[^"]*"' | cut -d '"' -f 4 | sort | uniq -c | sed 's/^/  /'
     else
         echo "Could not ask $api for its probes."
     fi

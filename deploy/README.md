@@ -478,8 +478,10 @@ scripts/update-probes.sh --api https://api.example.com probes.txt
 
 It asks every machine what it runs, updates the first one alone and stops
 there if that fails, then updates the rest several at a time, and with
-`--api` ends by counting the probes the API lists by version. The file is
-yours to keep, and not in the repository: it says where your probes are.
+`--api` ends by counting the probes the API lists by version. Without
+`--version` it looks up the latest release once and gives every machine
+that one. The file is yours to keep, and not in the repository: it says
+where your probes are.
 
 By hand, download the new release, check it as under "The binaries",
 install the new binaries over the old ones and restart:
