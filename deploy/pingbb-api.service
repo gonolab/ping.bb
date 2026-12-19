@@ -48,8 +48,20 @@ RestartSec=5
 # repeat.
 RestartPreventExitStatus=2
 
+# Every probe and every caller that is connected takes a file descriptor,
+# and the 1024 that a service gets otherwise are fewer than the probes one
+# API can have.
+LimitNOFILE=65536
+# What the API may take of the machine it shares, should a mistake in it, or
+# somebody who looks for one, make it grow: it is stopped and started again
+# before the machine runs out. It uses a few hundred megabytes with the
+# databases of addresses loaded, and some twenty threads at most.
+MemoryMax=2G
+TasksMax=1024
+
 # The API needs the network, its configuration and its database, and nothing
-# else of the machine.
+# else of the machine. "Tighter limits on the network" in deploy/README.md
+# has what can be added once the machine's resolver is known.
 NoNewPrivileges=yes
 CapabilityBoundingSet=
 ProtectSystem=strict

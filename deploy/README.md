@@ -500,6 +500,64 @@ Stopping the API fails the tests that are running at that moment; finished
 measurements and used allowances are kept (see "Storage" in the README).
 Probes reconnect by themselves.
 
+## Tighter limits on the network
+
+The units bound what the services take of the machine: memory, threads and
+open files. What they may reach on the network is left open, because the
+answer depends on one thing the units cannot know: where the machine's
+resolver is. Look it up, then add what follows.
+
+```bash
+grep nameserver /etc/resolv.conf
+```
+
+**The probe** refuses private and reserved targets by itself. systemd can
+put a second fence behind that, which holds even if the probe were to get
+a target wrong: the private networks next to it, and the address where
+cloud providers serve a machine's credentials, are then out of its reach
+altogether.
+
+```ini
+# systemctl edit pingbb-probe
+[Service]
+IPAddressDeny=10.0.0.0/8 100.64.0.0/10 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16 fc00::/7 fe80::/10
+# The resolver, if it is in one of those ranges; leave the line out if not.
+IPAddressAllow=10.0.0.2
+```
+
+Two things come with it. A resolver in one of those ranges that is not
+allowed leaves the probe unable to look up anything, the API's name
+included: it logs that and stays disconnected. And the routers of a
+private network between the probe and the internet are no longer heard:
+in a path they show as hops that did not answer, where they showed as
+hops with no address before.
+
+**The API** listens on this machine, for nginx, and connects to nothing
+but the resolver: it looks up the names that are to be measured by probes
+without a token. It can be held to exactly that.
+
+```ini
+# systemctl edit pingbb-api
+[Service]
+IPAddressDeny=any
+IPAddressAllow=localhost
+# The resolver, if it is not on this machine; leave the line out if it is.
+IPAddressAllow=192.0.2.53
+```
+
+Without its resolver the API still runs, and that is easy to miss: names
+are then measured by the probes with a token only. Ask for a measurement
+of a name and see that a public probe takes part. Do not add this to an
+API that is reached directly, without a proxy on the same machine.
+
+Both take a systemd that runs on the unified control group hierarchy,
+which every current distribution does; an older one ignores the lines and
+says so in the journal.
+
+```bash
+systemctl daemon-reload && systemctl restart pingbb-api pingbb-probe
+```
+
 ## Backup
 
 Everything worth keeping is `/etc/pingbb` and the database.

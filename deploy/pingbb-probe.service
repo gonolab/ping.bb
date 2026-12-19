@@ -38,8 +38,17 @@ RestartSec=5
 # repeat.
 RestartPreventExitStatus=2
 
+# A probe runs eight tests at a time and keeps nothing of them. It uses a
+# few megabytes, one thread and some dozens of file descriptors, so these
+# are far from what it needs, and near enough to keep a mistake in it from
+# taking the machine along: past them it is stopped and started again.
+LimitNOFILE=4096
+MemoryMax=256M
+TasksMax=256
+
 # Traceroute and MTR need a raw socket on Linux. This is the one privilege
-# the probe has.
+# the probe has. "Tighter limits on the network" in deploy/README.md has a
+# second fence around the private networks next to the probe.
 AmbientCapabilities=CAP_NET_RAW
 CapabilityBoundingSet=CAP_NET_RAW
 
