@@ -268,6 +268,9 @@ pub struct DnsResult {
     /// In a trace, the server that gave the last answer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolver: Option<IpAddr>,
+    /// How the answer came. A query over UDP is asked again over TCP when
+    /// the answer did not fit a datagram, so this can say `tcp` where the
+    /// request said `udp`.
     pub protocol: DnsProtocol,
     /// From sending the query to having the whole answer. Over TCP this
     /// includes opening the connection. In a trace, the time of the last

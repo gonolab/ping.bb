@@ -130,7 +130,18 @@ async fn ask(
         Recursion::Desired,
         options.dnssec,
     );
-    let (response, rtt) = exchange(&query, server, options.protocol, timeout).await?;
+    let mut protocol = options.protocol;
+    let (mut response, mut rtt) = exchange(&query, server, protocol, timeout).await?;
+    // An answer that did not fit a datagram comes back cut off, often with
+    // no record at all, and says so. The whole of it is asked for over TCP,
+    // as a resolver would. If that fails, what came over UDP is still an
+    // answer, and its flag tells that there was more.
+    if response.metadata.truncation
+        && protocol == DnsProtocol::Udp
+        && let Ok((whole, took)) = exchange(&query, server, DnsProtocol::Tcp, timeout).await
+    {
+        (response, rtt, protocol) = (whole, took, DnsProtocol::Tcp);
+    }
 
     // Neither the system resolver's address nor what it knows about the
     // probe's own network leaves the probe.
@@ -145,7 +156,7 @@ async fn ask(
         query_name: name.to_string(),
         query_type: options.query_type,
         resolver: (!private).then_some(server.ip()),
-        protocol: options.protocol,
+        protocol,
         rtt_ms: millis(rtt),
         rcode: rcode_name(&response),
         flags: flags(&response),
@@ -1010,6 +1021,91 @@ nameserver not-an-address
         assert_eq!(result.answers.len(), 1);
         assert_eq!(result.answers[0].value, "1.1.1.1");
         assert!(result.authority.is_empty());
+    }
+
+    /// A resolver whose answers do not fit a datagram: over UDP it sends
+    /// them cut off, with no record left, and over TCP whole if `over_tcp`.
+    async fn resolver_of_long_answers(over_tcp: bool) -> SocketAddr {
+        // The same port number for both, as a resolver has it.
+        let (udp, tcp) = loop {
+            let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            if let Ok(udp) = UdpSocket::bind(tcp.local_addr().unwrap()).await {
+                break (udp, tcp);
+            }
+        };
+        let address = tcp.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buffer = [0u8; 2048];
+            loop {
+                let (len, client) = udp.recv_from(&mut buffer).await.unwrap();
+                let query = Message::from_vec(&buffer[..len]).unwrap();
+                let mut response = response_to(&query, Vec::new());
+                response.metadata.truncation = true;
+                udp.send_to(&response.to_vec().unwrap(), client)
+                    .await
+                    .unwrap();
+            }
+        });
+        if !over_tcp {
+            // Nothing listens there any more: connections are refused.
+            drop(tcp);
+            return address;
+        }
+        tokio::spawn(async move {
+            loop {
+                let (mut stream, _client) = tcp.accept().await.unwrap();
+                let len = usize::from(stream.read_u16().await.unwrap());
+                let mut buffer = vec![0u8; len];
+                stream.read_exact(&mut buffer).await.unwrap();
+                let query = Message::from_vec(&buffer).unwrap();
+                let answers = (1..=40).map(|last| a_record("ping.bb.", [192, 0, 2, last]));
+                let packet = response_to(&query, answers.collect()).to_vec().unwrap();
+                stream.write_u16(packet.len() as u16).await.unwrap();
+                stream.write_all(&packet).await.unwrap();
+            }
+        });
+        address
+    }
+
+    #[tokio::test]
+    async fn an_answer_too_long_for_a_datagram_is_asked_for_again_over_tcp() {
+        let server = resolver_of_long_answers(true).await;
+        let options = options("ping.bb", QueryType::A);
+        assert_eq!(options.protocol, DnsProtocol::Udp);
+
+        let result = ask(
+            &options,
+            name("ping.bb."),
+            server,
+            Resolver::Named,
+            TargetPolicy::PublicOnly,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(result.protocol, DnsProtocol::Tcp);
+        assert!(!result.flags.truncated);
+        assert_eq!(result.answers.len(), 40);
+    }
+
+    #[tokio::test]
+    async fn a_cut_off_answer_is_kept_when_tcp_gives_nothing_better() {
+        let server = resolver_of_long_answers(false).await;
+
+        let result = ask(
+            &options("ping.bb", QueryType::A),
+            name("ping.bb."),
+            server,
+            Resolver::Named,
+            TargetPolicy::PublicOnly,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(result.protocol, DnsProtocol::Udp);
+        assert!(result.flags.truncated);
+        assert_eq!(result.rcode, "NOERROR");
+        assert!(result.answers.is_empty());
     }
 
     #[tokio::test]

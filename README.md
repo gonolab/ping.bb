@@ -86,8 +86,10 @@ When the target does not answer, the hops end three silent ones after the
 last that did.
 
 For a DNS `PTR` query the target may be an IP address, which is turned into
-its reverse-lookup name. A DNS query is sent once; a truncated UDP answer is
-reported as such rather than retried over TCP. A resolver that is named can
+its reverse-lookup name. A DNS query is sent once, with one exception: an
+answer that did not fit a UDP datagram is asked for again over TCP, and the
+result's `protocol` says `tcp` then. If the resolver does not take TCP, the
+result is the cut-off answer, with `flags.truncated`. A resolver that is named can
 be asked on another `port` than 53, though not on the ports of other
 well-known services. With `dnssec` the query asks for the DNSSEC records
 that go with the answer: the signatures over it (`RRSIG`), or the proof that
@@ -111,7 +113,7 @@ broken or slow.
   seconds.
 - A server that does not answer is passed over for another of its zone, up
   to three times. An answer that does not fit a datagram is asked for again
-  over TCP, here only.
+  over TCP, as outside a trace.
 - When a zone's servers are named in another zone, their addresses are not
   part of the referral, and the probe's own resolver is asked for those of
   up to four of them.
