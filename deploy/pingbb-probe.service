@@ -26,7 +26,10 @@ Environment=PINGBB_API=
 # addresses" in deploy/README.md):
 #
 #     [Service]
-#     Environment=PINGBB_PROBE_OPTIONS=--own-address 203.0.113.7
+#     Environment="PINGBB_PROBE_OPTIONS=--own-address 203.0.113.7"
+#
+# In quotes, the whole of it: systemd takes a space outside of them for the
+# end of the variable, and the probe is then started with half an option.
 Environment=PINGBB_PROBE_OPTIONS=
 
 # The probe keeps nothing on disk, so it runs as a user that exists only

@@ -546,14 +546,18 @@ the probe, with every other public address of the machine:
 ```ini
 # systemctl edit pingbb-probe
 [Service]
-Environment=PINGBB_PROBE_OPTIONS=--own-address 203.0.113.7
+Environment="PINGBB_PROBE_OPTIONS=--own-address 203.0.113.7"
 ```
 
 ```bash
 systemctl daemon-reload && systemctl restart pingbb-probe
 ```
 
-The option may be given up to eight times. The probe tells the API these
+The quotes go around the whole of it: without them systemd ends the
+variable at the space, the probe is started with `--own-address` and no
+address, and stops with a complaint about that. Look at
+`journalctl -u pingbb-probe` after the restart. The option may be given up
+to eight times. The probe tells the API these
 addresses, which then asks other probes for them; nobody else is told.
 
 ## Tighter limits on the network
