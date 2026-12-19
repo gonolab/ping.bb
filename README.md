@@ -762,7 +762,8 @@ address is said to be.
   every five minutes; told that it is too old, once an hour.
 - Stopped with Ctrl-C or `SIGTERM`, the probe closes its connection first, so
   the API knows that it left and did not just lose its network.
-- The probe runs at most 8 tests at once and measures one address at most 30
+- The probe runs at most 8 tests at once, whichever connection to the API
+  they came over, and measures one address at most 30
   times a minute, whatever the API asks. The traffic leaves from the network
   of whoever hosts the probe, so these caps do not depend on the API.
 - The probe does not measure the addresses on the API's blocklist (see

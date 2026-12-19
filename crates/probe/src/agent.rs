@@ -14,7 +14,8 @@ use pingbb_proto::wire::{
     MAX_PROBE_MESSAGE_BYTES, PROBE_WS_PATH, PROTOCOL_VERSION, ProbeMessage, close,
 };
 use rustls::ClientConfig;
-use tokio::sync::{Semaphore, mpsc, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
+use tokio::task::JoinSet;
 use tokio::time::Instant;
 use tokio_tungstenite::Connector;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -30,7 +31,8 @@ use crate::throttle::Throttle;
 use crate::{dns, http, mtr, ping, traceroute};
 
 /// Tests beyond this many at once are refused rather than queued, so one
-/// probe's uplink is never saturated by measurements.
+/// probe's uplink is never saturated by measurements. They are counted for
+/// the probe and not for a connection; see [`AgentConfig::slots`].
 const MAX_CONCURRENT_TESTS: usize = 8;
 
 /// Tests per minute against one address, whatever the API asks for. A ping
@@ -73,6 +75,11 @@ pub struct AgentConfig {
     /// Kept across reconnects, so that dropping the connection does not
     /// reset the counts.
     admission: Arc<Admission>,
+    /// One for each test the probe may be running. Kept across reconnects
+    /// like the counts above: an API that keeps dropping the connection
+    /// and asking anew would otherwise get another eight tests each time,
+    /// on top of those still running.
+    slots: Arc<Semaphore>,
 }
 
 /// What a test needs besides its request. It is the same for every test of
@@ -156,6 +163,7 @@ impl AgentConfig {
             admission: Arc::new(Admission::new(Throttle::per_minute(
                 TESTS_PER_ADDRESS_PER_MINUTE,
             ))),
+            slots: Arc::new(Semaphore::new(MAX_CONCURRENT_TESTS)),
         })
     }
 }
@@ -322,7 +330,10 @@ async fn session(config: &AgentConfig, stop: &mut Stop) -> Result<Infallible, Se
 
     // Finished tests hand their report to this loop, the only writer.
     let (reports, mut finished) = mpsc::channel(MAX_CONCURRENT_TESTS);
-    let slots = Arc::new(Semaphore::new(MAX_CONCURRENT_TESTS));
+    // The tests of this session. They are stopped when it ends, which is
+    // what dropping the set does: the API has written them off by then, so
+    // all they would still do is send packets nobody waits for.
+    let mut tests = JoinSet::new();
     let mut watchdog = tokio::time::interval(HEARTBEAT_INTERVAL);
     let mut last_seen = Instant::now();
 
@@ -334,7 +345,12 @@ async fn session(config: &AgentConfig, stop: &mut Stop) -> Result<Infallible, Se
                 match message {
                     Message::Text(text) => match serde_json::from_str(text.as_str()) {
                         Ok(ApiMessage::Measure { measurement_id, request }) => {
-                            spawn_test(measurement_id, request, context.clone(), &slots, &reports);
+                            // Makes room in the set; a test's outcome
+                            // travels through `reports`.
+                            while tests.try_join_next().is_some() {}
+                            let slot = Arc::clone(&config.slots).try_acquire_owned().ok();
+                            let test = run_and_report(measurement_id, request, context.clone(), slot, reports.clone());
+                            tests.spawn(test);
                         }
                         Ok(ApiMessage::About { url }) => {
                             context.user_agent = http::user_agent(Some(&url)).into();
@@ -407,30 +423,25 @@ async fn session(config: &AgentConfig, stop: &mut Stop) -> Result<Infallible, Se
     }
 }
 
-/// Runs a test in the background and queues its report.
-fn spawn_test(
+/// Runs a test, if there is a `slot` for it, and queues its report.
+async fn run_and_report(
     measurement_id: String,
     request: MeasurementRequest,
     context: TestContext,
-    slots: &Arc<Semaphore>,
-    reports: &mpsc::Sender<ProbeMessage>,
+    slot: Option<OwnedSemaphorePermit>,
+    reports: mpsc::Sender<ProbeMessage>,
 ) {
-    let slot = Arc::clone(slots).try_acquire_owned();
-    let reports = reports.clone();
-    tokio::spawn(async move {
-        let state = match slot {
-            // The slot is held until the test is over.
-            Ok(_slot) => run_test(&request, &context).await,
-            Err(_) => TestState::Failed {
-                error: "the probe is busy".to_owned(),
-            },
-        };
-        // Fails only if the session ended meanwhile, and then the API has
-        // already written this test off.
-        if let Some(report) = report(measurement_id, state) {
-            let _ = reports.send(report).await;
-        }
-    });
+    let state = match slot {
+        // The slot is held until the test is over, or stopped.
+        Some(_slot) => run_test(&request, &context).await,
+        None => TestState::Failed {
+            error: "the probe is busy".to_owned(),
+        },
+    };
+    // Fails only if the session is ending.
+    if let Some(report) = report(measurement_id, state) {
+        let _ = reports.send(report).await;
+    }
 }
 
 /// What is said instead of a result that cannot be sent.
@@ -1301,6 +1312,81 @@ mod tests {
                 .admit("192.0.2.1".parse().unwrap())
                 .is_err()
         );
+    }
+
+    /// Plays an API on `listener` for one session: takes the hello, asks
+    /// for an HTTP measurement of `target`, and hands over the socket.
+    async fn ask_for(
+        listener: &TcpListener,
+        target: SocketAddr,
+    ) -> tokio_tungstenite::WebSocketStream<tokio::net::TcpStream> {
+        let (tcp, _peer) = listener.accept().await.unwrap();
+        let mut socket = tokio_tungstenite::accept_async(tcp).await.unwrap();
+        assert_eq!(next_json(&mut socket).await["type"], "hello");
+        let measure = json!({
+            "type": "measure",
+            "measurementId": "m1",
+            "request": {
+                "type": "http", "target": "127.0.0.1", "port": target.port(), "timeoutMs": 10_000,
+            },
+        });
+        socket
+            .send(Message::text(measure.to_string()))
+            .await
+            .unwrap();
+        socket
+    }
+
+    #[tokio::test]
+    async fn the_tests_a_probe_runs_are_counted_across_its_sessions() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api = format!("ws://{}", listener.local_addr().unwrap());
+        let tls = tls::client_config(None).unwrap();
+        let config = AgentConfig::new(&api, None, false, tls, TargetPolicy::AllowPrivate).unwrap();
+        // A server that takes a connection and never answers the request.
+        let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = silent.local_addr().unwrap();
+
+        // Tests of earlier sessions hold every slot but one.
+        let held: Vec<_> = (1..MAX_CONCURRENT_TESTS)
+            .map(|_| Arc::clone(&config.slots).try_acquire_owned().unwrap())
+            .collect();
+
+        let server = async {
+            // The first test asked for takes the last slot.
+            let mut socket = ask_for(&listener, target).await;
+            let (_waiting, _peer) = silent.accept().await.unwrap();
+            assert_eq!(config.slots.available_permits(), 0);
+            // The next one finds the probe busy, in this session...
+            socket
+                .send(Message::text(
+                    json!({
+                        "type": "measure",
+                        "measurementId": "m2",
+                        "request": { "type": "http", "target": "127.0.0.1", "port": target.port() },
+                    })
+                    .to_string(),
+                ))
+                .await
+                .unwrap();
+            let report = next_json(&mut socket).await;
+            assert_eq!(report["measurementId"], "m2");
+            assert_eq!(report["state"]["error"], "the probe is busy");
+            // ...which the API then ends, with the first test still running.
+            drop(socket);
+        };
+        let (_, session) = tokio::time::timeout(Duration::from_secs(8), async {
+            tokio::join!(server, endless_session(&config))
+        })
+        .await
+        .expect("the session should end long before the test's timeout");
+        let Err(_end) = session;
+
+        // The test went with its session, and gave its slot back.
+        tokio::task::yield_now().await;
+        assert_eq!(config.slots.available_permits(), 1);
+        drop(held);
+        assert_eq!(config.slots.available_permits(), MAX_CONCURRENT_TESTS);
     }
 
     #[tokio::test]
