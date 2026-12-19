@@ -25,6 +25,10 @@ pub enum TargetError {
     NoAddress(String, &'static str),
     #[error("{0} is a private or reserved address")]
     NotPublic(IpAddr),
+    /// The address is not named: the probe's resolver may know names of
+    /// the network the probe sits in, and where they lead describes it.
+    #[error("{0} leads to a private or reserved address")]
+    NotPublicBehind(String),
     #[error("the target is an address of the probe itself")]
     Own,
 }
@@ -65,7 +69,10 @@ pub async fn resolve(
 
     if policy == TargetPolicy::PublicOnly {
         if !is_public(address) {
-            return Err(TargetError::NotPublic(address));
+            return Err(match target.parse::<IpAddr>() {
+                Ok(_) => TargetError::NotPublic(address),
+                Err(_) => TargetError::NotPublicBehind(target.to_owned()),
+            });
         }
         // If the interfaces cannot be listed, the API still keeps the
         // address the probe connects from away from it.
@@ -282,6 +289,22 @@ mod tests {
 
         let allowed = resolve("127.0.0.1", None, TargetPolicy::AllowPrivate).await;
         assert!(allowed.is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_name_that_leads_to_a_private_address_is_refused_without_naming_it() {
+        let refused = resolve("localhost", None, TargetPolicy::PublicOnly)
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(refused, TargetError::NotPublicBehind(_)),
+            "{refused}"
+        );
+        assert_eq!(
+            refused.to_string(),
+            "localhost leads to a private or reserved address"
+        );
     }
 
     #[tokio::test]

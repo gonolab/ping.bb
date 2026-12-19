@@ -142,8 +142,14 @@ Results never describe the network a probe sits in:
   round-trip times stay.
 - A ping sent with a `ttl` of 1 reaches that same gateway and nothing
   else, so its result does not say who turned the packets back either.
-- The address of a probe's system resolver is never reported, and an answer
-  from it that contains a private address fails the measurement.
+- The address of a probe's system resolver is never reported. That
+  resolver may know the network the probe sits in, so it is not asked for
+  names that are not of the public internet (those ending in `.lan`,
+  `.local`, `.internal`, `.home.arpa` and the like), and an answer from
+  it fails the measurement if any record in it, of whatever type, belongs
+  to such a name or holds one, or holds a private address.
+- A target whose name leads to a private address is refused without saying
+  which address.
 - Reverse lookups of private addresses are refused.
 
 The probe's public address is not hidden from the target of a measurement,

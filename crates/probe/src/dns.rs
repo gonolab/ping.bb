@@ -43,8 +43,13 @@ pub enum DnsError {
     Timeout(u64),
     #[error("the resolver sent a malformed answer: {0}")]
     Malformed(String),
-    #[error("the answer contains a private address")]
+    #[error("the answer names a private address or a host that is not public")]
     PrivateAnswer,
+    #[error(
+        "{0} is not a name of the public internet, and the probe's own resolver is not asked \
+         for any other; name a resolver"
+    )]
+    PrivateName(String),
     #[error("none of the name servers of {0} has an address this probe may ask")]
     NoServers(String),
     #[error("the name servers of {0} did not answer: {1}")]
@@ -75,7 +80,14 @@ pub async fn measure(
             (address, Resolver::Named)
         }
         // The probe's own resolver is its host's to load: it is not counted.
-        None => (system_resolver()?, Resolver::System),
+        // It may know the names of the network the probe sits in, which
+        // are nobody else's to ask for.
+        None => {
+            if policy == TargetPolicy::PublicOnly && !is_public_name(&name) {
+                return Err(DnsError::PrivateName(name.to_string()).into());
+            }
+            (system_resolver()?, Resolver::System)
+        }
     };
     // Only a named resolver can have a port of its own.
     let server = SocketAddr::new(resolver, options.port.unwrap_or(DNS_PORT));
@@ -112,7 +124,7 @@ async fn ask(
     // Neither the system resolver's address nor what it knows about the
     // probe's own network leaves the probe.
     let private = whose == Resolver::System && policy == TargetPolicy::PublicOnly;
-    if private && has_private_address(&response) {
+    if private && reveals_private_network(&response) {
         return Err(DnsError::PrivateAnswer);
     }
 
@@ -374,15 +386,72 @@ pub(crate) fn record(record: &Record) -> DnsRecord {
     }
 }
 
-fn has_private_address(response: &Message) -> bool {
+/// The last labels of names that are only known inside a network: the ones
+/// set aside for that (RFC 6761, 6762, 8375 and 9476, and ICANN's
+/// `internal`), and the ones networks use regardless.
+const PRIVATE_SUFFIXES: [&str; 13] = [
+    "alt",
+    "corp",
+    "home",
+    "home.arpa",
+    "internal",
+    "intranet",
+    "invalid",
+    "lan",
+    "local",
+    "localdomain",
+    "localhost",
+    "private",
+    "test",
+];
+
+/// Whether `name` can be a name of the public internet: it does not end in
+/// one of [`PRIVATE_SUFFIXES`], and it is not the reverse name of a private
+/// address.
+fn is_public_name(name: &Name) -> bool {
+    let text = name.to_ascii().to_ascii_lowercase();
+    let text = text.trim_end_matches('.');
+    let private_suffix = PRIVATE_SUFFIXES.iter().any(|suffix| {
+        text.strip_suffix(suffix)
+            .is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
+    });
+    let private_reverse = name
+        .parse_arpa_name()
+        .is_ok_and(|network| !target::is_public(network.network()));
+    !private_suffix && !private_reverse
+}
+
+/// Whether a response from the probe's own resolver says something about
+/// the network the probe sits in: whether any record in it, of whatever
+/// type, belongs to a name that is not public, or holds such a name or a
+/// private address.
+///
+/// The record's data is gone through as the text it is reported as, word
+/// by word, and not type by type: a name can stand in a `CNAME`, an `MX`,
+/// an `SRV`, a `PTR` and a dozen more, an address in an `A`, in the hints
+/// of an `HTTPS` record or in a `TXT`, and a type added later would be
+/// forgotten here.
+fn reveals_private_network(response: &Message) -> bool {
     response
         .answers
         .iter()
         .chain(&response.authorities)
-        .any(|record| match &record.data {
-            RData::A(address) => !target::is_public(IpAddr::V4(address.0)),
-            RData::AAAA(address) => !target::is_public(IpAddr::V6(address.0)),
-            _ => false,
+        .any(|record| !is_public_name(&record.name) || names_private(&record.data.to_string()))
+}
+
+/// Whether a word of a record's data, as text, is a private address or the
+/// name of a host that is not public. Names in a record's data end in a
+/// dot, and a host has a name of its own before the suffix: `localhost.`
+/// as the server of a zone, which sloppy public zones have, names nobody.
+fn names_private(data: &str) -> bool {
+    data.split(|c: char| c.is_whitespace() || matches!(c, '"' | ',' | '=' | '/'))
+        .any(|word| {
+            if let Ok(address) = word.parse::<IpAddr>() {
+                return !target::is_public(address);
+            }
+            word.ends_with('.')
+                && word.trim_end_matches('.').contains('.')
+                && Name::from_ascii(word).is_ok_and(|name| !is_public_name(&name))
         })
 }
 
@@ -568,9 +637,144 @@ nameserver not-an-address
             )],
         );
 
-        assert!(!has_private_address(&public));
-        assert!(has_private_address(&private));
-        assert!(has_private_address(&private_v6));
+        assert!(!reveals_private_network(&public));
+        assert!(reveals_private_network(&private));
+        assert!(reveals_private_network(&private_v6));
+    }
+
+    #[tokio::test]
+    async fn the_probes_own_resolver_is_not_asked_for_a_name_that_is_not_public() {
+        let admission = Admission::unrestricted();
+        for (target, query_type) in [
+            ("nas.lan", QueryType::Txt),
+            ("_ldap._tcp.dc1.corp", QueryType::Srv),
+            ("printer.local", QueryType::A),
+        ] {
+            let refused = measure(
+                &options(target, query_type),
+                TargetPolicy::PublicOnly,
+                &admission,
+            )
+            .await
+            .unwrap_err();
+
+            assert!(
+                matches!(refused, MeasureError::Dns(DnsError::PrivateName(_))),
+                "{target}: {refused}"
+            );
+        }
+        let message = DnsError::PrivateName("nas.lan.".to_owned()).to_string();
+        assert_eq!(
+            message,
+            "nas.lan. is not a name of the public internet, and the probe's own resolver is \
+             not asked for any other; name a resolver"
+        );
+    }
+
+    #[test]
+    fn a_name_of_a_private_network_is_told_from_a_public_one() {
+        for public in [
+            "ping.bb.",
+            "com.",
+            ".",
+            "www.example.co.uk.",
+            "_dmarc.ping.bb.",
+            // Only the end of a name counts.
+            "local.example.com.",
+            "lan.net.",
+            "mylocal.",
+            "1.1.1.1.in-addr.arpa.",
+            "arpa.",
+        ] {
+            assert!(is_public_name(&name(public)), "{public}");
+        }
+        for private in [
+            "nas.lan.",
+            "LAN.",
+            "printer.local.",
+            "db01.corp.",
+            "host.Internal.",
+            "router.home.arpa.",
+            "home.arpa.",
+            "localhost.",
+            "wpad.localdomain.",
+            "5.1.168.192.in-addr.arpa.",
+            "168.192.in-addr.arpa.",
+        ] {
+            assert!(!is_public_name(&name(private)), "{private}");
+        }
+    }
+
+    #[test]
+    fn a_record_of_any_type_can_give_a_private_network_away() {
+        use hickory_proto::rr::rdata::{MX, SRV, TXT};
+
+        let query = build_query(
+            name("corp.example.com."),
+            QueryType::A,
+            Recursion::Desired,
+            false,
+        );
+        let with = |owner: &str, data: RData| {
+            response_to(&query, vec![Record::from_rdata(name(owner), 300, data)])
+        };
+        let cname = |target: &str| RData::CNAME(CNAME(name(target)));
+        let txt = |text: &str| RData::TXT(TXT::try_from(text.to_owned()).unwrap());
+
+        // Names inside a record, whatever the record is.
+        for private in [
+            with("www.example.com.", cname("web01.corp.")),
+            with(
+                "example.com.",
+                RData::MX(MX::new(10, name("mail.internal."))),
+            ),
+            with(
+                "_ldap._tcp.example.com.",
+                RData::SRV(SRV::new(0, 0, 389, name("dc1.example.lan."))),
+            ),
+            with("9.9.9.9.in-addr.arpa.", RData::PTR(PTR(name("nas.local.")))),
+            // The name the record belongs to.
+            with("nas.lan.", txt("the one in the cellar")),
+            // An address where no address record is.
+            with("example.com.", txt("192.168.1.5")),
+            with("example.com.", txt("see 10.0.0.1, or fd00::5")),
+        ] {
+            assert!(reveals_private_network(&private), "{private:?}");
+        }
+        // In the authority section as well.
+        let mut referral = response_to(&query, Vec::new());
+        let soa = SOA::new(name("dc1.corp."), name("admin.corp."), 1, 2, 3, 4, 5);
+        referral.add_authority(Record::from_rdata(
+            name("example.com."),
+            900,
+            RData::SOA(soa),
+        ));
+        assert!(reveals_private_network(&referral));
+
+        for public in [
+            with("www.example.com.", cname("example.com.")),
+            with(
+                "example.com.",
+                RData::MX(MX::new(10, name("mail.example.com."))),
+            ),
+            // A mail exchanger of "." says that there is none.
+            with("example.com.", RData::MX(MX::new(0, name(".")))),
+            with("example.com.", RData::MX(MX::new(0, name("localhost.")))),
+            with(
+                "example.com.",
+                txt("v=spf1 ip4:192.0.2.0/24 include:_spf.example.com -all"),
+            ),
+            with(
+                "example.com.",
+                txt("a sentence that ends in local. And goes on."),
+            ),
+            with(
+                "1.1.1.1.in-addr.arpa.",
+                RData::PTR(PTR(name("one.one.one.one."))),
+            ),
+        ] {
+            assert!(!reveals_private_network(&public), "{public:?}");
+        }
     }
 
     /// A UDP resolver that answers every query with what `answer` makes of it.
