@@ -142,6 +142,9 @@ pub(crate) struct Round {
     first_seq: u16,
     target: IpAddr,
     policy: TargetPolicy,
+    /// The networks of the probe's own addresses; see
+    /// [`target::own_networks`].
+    own: Vec<IpAddr>,
     sent_at: Vec<Instant>,
     outcomes: Vec<Option<HopProbe>>,
     /// For each packet, whether its answer showed the end of the path.
@@ -154,6 +157,7 @@ impl Round {
             first_seq,
             target,
             policy,
+            own: target::own_networks(),
             sent_at: Vec::new(),
             outcomes: Vec::new(),
             ends: Vec::new(),
@@ -209,7 +213,7 @@ impl Round {
         // Routers inside the probe's own network stay anonymous.
         let router = answer
             .source
-            .filter(|&address| target::is_visible(address, self.policy));
+            .filter(|&address| target::names_router(address, self.target, self.policy, &self.own));
 
         *outcome = Some(match answer.what {
             What::TimeExceeded => HopProbe::Reply {

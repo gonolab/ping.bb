@@ -15,9 +15,11 @@
 //!
 //! Two things it does not do. A probe that connects over IPv4 and traces a
 //! path over IPv6, or the other way round, has an address the API never
-//! saw: of that path only the first hop is taken out. And nothing hides a
-//! probe from the target of a measurement, which sees where the packets
-//! come from.
+//! saw: of that path the API takes out the first hop only. The probe takes
+//! out the routers around the public addresses of its own interfaces, in
+//! both families, which leaves the address a probe has behind a router in
+//! the family it does not connect with. And nothing hides a probe from the
+//! target of a measurement, which sees where the packets come from.
 
 use std::net::IpAddr;
 

@@ -235,11 +235,31 @@ pub fn ipv6_network(address: IpAddr, bits: u32) -> Option<IpAddr> {
     }
 }
 
+/// The network around an address whose routers would give most of the
+/// address away: the /24 of an IPv4 address, the /48 of an IPv6 address.
+/// Both the API and the probe keep such routers out of a probe's results,
+/// each for the addresses of the probe that it knows.
+pub fn network_of(address: IpAddr) -> IpAddr {
+    match address.to_canonical() {
+        IpAddr::V4(address) => IpAddr::V4((u32::from(address) & !0xff).into()),
+        IpAddr::V6(address) => IpAddr::V6((u128::from(address) & !((1 << 80) - 1)).into()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const KEY: &str = "someone";
+
+    #[test]
+    fn the_network_around_an_address_is_its_24_or_its_48() {
+        let network = |address: &str| network_of(address.parse().unwrap()).to_string();
+
+        assert_eq!(network("198.51.100.77"), "198.51.100.0");
+        assert_eq!(network("::ffff:198.51.100.77"), "198.51.100.0");
+        assert_eq!(network("2001:db8:12:3456::1"), "2001:db8:12::");
+    }
 
     #[test]
     fn an_ipv6_address_is_in_networks_of_any_size() {

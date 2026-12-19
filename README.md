@@ -150,6 +150,12 @@ Results never describe the network a probe sits in:
   they would give away most of the probe's address. The API takes them out
   before it stores a result, so this holds for every probe. The hop's
   round-trip times stay.
+- The API knows one address of a probe, of one family. A probe that
+  connects over IPv4 and traces a path over IPv6, or the other way round,
+  leaves out the routers around the public addresses of its own
+  interfaces itself. What stays open is the address a probe has only
+  behind a router, in the family it does not connect with: of such a path
+  the first hop is hidden and the rest is not.
 - A ping sent with a `ttl` of 1 reaches that same gateway and nothing
   else, so its result does not say who turned the packets back either.
 - The address of a probe's system resolver is never reported. That

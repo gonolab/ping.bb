@@ -45,6 +45,7 @@ async fn ping(
     socket.set_ttl(options.ttl)?;
 
     let id = random_identifier();
+    let own = target::own_networks();
     let payload: Vec<u8> = (0..options.payload_size).map(|i| i as u8).collect();
     let count = usize::from(options.packets);
     let timeout = Duration::from_millis(options.timeout_ms);
@@ -103,7 +104,7 @@ async fn ping(
                 // the probe, and those inside its own network stay anonymous.
                 let from = received
                     .source
-                    .filter(|&router| target::is_visible(router, policy));
+                    .filter(|&router| target::names_router(router, address, policy, &own));
                 outcomes[seq] = Some(match message.kind {
                     Kind::EchoReply => PacketOutcome::Reply {
                         rtt_ms: millis(now - sent),

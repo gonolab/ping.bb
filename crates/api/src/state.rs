@@ -278,10 +278,7 @@ struct NewProbe {
 /// routers are kept out of a probe's results: a /24 of IPv4 addresses, a /48
 /// of IPv6 addresses.
 pub(crate) fn network_of(address: IpAddr) -> IpAddr {
-    match address.to_canonical() {
-        IpAddr::V4(address) => IpAddr::V4((u32::from(address) & !0xff).into()),
-        IpAddr::V6(address) => IpAddr::V6((u128::from(address) & !((1 << 80) - 1)).into()),
-    }
+    pingbb_proto::rate::network_of(address)
 }
 
 /// The time of day, for what is written to storage. It moves with tokio's

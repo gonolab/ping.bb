@@ -5,6 +5,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::Duration;
 
 use pingbb_proto::ping::IpVersion;
+use pingbb_proto::rate::network_of;
 use tokio::net::lookup_host;
 
 use crate::socket;
@@ -108,6 +109,42 @@ fn is_one_of(address: IpAddr, own: &[IpAddr]) -> bool {
 /// in, for example the routers a traceroute passes first.
 pub fn is_visible(address: IpAddr, policy: TargetPolicy) -> bool {
     policy == TargetPolicy::AllowPrivate || is_public(address)
+}
+
+/// The networks this machine has public addresses in, as [`network_of`]
+/// cuts them.
+///
+/// A router in one of them shares the front of its address with the probe,
+/// so naming it says roughly where the probe is. The API takes such
+/// routers out of a result for the address a probe connects from, which is
+/// of one family: of a probe that connects over IPv4 and traces a path
+/// over IPv6, it knows no IPv6 address. The probe knows the addresses of
+/// its interfaces in both families, so it leaves those routers out itself.
+/// What it does not know is an address it only has behind a router.
+pub fn own_networks() -> Vec<IpAddr> {
+    let own = socket::interface_addresses().unwrap_or_default();
+    networks_of(&own)
+}
+
+fn networks_of(own: &[IpAddr]) -> Vec<IpAddr> {
+    let mut networks: Vec<IpAddr> = own
+        .iter()
+        .filter(|&&address| is_public(address))
+        .map(|&address| network_of(address))
+        .collect();
+    networks.sort_unstable();
+    networks.dedup();
+    networks
+}
+
+/// Whether a result may say that `router` answered on the way to `target`:
+/// [`is_visible`], and not within `own`, which is [`own_networks`]. The
+/// target itself is named by the result anyway.
+pub fn names_router(router: IpAddr, target: IpAddr, policy: TargetPolicy, own: &[IpAddr]) -> bool {
+    if policy == TargetPolicy::AllowPrivate || router.to_canonical() == target.to_canonical() {
+        return true;
+    }
+    is_public(router) && !own.contains(&network_of(router))
 }
 
 pub fn is_public(address: IpAddr) -> bool {
@@ -283,6 +320,43 @@ mod tests {
             TargetError::Own.to_string(),
             "the target is an address of the probe itself"
         );
+    }
+
+    #[test]
+    fn a_router_in_a_network_of_the_probes_own_is_not_named() {
+        // A machine with a private IPv4 address, behind a router, and a
+        // public IPv6 address of its own. (The documentation ranges are
+        // not public, so the addresses here are real ones.)
+        let own: Vec<IpAddr> = ["192.168.1.20", "fe80::1", "2606:4700:12:3456::20", "::1"]
+            .iter()
+            .map(|address| address.parse().unwrap())
+            .collect();
+        let own = networks_of(&own);
+        assert_eq!(own, ["2606:4700:12::".parse::<IpAddr>().unwrap()]);
+
+        let target: IpAddr = "2606:4700:4700::1111".parse().unwrap();
+        let named =
+            |router: &str, policy| names_router(router.parse().unwrap(), target, policy, &own);
+
+        // The provider's router in the probe's own /48, and one beyond it.
+        assert!(!named("2606:4700:12:ffff::1", TargetPolicy::PublicOnly));
+        assert!(named("2606:4700:13::1", TargetPolicy::PublicOnly));
+        assert!(named("1.1.1.1", TargetPolicy::PublicOnly));
+        // Private routers stay out as before.
+        assert!(!named("10.0.0.1", TargetPolicy::PublicOnly));
+        assert!(!named("fe80::1", TargetPolicy::PublicOnly));
+        // Local development sees everything.
+        assert!(named("2606:4700:12:ffff::1", TargetPolicy::AllowPrivate));
+        assert!(named("10.0.0.1", TargetPolicy::AllowPrivate));
+
+        // A target next to the probe is still named: it is in the result.
+        let neighbour: IpAddr = "2606:4700:12:1::9".parse().unwrap();
+        assert!(names_router(
+            neighbour,
+            neighbour,
+            TargetPolicy::PublicOnly,
+            &own
+        ));
     }
 
     #[tokio::test]
