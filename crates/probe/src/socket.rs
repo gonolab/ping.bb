@@ -40,21 +40,40 @@ pub struct Received {
 const DATAGRAM_SOCKETS_HIDE_ERRORS: bool = cfg!(any(target_os = "linux", target_os = "android"));
 
 impl IcmpSocket {
-    /// Opens an ICMP socket, preferring the unprivileged datagram kind and
-    /// falling back to a raw socket. Must be called inside a tokio runtime.
+    /// Opens an ICMP socket for a ping, of the kind that hears the most.
+    /// Must be called inside a tokio runtime.
+    ///
+    /// Where a datagram socket is handed the routers' errors too, that is
+    /// the unprivileged datagram kind, and a raw socket if there is none.
+    /// On Linux it is the other way round: a ping through a datagram
+    /// socket gets its replies and nothing else, so one whose packets are
+    /// turned back on the way, for a `ttl` that is too low to arrive or a
+    /// target that cannot be reached, would report nothing but timeouts.
+    /// A probe that may open a raw socket uses that, and the datagram kind
+    /// is what is left to one that may not.
     pub fn open(family: Family) -> io::Result<Self> {
-        match Self::open_kind(family, SocketKind::Datagram) {
+        let [first, second] = Self::kinds_for_a_ping();
+        match Self::open_kind(family, first) {
             Ok(socket) => Ok(socket),
-            Err(datagram_error) => Self::open_kind(family, SocketKind::Raw).map_err(|raw_error| {
+            Err(first_error) => Self::open_kind(family, second).map_err(|second_error| {
                 io::Error::new(
-                    raw_error.kind(),
+                    second_error.kind(),
                     format!(
-                        "cannot open an ICMP socket (datagram: {datagram_error}; raw: \
-                             {raw_error}). Run as root, grant CAP_NET_RAW, or on Linux include \
-                             this user's group in net.ipv4.ping_group_range"
+                        "cannot open an ICMP socket ({first:?}: {first_error}; {second:?}: \
+                         {second_error}). Run as root, grant CAP_NET_RAW, or on Linux include \
+                         this user's group in net.ipv4.ping_group_range"
                     ),
                 )
             }),
+        }
+    }
+
+    /// The kinds of socket a ping tries, in order.
+    fn kinds_for_a_ping() -> [SocketKind; 2] {
+        if DATAGRAM_SOCKETS_HIDE_ERRORS {
+            [SocketKind::Raw, SocketKind::Datagram]
+        } else {
+            [SocketKind::Datagram, SocketKind::Raw]
         }
     }
 
@@ -293,4 +312,30 @@ fn hop_limit(message: &libc::msghdr) -> Option<u8> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_ping_gets_the_socket_that_hears_what_routers_answer() {
+        // Whichever kinds this machine lets the tests open, the one a ping
+        // is given is the first of its order that opens.
+        let [first, second] = IcmpSocket::kinds_for_a_ping();
+        let first_opens = IcmpSocket::open_kind(Family::V4, first).is_ok();
+        let second_opens = IcmpSocket::open_kind(Family::V4, second).is_ok();
+
+        match IcmpSocket::open(Family::V4) {
+            Ok(socket) if first_opens => assert_eq!(socket.kind, first),
+            Ok(socket) => assert_eq!(socket.kind, second),
+            Err(_none) => assert!(!first_opens && !second_opens),
+        }
+
+        // Only on Linux does the datagram kind keep the errors to itself,
+        // and there it comes second.
+        let raw_first = cfg!(any(target_os = "linux", target_os = "android"));
+        assert_eq!(first == SocketKind::Raw, raw_first);
+        assert_ne!(first, second);
+    }
 }

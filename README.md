@@ -842,19 +842,23 @@ Run any of them with `--help` for all options.
 
 ### Permissions
 
-The probe first tries an unprivileged ICMP datagram socket and falls back to a
+A ping is sent through an unprivileged ICMP datagram socket or through a
 raw socket.
 
-- **macOS**: works without privileges.
-- **Linux**: either allow datagram ICMP sockets for the probe's group
-  (`sysctl net.ipv4.ping_group_range="0 2147483647"`), or grant the binary
-  `CAP_NET_RAW` (`setcap cap_net_raw+ep pingbb-probe`). The systemd unit in
-  [deploy/](deploy/README.md) grants it to the service instead.
+- **macOS**: works without privileges, through the datagram socket.
+- **Linux**: grant the binary `CAP_NET_RAW`
+  (`setcap cap_net_raw+ep pingbb-probe`), and the probe uses a raw socket;
+  the systemd unit in [deploy/](deploy/README.md) grants it to the service
+  instead. Without it, allow datagram ICMP sockets for the probe's group
+  (`sysctl net.ipv4.ping_group_range="0 2147483647"`), and a ping works in
+  part.
 
-On Linux datagram sockets, ICMP errors (destination unreachable, time
-exceeded) are not delivered to the probe. Ping reports those packets as
-timeouts, and traceroute and MTR, which are built on these errors, do not
-work at all: on Linux they need the raw socket, so grant `CAP_NET_RAW`.
+In part, because Linux does not hand the ICMP errors (destination
+unreachable, time exceeded) to a datagram socket. A ping through one sees
+its replies and reports everything else as a timeout: with a `ttl` too low
+to arrive, that is every packet. So a ping takes the raw socket where the
+probe may open one. Traceroute and MTR are built on these errors and do
+not work at all without it.
 
 A traceroute or an MTR with `--udp` or `--tcp` reads the routers' answers
 from a raw socket on every system, so on macOS these two need root.
