@@ -157,6 +157,10 @@ impl Pages {
             ("contact", contact_paragraph(config.contact.as_ref())),
             ("retention", span(config.retention)),
             ("log_retention", log_retention(config.log_retention)),
+            (
+                "backup_retention",
+                backup_retention(config.backup_retention),
+            ),
             ("target_limit", config.limits.target.tests.to_string()),
             ("probe_limit", PROBE_TESTS_PER_MINUTE.to_string()),
         ];
@@ -224,6 +228,20 @@ fn log_retention(kept: Option<Duration>) -> String {
             span(kept)
         ),
         None => "The operator keeps the log for as long as it is needed for that.".to_owned(),
+    }
+}
+
+/// What the privacy page says of backups, after the sentence on when a
+/// measurement is deleted: how much longer a copy of it lasts. Not told of
+/// any backup, the page mentions none.
+fn backup_retention(kept: Option<Duration>) -> String {
+    match kept {
+        Some(kept) => format!(
+            " A copy of it can stay in the operator's backups for up to {} after that; \
+             the backups hold neither the log nor the counts described below.",
+            span(kept)
+        ),
+        None => String::new(),
     }
 }
 
@@ -436,6 +454,29 @@ mod tests {
             unsaid.contains("The operator keeps the log for as long as it is needed for that.")
         );
         assert!(!unsaid.contains("then deletes it"));
+        assert!(!unsaid.contains("{{"));
+    }
+
+    #[test]
+    fn the_privacy_page_says_how_long_a_measurement_stays_in_backups() {
+        let kept = |backup_retention: Option<Duration>| {
+            let config = Config {
+                backup_retention,
+                ..Config::default()
+            };
+            Pages::new(&config).privacy
+        };
+
+        let two_weeks = kept(Some(Duration::from_secs(14 * 24 * 60 * 60)));
+        assert!(two_weeks.contains(
+            "and then deleted. A copy of it can stay in the operator's backups for up to \
+             14 days after that;"
+        ));
+
+        // Not told of a backup, the page speaks of none.
+        let unsaid = kept(None);
+        assert!(unsaid.contains("and then deleted. Who asked for it"));
+        assert!(!unsaid.contains("backups"));
         assert!(!unsaid.contains("{{"));
     }
 

@@ -96,6 +96,10 @@ pub struct Config {
     /// say so. The API does not delete the log: this is what the operator
     /// has set up around it.
     pub log_retention: Option<Duration>,
+    /// How long the operator keeps a backup of the database, if the API was
+    /// told: the privacy page says that a measurement lasts that much
+    /// longer there.
+    pub backup_retention: Option<Duration>,
     /// Where people reach this service's pages. Probes are told, so that
     /// the requests they send lead back to the abuse page.
     pub public_url: Option<PublicUrl>,
@@ -169,6 +173,7 @@ impl Default for Config {
             proxy_secret: None,
             contact: None,
             log_retention: None,
+            backup_retention: None,
             public_url: None,
             public_probes: None,
             min_probe_version: None,

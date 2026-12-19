@@ -156,6 +156,14 @@ struct ServeArgs {
     #[arg(long, value_name = "DAYS", value_parser = clap::value_parser!(u32).range(1..=3650))]
     log_retention_days: Option<u32>,
 
+    /// Days a backup of the database is kept before it is deleted, for the
+    /// privacy page to say so: a measurement that the API has deleted is
+    /// still in the backups made while it was stored. The API makes no
+    /// backup and deletes none: give the time that whatever does is set to.
+    /// Without this the page mentions no backup
+    #[arg(long, value_name = "DAYS", value_parser = clap::value_parser!(u32).range(1..=3650))]
+    backup_retention_days: Option<u32>,
+
     /// The address people reach this API's pages at, e.g.
     /// 'https://ping.example'. Probes name its abuse page in the HTTP
     /// requests they send, so that a server that receives one can find out
@@ -423,6 +431,9 @@ async fn main() -> ExitCode {
         contact: serve_args.contact.clone(),
         log_retention: serve_args
             .log_retention_days
+            .map(|days| Duration::from_secs(u64::from(days) * 24 * 60 * 60)),
+        backup_retention: serve_args
+            .backup_retention_days
             .map(|days| Duration::from_secs(u64::from(days) * 24 * 60 * 60)),
         public_url: serve_args.public_url.clone(),
         public_probes: serve_args.public_probes.then(|| PublicProbes {
@@ -757,6 +768,13 @@ fn describe_limits(config: &Config, args: &ServeArgs) {
         info!(
             days,
             "the privacy page says the log is deleted after this long"
+        );
+    }
+    if let Some(days) = args.backup_retention_days {
+        // The same goes for the backups.
+        info!(
+            days,
+            "the privacy page says a backup is deleted after this long"
         );
     }
     if let Some(url) = &config.public_url {

@@ -504,10 +504,12 @@ Probes reconnect by themselves.
 
 Everything worth keeping is `/etc/pingbb` and the database.
 `pingbb-backup.sh` writes both into one archive in `/var/backups/pingbb`
-and deletes the archives older than 14 days. The database is copied through
-SQLite while the API runs, so the `sqlite3` program has to be installed,
-and the databases of addresses are left out, as they can be fetched again.
-The archive holds the tokens and the proxy's secret, so it and its
+and deletes the archives of 14 days ago and before. The database is copied
+through SQLite while the API runs, so the `sqlite3` program has to be
+installed, and the databases of addresses are left out, as they can be
+fetched again. So is what callers have used of their allowances: it is kept
+by their address, and the privacy page says that it is dropped within the
+hour. The archive holds the tokens and the proxy's secret, so it and its
 directory are readable by root alone:
 
 ```bash
@@ -533,11 +535,18 @@ wrote:
 systemctl start pingbb-backup && ls -l /var/backups/pingbb
 ```
 
+The archives hold measurements that the API has deleted since, for as long
+as they are kept. Tell the API, so that the privacy page says so: add
+`--backup-retention-days 14` to `PINGBB_API_OPTIONS`. As with the log, the
+two numbers are yours to keep the same, and copies of the archives that
+you keep elsewhere are yours to delete in time.
+
 This protects against a mistake and a damaged file, not against losing
 the machine: for that, copy the archives somewhere else. To restore, stop
 the API, unpack an archive, put `api.db` back as `/var/lib/pingbb/api.db`
 owned by `pingbb` (removing the `api.db-wal` and `api.db-shm` next to it)
 and the files of `etc/pingbb` back where they were, and start the API.
+Every caller's allowance is full again after that.
 
 ## Logs
 

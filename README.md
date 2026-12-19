@@ -598,6 +598,14 @@ log to standard output and deletes nothing, so the number has to be what
 the journal, or whatever else holds the log, is set to ("Logs" in
 [deploy/README.md](deploy/README.md) sets that up).
 
+The same goes for backups. A measurement that the API has deleted is still
+in the backups of the database that were made while it was stored. If you
+make any, pass `--backup-retention-days` with the number of days a backup
+is kept, and the page says that a copy of a measurement can last that much
+longer. The backup script in `deploy` leaves out what callers have used of
+their allowances, which is kept by their address, so that the page's word
+on that holds for the backups too.
+
 Someone who finds a probe's request in a server log should be able to get
 to the abuse page from there. Tell the API where its pages are with
 `--public-url`, and every probe names the abuse page in the `User-Agent` of
