@@ -61,6 +61,12 @@ const TRIES_PER_ZONE: usize = 3;
 /// names are looked up.
 const NAMES_LOOKED_UP: usize = 2;
 
+/// And no more than this many are asked for, found or not. A zone names
+/// as many servers as it likes, by names that lead nowhere if it likes:
+/// without this the probe's resolver, which is its host's and maybe its
+/// host's provider's, would be sent a query for every one of them.
+const NAMES_ASKED_FOR: usize = 4;
+
 /// Runs a trace for `name`. The options have been validated.
 pub async fn measure(
     options: &DnsOptions,
@@ -306,7 +312,7 @@ impl<A: Ask> Trace<'_, A> {
 
         let mut servers = Vec::new();
         let mut names_found = 0;
-        for name in &referral.names {
+        for name in referral.names.iter().take(NAMES_ASKED_FOR) {
             if names_found == NAMES_LOOKED_UP {
                 break;
             }
@@ -693,6 +699,37 @@ mod tests {
             result.trace[2].server_name.as_deref(),
             Some("ns.dns.example.")
         );
+    }
+
+    #[tokio::test]
+    async fn only_a_few_of_the_servers_a_zone_names_are_looked_up() {
+        // A zone with a great many servers, none of which has an address.
+        let servers: Vec<Record> = (0..200)
+            .map(|index| ns("ping.bb.", &format!("ns{index}.dns.example.")))
+            .collect();
+        let script = Script::default()
+            .with(ROOT, Says::referral("bb.", "ns1.nic.bb.", Some(TLD)))
+            .with(
+                TLD,
+                Says {
+                    authority: servers,
+                    ..Says::default()
+                },
+            )
+            .with(RESOLVER, Says::code(ResponseCode::NXDomain));
+
+        let failed = trace(&script, &DnsOptions::new("ping.bb")).await;
+
+        assert!(
+            matches!(failed, Err(MeasureError::Dns(DnsError::NoServers(_)))),
+            "{failed:?}"
+        );
+        let lookups = script
+            .path()
+            .iter()
+            .filter(|&&server| server == ip(RESOLVER))
+            .count();
+        assert_eq!(lookups, NAMES_ASKED_FOR);
     }
 
     #[tokio::test]

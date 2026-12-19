@@ -6,6 +6,7 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
+use futures_util::stream::{self, StreamExt};
 use hickory_proto::op::{Edns, Message, MessageType, Query};
 use hickory_proto::rr::{Name, RData, Record, RecordType};
 use pingbb_proto::dns::{
@@ -28,6 +29,12 @@ const RESOLV_CONF: &str = "/etc/resolv.conf";
 /// How long a reverse lookup for a result may take. Names are a courtesy, so
 /// they must not hold a measurement up for long.
 const REVERSE_LOOKUP_TIMEOUT: Duration = Duration::from_secs(1);
+/// How long all the reverse lookups for a result may take together.
+const REVERSE_LOOKUPS_BUDGET: Duration = Duration::from_secs(3);
+/// How many of them are under way at once. A path of thirty hops can name
+/// a hundred routers and more, and each lookup takes a socket and a query
+/// to the resolver of the probe's host.
+const REVERSE_LOOKUPS_AT_ONCE: usize = 16;
 
 #[derive(Debug, thiserror::Error)]
 pub enum DnsError {
@@ -152,24 +159,30 @@ pub(crate) fn flags(response: &Message) -> DnsFlags {
     }
 }
 
-/// Looks up the hostnames of `addresses` with the system resolver, all at
-/// once. Addresses without a name, or whose lookup fails, are left out.
+/// Looks up the hostnames of `addresses` with the system resolver, a few
+/// at a time. Addresses without a name, whose lookup fails, or whose turn
+/// does not come in time are left out.
 pub async fn reverse_names(addresses: &[IpAddr]) -> HashMap<IpAddr, String> {
     match system_resolver() {
         Ok(resolver) => {
             let server = SocketAddr::new(resolver, DNS_PORT);
-            reverse_names_from(server, addresses, REVERSE_LOOKUP_TIMEOUT).await
+            let patience = (REVERSE_LOOKUP_TIMEOUT, REVERSE_LOOKUPS_BUDGET);
+            reverse_names_from(server, addresses, patience).await
         }
         Err(_) => HashMap::new(),
     }
 }
 
+/// `timeout` is how long one lookup may take, `budget` how long all of
+/// them together.
 async fn reverse_names_from(
     server: SocketAddr,
     addresses: &[IpAddr],
-    timeout: Duration,
+    (timeout, budget): (Duration, Duration),
 ) -> HashMap<IpAddr, String> {
-    let lookups = addresses.iter().map(|&address| async move {
+    // Owned, so that the lookups borrow nothing a test's task would have
+    // to promise to keep.
+    let lookup = move |address: IpAddr| async move {
         let query = build_query(
             Name::from(address),
             QueryType::Ptr,
@@ -189,12 +202,17 @@ async fn reverse_names_from(
         // Hostnames are written without the root's trailing dot.
         let name = name.trim_end_matches('.');
         (!name.is_empty()).then(|| (address, name.to_owned()))
-    });
-    futures_util::future::join_all(lookups)
-        .await
-        .into_iter()
-        .flatten()
-        .collect()
+    };
+    let mut lookups = stream::iter(addresses.to_vec())
+        .map(lookup)
+        .buffer_unordered(REVERSE_LOOKUPS_AT_ONCE);
+
+    let deadline = Instant::now() + budget;
+    let mut names = HashMap::new();
+    while let Ok(Some(found)) = tokio::time::timeout_at(deadline, lookups.next()).await {
+        names.extend(found);
+    }
+    names
 }
 
 /// Turns the target into the fully qualified name to ask for. For a `PTR`
@@ -983,16 +1001,42 @@ nameserver not-an-address
         })
         .await;
 
-        let names = reverse_names_from(
-            server,
-            &[named, unnamed, silent],
-            Duration::from_millis(200),
-        )
-        .await;
+        let patience = (Duration::from_millis(200), TIMEOUT);
+        let names = reverse_names_from(server, &[named, unnamed, silent], patience).await;
 
         assert_eq!(
             names,
             HashMap::from([(named, "one.one.one.one".to_owned())])
+        );
+    }
+
+    #[tokio::test]
+    async fn reverse_lookups_go_out_a_few_at_a_time_and_stop_when_time_is_up() {
+        // A resolver that counts what it is asked and never answers.
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server = socket.local_addr().unwrap();
+        let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = std::sync::Arc::clone(&asked);
+        tokio::spawn(async move {
+            let mut buffer = [0u8; 2048];
+            while socket.recv_from(&mut buffer).await.is_ok() {
+                counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        });
+        let routers: Vec<IpAddr> = (1..=100u8)
+            .map(|last| IpAddr::from([198, 51, 100, last]))
+            .collect();
+
+        // Each lookup would wait far longer than all of them are given.
+        let started = Instant::now();
+        let patience = (TIMEOUT, Duration::from_millis(300));
+        let names = reverse_names_from(server, &routers, patience).await;
+
+        assert!(names.is_empty());
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(
+            asked.load(std::sync::atomic::Ordering::Relaxed),
+            REVERSE_LOOKUPS_AT_ONCE
         );
     }
 

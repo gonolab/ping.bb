@@ -2,6 +2,7 @@
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::time::Duration;
 
 use pingbb_proto::ping::IpVersion;
 use tokio::net::lookup_host;
@@ -17,10 +18,17 @@ pub enum TargetPolicy {
     AllowPrivate,
 }
 
+/// How long the system's resolver is given to find a target's address. It
+/// has timeouts of its own, which are the host's to set and can add up to
+/// most of a minute; a test must not hold its slot that long for nothing.
+const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
+
 #[derive(Debug, thiserror::Error)]
 pub enum TargetError {
     #[error("cannot resolve {0}: {1}")]
     Lookup(String, #[source] io::Error),
+    #[error("cannot resolve {0}: the probe's resolver did not answer in time")]
+    LookupTimeout(String),
     #[error("{0} has no {1} address")]
     NoAddress(String, &'static str),
     #[error("{0} is a private or reserved address")]
@@ -43,8 +51,9 @@ pub async fn resolve(
 ) -> Result<IpAddr, TargetError> {
     let candidates: Vec<IpAddr> = match target.parse() {
         Ok(address) => vec![address],
-        Err(_) => lookup_host((target, 0))
+        Err(_) => tokio::time::timeout(LOOKUP_TIMEOUT, lookup_host((target, 0)))
             .await
+            .map_err(|_elapsed| TargetError::LookupTimeout(target.to_owned()))?
             .map_err(|error| TargetError::Lookup(target.to_owned(), error))?
             .map(|address| address.ip())
             .collect(),
