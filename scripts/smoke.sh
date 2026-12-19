@@ -129,9 +129,9 @@ if [[ $(uname -s) == Linux || $EUID -eq 0 ]]; then
         "{\"type\":\"traceroute\",\"target\":\"127.0.0.1\",\"protocol\":\"tcp\",\"port\":$port}" \
         '.reached and (.hops | length == 1) and (.hops[0].probes | all(.status == "reply"))'
 
-    # Nothing listens on port 9, so they are refused, which is an answer too.
+    # Nothing listens on port 2, so they are refused, which is an answer too.
     measure 'mtr over TCP' \
-        '{"type":"mtr","target":"127.0.0.1","packets":3,"protocol":"tcp","port":9}' \
+        '{"type":"mtr","target":"127.0.0.1","packets":3,"protocol":"tcp","port":2}' \
         '.reached and (.hops | length == 1) and .hops[0].stats.received == 3'
 else
     echo "--  traceroute over UDP and TCP: skipped, they need root on this system"
