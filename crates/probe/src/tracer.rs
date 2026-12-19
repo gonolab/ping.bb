@@ -30,7 +30,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use crate::icmp::{self, Family, Kind};
-use crate::measure::{RECEIVE_BUFFER_LEN, next_identifier};
+use crate::measure::{RECEIVE_BUFFER_LEN, random_identifier};
 use crate::socket::IcmpSocket;
 
 /// Enough to tell the packets apart on the wire; routers only quote the
@@ -106,7 +106,7 @@ impl Tracer {
             TraceProtocol::Icmp => (
                 IcmpSocket::open_reporting_errors(family)?,
                 Mode::Icmp {
-                    id: next_identifier(),
+                    id: random_identifier(),
                 },
             ),
             TraceProtocol::Udp => (
@@ -202,6 +202,7 @@ impl Tracer {
                 Mode::Icmp { id } => icmp::decode(self.family, datagram)
                     // A raw socket sees every ICMP message the host receives.
                     .filter(|message| !self.icmp.preserves_identifier() || message.id == *id)
+                    .filter(|message| message.answers(self.target, received.source))
                     .map(|message| {
                         let what = match message.kind {
                             Kind::EchoReply => What::Reached,

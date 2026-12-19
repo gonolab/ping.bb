@@ -70,6 +70,28 @@ pub struct Message {
     pub ttl: Option<u8>,
     /// Length of the ICMP message, header included.
     pub len: usize,
+    /// For an error, where the echo request it quotes was going.
+    pub quoted_destination: Option<IpAddr>,
+}
+
+impl Message {
+    /// Whether the message, which `source` sent, can be the answer to an
+    /// echo request to `target`: an echo reply has to come from the target
+    /// itself, and an error, which any router on the way may send, has to
+    /// quote a request that was going there.
+    ///
+    /// The identifier and the sequence number alone do not say so. A raw
+    /// socket is handed every ICMP message the host receives, those for
+    /// another measurement of this probe and those anybody on the internet
+    /// cares to send it, and both numbers are short.
+    pub fn answers(&self, target: IpAddr, source: Option<IpAddr>) -> bool {
+        let target = target.to_canonical();
+        let named = match self.kind {
+            Kind::EchoReply => source,
+            Kind::Unreachable { .. } | Kind::TimeExceeded => self.quoted_destination,
+        };
+        named.map(|address| address.to_canonical()) == Some(target)
+    }
 }
 
 pub fn encode_echo_request(family: Family, id: u16, seq: u16, payload: &[u8]) -> Vec<u8> {
@@ -99,17 +121,18 @@ pub fn decode(family: Family, datagram: &[u8]) -> Option<Message> {
     }
 
     let types = family.types();
-    let (kind, echo) = match icmp[0] {
-        kind if kind == types.echo_reply => (Kind::EchoReply, icmp),
-        kind if kind == types.unreachable => (
-            Kind::Unreachable { code: icmp[1] },
-            quoted_echo_request(family, &icmp[HEADER_LEN..])?,
-        ),
-        kind if kind == types.time_exceeded => (
-            Kind::TimeExceeded,
-            quoted_echo_request(family, &icmp[HEADER_LEN..])?,
-        ),
+    let kind = match icmp[0] {
+        kind if kind == types.echo_reply => Kind::EchoReply,
+        kind if kind == types.unreachable => Kind::Unreachable { code: icmp[1] },
+        kind if kind == types.time_exceeded => Kind::TimeExceeded,
         _ => return None,
+    };
+    let (quoted_destination, echo) = match kind {
+        Kind::EchoReply => (None, icmp),
+        Kind::Unreachable { .. } | Kind::TimeExceeded => {
+            let (destination, echo) = quoted_echo_request(family, &icmp[HEADER_LEN..])?;
+            (Some(destination), echo)
+        }
     };
 
     Some(Message {
@@ -118,6 +141,7 @@ pub fn decode(family: Family, datagram: &[u8]) -> Option<Message> {
         seq: u16::from_be_bytes([echo[6], echo[7]]),
         ttl,
         len: icmp.len(),
+        quoted_destination,
     })
 }
 
@@ -209,25 +233,29 @@ fn strip_ipv4_header(datagram: &[u8]) -> Option<(Option<u8>, &[u8])> {
     Some((Some(ttl), datagram.get(header_len..)?))
 }
 
-/// ICMP errors quote the start of the packet that caused them. Returns the
-/// quoted ICMP header if that packet was an echo request.
-fn quoted_echo_request(family: Family, quoted: &[u8]) -> Option<&[u8]> {
-    let echo = match family {
+/// ICMP errors quote the start of the packet that caused them. Returns
+/// where that packet was going and its ICMP header, if it was an echo
+/// request.
+fn quoted_echo_request(family: Family, quoted: &[u8]) -> Option<(IpAddr, &[u8])> {
+    let (destination, echo) = match family {
         Family::V4 => {
             let header_len = usize::from(quoted.first()? & 0x0f) * 4;
             if *quoted.get(9)? != PROTOCOL_ICMPV4 {
                 return None;
             }
-            quoted.get(header_len..)?
+            let destination: [u8; 4] = quoted.get(16..20)?.try_into().ok()?;
+            (IpAddr::from(destination), quoted.get(header_len..)?)
         }
         Family::V6 => {
             if *quoted.get(6)? != PROTOCOL_ICMPV6 {
                 return None;
             }
-            quoted.get(IPV6_HEADER_LEN..)?
+            let destination: [u8; 16] = quoted.get(24..40)?.try_into().ok()?;
+            (IpAddr::from(destination), quoted.get(IPV6_HEADER_LEN..)?)
         }
     };
-    (echo.len() >= HEADER_LEN && echo[0] == family.types().echo_request).then_some(echo)
+    let is_request = echo.len() >= HEADER_LEN && echo[0] == family.types().echo_request;
+    is_request.then_some((destination, echo))
 }
 
 /// The Internet checksum (RFC 1071).
@@ -427,8 +455,63 @@ mod tests {
                 seq: 3,
                 ttl: None,
                 len: 64,
+                quoted_destination: None,
             })
         );
+    }
+
+    #[test]
+    fn a_reply_counts_from_the_target_and_an_error_about_a_packet_to_it() {
+        let target: IpAddr = "192.0.2.7".parse().unwrap();
+        let router: IpAddr = "198.51.100.1".parse().unwrap();
+        let elsewhere: IpAddr = "203.0.113.9".parse().unwrap();
+
+        let reply = decode(Family::V4, &echo_reply(Family::V4, 7, 1, &[])).unwrap();
+        assert!(reply.answers(target, Some(target)));
+        assert!(reply.answers(target, Some("::ffff:192.0.2.7".parse().unwrap())));
+        // The right numbers from anybody else are not the target's answer.
+        assert!(!reply.answers(target, Some(elsewhere)));
+        assert!(!reply.answers(target, None));
+
+        // An error may come from any router, but it quotes what it is about.
+        let error_about = |destination: IpAddr| {
+            let IpAddr::V4(destination) = destination else {
+                unreachable!()
+            };
+            let mut quoted = ipv4_header(1);
+            quoted[16..20].copy_from_slice(&destination.octets());
+            let mut packet = vec![11, 0, 0, 0, 0, 0, 0, 0];
+            packet.extend(quoted);
+            packet.extend(encode_echo_request(Family::V4, 7, 1, &[]));
+            decode(Family::V4, &packet).unwrap()
+        };
+        let ours = error_about(target);
+        assert_eq!(ours.quoted_destination, Some(target));
+        assert!(ours.answers(target, Some(router)));
+        assert!(ours.answers(target, None));
+        // One about another measurement's packet, which happens to carry
+        // the same numbers.
+        assert!(!error_about(elsewhere).answers(target, Some(router)));
+    }
+
+    #[test]
+    fn an_ipv6_error_says_where_its_packet_was_going() {
+        let target: IpAddr = "2001:db8::7".parse().unwrap();
+        let IpAddr::V6(destination) = target else {
+            unreachable!()
+        };
+        let mut packet = vec![3, 0, 0, 0, 0, 0, 0, 0];
+        let mut quoted_header = vec![0u8; IPV6_HEADER_LEN];
+        quoted_header[0] = 0x60;
+        quoted_header[6] = PROTOCOL_ICMPV6;
+        quoted_header[24..40].copy_from_slice(&destination.octets());
+        packet.extend(quoted_header);
+        packet.extend(encode_echo_request(Family::V6, 4, 2, &[]));
+
+        let message = decode(Family::V6, &packet).unwrap();
+
+        assert!(message.answers(target, None));
+        assert!(!message.answers("2001:db8::8".parse().unwrap(), None));
     }
 
     #[test]

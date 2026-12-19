@@ -1,7 +1,6 @@
 //! Pieces the measurements share.
 
 use std::io;
-use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::Duration;
 
 use pingbb_proto::measurement::OptionsError;
@@ -30,11 +29,14 @@ pub enum MeasureError {
     Http(#[from] HttpError),
 }
 
-/// Identifiers differ between concurrent measurements in this process and are
-/// offset by the process ID so separate probe processes rarely collide.
-pub fn next_identifier() -> u16 {
-    static NEXT: AtomicU16 = AtomicU16::new(0);
-    (std::process::id() as u16).wrapping_add(NEXT.fetch_add(1, Ordering::Relaxed))
+/// The identifier of one measurement's echo requests, which tells their
+/// answers from everybody else's. It is picked at random: one that follows
+/// from the last can be worked out by whoever was measured a moment ago,
+/// who could then answer for the target of the next measurement. Two
+/// measurements that run at once can draw the same one; they are still told
+/// apart by their targets, see [`crate::icmp::Message::answers`].
+pub fn random_identifier() -> u16 {
+    fastrand::u16(..)
 }
 
 /// Milliseconds with microsecond precision.
@@ -54,8 +56,14 @@ mod tests {
     }
 
     #[test]
-    fn identifiers_are_handed_out_in_sequence() {
-        let first = next_identifier();
-        assert_eq!(next_identifier(), first.wrapping_add(1));
+    fn identifiers_do_not_follow_from_one_another() {
+        let drawn: Vec<u16> = (0..64).map(|_| random_identifier()).collect();
+        let steps: std::collections::HashSet<u16> = drawn
+            .windows(2)
+            .map(|pair| pair[1].wrapping_sub(pair[0]))
+            .collect();
+
+        // A counter takes the same step every time.
+        assert!(steps.len() > 32, "{drawn:?}");
     }
 }

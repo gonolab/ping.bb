@@ -10,7 +10,7 @@ use tokio::time::{Instant, MissedTickBehavior};
 
 use crate::admission::Admission;
 use crate::icmp::{self, Family, Kind};
-use crate::measure::{MeasureError, RECEIVE_BUFFER_LEN, millis, next_identifier};
+use crate::measure::{MeasureError, RECEIVE_BUFFER_LEN, millis, random_identifier};
 use crate::socket::IcmpSocket;
 use crate::target::{self, TargetPolicy};
 
@@ -44,7 +44,7 @@ async fn ping(
     let socket = IcmpSocket::open(family)?;
     socket.set_ttl(options.ttl)?;
 
-    let id = next_identifier();
+    let id = random_identifier();
     let payload: Vec<u8> = (0..options.payload_size).map(|i| i as u8).collect();
     let count = usize::from(options.packets);
     let timeout = Duration::from_millis(options.timeout_ms);
@@ -86,6 +86,9 @@ async fn ping(
                     continue;
                 };
                 if socket.preserves_identifier() && message.id != id {
+                    continue;
+                }
+                if !message.answers(address, received.source) {
                     continue;
                 }
                 let seq = usize::from(message.seq);
