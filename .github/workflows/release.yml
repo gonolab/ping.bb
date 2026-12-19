@@ -9,6 +9,11 @@ on:
   workflow_dispatch:
 
 # Only the job that publishes gets to write.
+#
+# The actions are named by their commit, not by a tag: a tag can be moved to
+# other code by whoever gets into the action's repository, and that code
+# would run here with what this workflow is allowed. The comment says which
+# release the commit is.
 permissions:
   contents: read
 
@@ -32,7 +37,7 @@ jobs:
       # on any Linux of their architecture, whatever its distribution or age.
       TARGET: ${{ matrix.arch }}-unknown-linux-musl
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Check that the tag names the version in Cargo.toml
         if: github.ref_type == 'tag'
         run: |
@@ -59,7 +64,7 @@ jobs:
           packed="$RUNNER_TEMP/pingbb-linux-${{ matrix.arch }}"
           sudo setcap cap_net_raw+ep "$packed/pingbb-probe"
           scripts/smoke.sh "$packed"
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: pingbb-linux-${{ matrix.arch }}
           path: dist/*.tar.gz
@@ -73,7 +78,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: dist
           merge-multiple: true
