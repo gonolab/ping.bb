@@ -7,6 +7,10 @@
 #[cfg(not(unix))]
 compile_error!("pingbb-probe currently supports Unix-like systems only");
 
+// First, for its macros.
+#[macro_use]
+mod output;
+
 mod admission;
 mod agent;
 mod dns;
@@ -400,7 +404,7 @@ async fn run_agent(args: RunArgs) -> ExitCode {
     let config = match agent_config(&args) {
         Ok(config) => config,
         Err(problem) => {
-            eprintln!("pingbb-probe: {problem}");
+            log!("pingbb-probe: {problem}");
             return ExitCode::from(2);
         }
     };
@@ -420,7 +424,7 @@ async fn stop_signal() {
     let mut terminate = match signal(SignalKind::terminate()) {
         Ok(terminate) => terminate,
         Err(error) => {
-            eprintln!("pingbb-probe: cannot wait for the stop signal: {error}");
+            log!("pingbb-probe: cannot wait for the stop signal: {error}");
             return std::future::pending().await;
         }
     };
@@ -483,14 +487,14 @@ async fn run_ping(args: PingArgs) -> ExitCode {
     let result = match ping::measure(&options, policy, &Admission::unrestricted()).await {
         Ok(result) => result,
         Err(error) => {
-            eprintln!("pingbb-probe: {error}");
+            log!("pingbb-probe: {error}");
             return ExitCode::from(2);
         }
     };
 
     if args.json {
         let json = serde_json::to_string_pretty(&result).expect("a ping result is valid JSON");
-        println!("{json}");
+        say!("{json}");
     } else {
         print_report(&result, &options);
     }
@@ -504,9 +508,10 @@ async fn run_ping(args: PingArgs) -> ExitCode {
 
 fn print_report(result: &PingResult, options: &PingOptions) {
     let address = result.resolved_address;
-    println!(
+    say!(
         "PING {} ({address}): {} data bytes",
-        result.target, options.payload_size
+        result.target,
+        options.payload_size
     );
 
     for packet in &result.packets {
@@ -514,30 +519,35 @@ fn print_report(result: &PingResult, options: &PingOptions) {
         match &packet.outcome {
             PacketOutcome::Reply { rtt_ms, ttl, bytes } => {
                 let ttl = ttl.map(|ttl| format!(" ttl={ttl}")).unwrap_or_default();
-                println!("{bytes} bytes from {address}: icmp_seq={seq}{ttl} time={rtt_ms:.3} ms");
+                say!("{bytes} bytes from {address}: icmp_seq={seq}{ttl} time={rtt_ms:.3} ms");
             }
-            PacketOutcome::Timeout => println!("Request timeout for icmp_seq {seq}"),
+            PacketOutcome::Timeout => say!("Request timeout for icmp_seq {seq}"),
             PacketOutcome::Unreachable { from, code } => {
                 let from = router_name(*from);
-                println!("From {from}: icmp_seq={seq} Destination unreachable (code {code})");
+                say!("From {from}: icmp_seq={seq} Destination unreachable (code {code})");
             }
             PacketOutcome::TimeExceeded { from } => {
                 let from = router_name(*from);
-                println!("From {from}: icmp_seq={seq} Time to live exceeded");
+                say!("From {from}: icmp_seq={seq} Time to live exceeded");
             }
         }
     }
 
     let stats = &result.stats;
-    println!("\n--- {} ping statistics ---", result.target);
-    println!(
+    say!("\n--- {} ping statistics ---", result.target);
+    say!(
         "{} packets transmitted, {} received, {}% packet loss",
-        stats.sent, stats.received, stats.loss_percent
+        stats.sent,
+        stats.received,
+        stats.loss_percent
     );
     if let Some(rtt) = &stats.rtt {
-        println!(
+        say!(
             "round-trip min/avg/max/mdev = {:.3}/{:.3}/{:.3}/{:.3} ms",
-            rtt.min_ms, rtt.avg_ms, rtt.max_ms, rtt.mdev_ms
+            rtt.min_ms,
+            rtt.avg_ms,
+            rtt.max_ms,
+            rtt.mdev_ms
         );
     }
 }
@@ -564,7 +574,7 @@ async fn run_traceroute(args: TracerouteArgs) -> ExitCode {
     let result = match traceroute::measure(&options, policy, &Admission::unrestricted()).await {
         Ok(result) => result,
         Err(error) => {
-            eprintln!("pingbb-probe: {error}");
+            log!("pingbb-probe: {error}");
             return ExitCode::from(2);
         }
     };
@@ -572,7 +582,7 @@ async fn run_traceroute(args: TracerouteArgs) -> ExitCode {
     if args.json {
         let json =
             serde_json::to_string_pretty(&result).expect("a traceroute result is valid JSON");
-        println!("{json}");
+        say!("{json}");
     } else {
         print_trace(&result, &options);
     }
@@ -606,7 +616,7 @@ fn packets_name(protocol: TraceProtocol, port: Option<u16>) -> String {
 /// Prints one line per hop in the style of `traceroute`: the router's address
 /// is named once and again whenever a packet was answered by another one.
 fn print_trace(result: &TracerouteResult, options: &TracerouteOptions) {
-    println!(
+    say!(
         "traceroute to {} ({}), {} hops max, {}",
         result.target,
         result.resolved_address,
@@ -647,7 +657,7 @@ fn print_trace(result: &TracerouteResult, options: &TracerouteOptions) {
             }
             line.push_str(&format!("  {rtt_ms:.3} ms{note}"));
         }
-        println!("{line}");
+        say!("{line}");
     }
 }
 
@@ -668,14 +678,14 @@ async fn run_mtr(args: MtrArgs) -> ExitCode {
     let result = match mtr::measure(&options, policy, &Admission::unrestricted()).await {
         Ok(result) => result,
         Err(error) => {
-            eprintln!("pingbb-probe: {error}");
+            log!("pingbb-probe: {error}");
             return ExitCode::from(2);
         }
     };
 
     if args.json {
         let json = serde_json::to_string_pretty(&result).expect("an MTR result is valid JSON");
-        println!("{json}");
+        say!("{json}");
     } else {
         print_mtr_report(&result, &options);
     }
@@ -690,7 +700,7 @@ async fn run_mtr(args: MtrArgs) -> ExitCode {
 /// Prints one line per hop in the style of `mtr --report`, and one more for
 /// every further router that answered at the same hop.
 fn print_mtr_report(result: &MtrResult, options: &MtrOptions) {
-    println!(
+    say!(
         "mtr to {} ({}), {} packets per hop, {}",
         result.target,
         result.resolved_address,
@@ -707,9 +717,16 @@ fn print_mtr_report(result: &MtrResult, options: &MtrOptions) {
         .unwrap_or(0)
         .max("Host".len());
 
-    println!(
+    say!(
         "    {:width$}  {:>6}  {:>3}  {:>8}  {:>8}  {:>8}  {:>8}  {:>7}",
-        "Host", "Loss%", "Snt", "Last", "Avg", "Best", "Wrst", "StDev"
+        "Host",
+        "Loss%",
+        "Snt",
+        "Last",
+        "Avg",
+        "Best",
+        "Wrst",
+        "StDev"
     );
     for (hop, labels) in result.hops.iter().zip(&labels) {
         let stats = &hop.stats;
@@ -728,9 +745,9 @@ fn print_mtr_report(result: &MtrResult, options: &MtrOptions) {
                 rtt.mdev_ms
             ));
         }
-        println!("{}", line.trim_end());
+        say!("{}", line.trim_end());
         for label in &labels[1..] {
-            println!("    {label}");
+            say!("    {label}");
         }
     }
 }
@@ -776,14 +793,14 @@ async fn run_dns(args: DnsArgs) -> ExitCode {
     let result = match dns::measure(&options, policy, &Admission::unrestricted()).await {
         Ok(result) => result,
         Err(error) => {
-            eprintln!("pingbb-probe: {error}");
+            log!("pingbb-probe: {error}");
             return ExitCode::from(2);
         }
     };
 
     if args.json {
         let json = serde_json::to_string_pretty(&result).expect("a DNS result is valid JSON");
-        println!("{json}");
+        say!("{json}");
     } else {
         print_answer(&result);
     }
@@ -802,7 +819,7 @@ fn print_trace_steps(result: &DnsResult) {
         let server = step.server_name.as_deref().unwrap_or("a server");
         // The last step is the answer, which is printed in full below.
         let Some(next) = result.trace.get(index + 1) else {
-            println!("{:<12} {server} ({}) answers:", step.zone, step.server);
+            say!("{:<12} {server} ({}) answers:", step.zone, step.server);
             break;
         };
         let mut referred: Vec<&str> = step
@@ -812,11 +829,14 @@ fn print_trace_steps(result: &DnsResult) {
             .map(|record| record.value.as_str())
             .collect();
         referred.sort_unstable();
-        println!(
+        say!(
             "{:<12} {server} ({}) in {:.3} ms: ask the servers of {}",
-            step.zone, step.server, step.rtt_ms, next.zone
+            step.zone,
+            step.server,
+            step.rtt_ms,
+            next.zone
         );
-        println!("{:<12} {}", "", referred.join(" "));
+        say!("{:<12} {}", "", referred.join(" "));
     }
 }
 
@@ -828,7 +848,7 @@ fn print_answer(result: &DnsResult) {
         || "the system resolver".to_owned(),
         |address| address.to_string(),
     );
-    println!(
+    say!(
         "{} {} from {resolver} over {}: {} in {:.3} ms",
         result.query_name,
         result.query_type,
@@ -837,13 +857,13 @@ fn print_answer(result: &DnsResult) {
         result.rtt_ms
     );
     if result.flags.truncated {
-        println!("The answer was truncated; ask again with --tcp for all of it.");
+        say!("The answer was truncated; ask again with --tcp for all of it.");
     }
 
     print_records("ANSWER", &result.answers);
     print_records("AUTHORITY", &result.authority);
     if result.records_truncated {
-        println!("\nThe response held more records than are shown.");
+        say!("\nThe response held more records than are shown.");
     }
 }
 
@@ -851,16 +871,19 @@ fn print_records(section: &str, records: &[DnsRecord]) {
     if records.is_empty() {
         return;
     }
-    println!("\n{section}");
+    say!("\n{section}");
     for record in records {
         let cut = if record.truncated {
             "... (cut short)"
         } else {
             ""
         };
-        println!(
+        say!(
             "{}\t{}\t{}\t{}{cut}",
-            record.name, record.ttl, record.record_type, record.value
+            record.name,
+            record.ttl,
+            record.record_type,
+            record.value
         );
     }
 }
@@ -926,7 +949,7 @@ async fn run_http(args: HttpArgs) -> ExitCode {
     let mut options = match http_options_from_url(&args.url) {
         Ok(options) => options,
         Err(problem) => {
-            eprintln!("pingbb-probe: {problem}");
+            log!("pingbb-probe: {problem}");
             return ExitCode::from(2);
         }
     };
@@ -951,14 +974,14 @@ async fn run_http(args: HttpArgs) -> ExitCode {
     {
         Ok(result) => result,
         Err(error) => {
-            eprintln!("pingbb-probe: {error}");
+            log!("pingbb-probe: {error}");
             return ExitCode::from(2);
         }
     };
 
     if args.json {
         let json = serde_json::to_string_pretty(&result).expect("an HTTP result is valid JSON");
-        println!("{json}");
+        say!("{json}");
     } else {
         print_response(options.method, &result);
     }
@@ -972,7 +995,7 @@ async fn run_http(args: HttpArgs) -> ExitCode {
 }
 
 fn print_response(method: HttpMethod, result: &HttpResult) {
-    println!(
+    say!(
         "{} {} ({})",
         method.as_str(),
         result.url,
@@ -984,9 +1007,9 @@ fn print_response(method: HttpMethod, result: &HttpResult) {
             None => "certificate verified".to_owned(),
             Some(error) => format!("certificate NOT verified: {}", printable(error)),
         };
-        println!("{} {}, {verdict}", tls.version, tls.cipher_suite);
+        say!("{} {}, {verdict}", tls.version, tls.cipher_suite);
         if let Some(certificate) = &tls.certificate {
-            println!(
+            say!(
                 "certificate: {}, issued by {}, valid {} to {}",
                 printable(&certificate.subject),
                 printable(&certificate.issuer),
@@ -996,18 +1019,18 @@ fn print_response(method: HttpMethod, result: &HttpResult) {
         }
     }
 
-    println!("\nHTTP/{} {}", result.http_version, result.status);
+    say!("\nHTTP/{} {}", result.http_version, result.status);
     for header in &result.headers {
-        println!("{}: {}", header.name, printable(&header.value));
+        say!("{}: {}", header.name, printable(&header.value));
     }
     if result.headers_truncated {
-        println!("(more headers were left out)");
+        say!("(more headers were left out)");
     }
 
     if !result.body.is_empty() {
-        println!("\n{}", printable(&result.body).trim_end());
+        say!("\n{}", printable(&result.body).trim_end());
         if result.body_truncated {
-            println!("(the body continues; only its start is downloaded)");
+            say!("(the body continues; only its start is downloaded)");
         }
     }
 
@@ -1016,7 +1039,7 @@ fn print_response(method: HttpMethod, result: &HttpResult) {
         .tls_ms
         .map(|tls_ms| format!("  tls {tls_ms:.1} ms"))
         .unwrap_or_default();
-    println!(
+    say!(
         "\ndns {:.1} ms  tcp {:.1} ms{tls}  first byte {:.1} ms  download {:.1} ms  total {:.1} ms",
         timings.dns_ms,
         timings.tcp_ms,

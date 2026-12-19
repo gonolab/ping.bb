@@ -248,7 +248,7 @@ pub async fn run(config: AgentConfig, mut stop: Stop) {
         let started = Instant::now();
         let Err(end) = session(&config, &mut stop).await;
         if matches!(end, SessionEnd::Stopped) {
-            eprintln!("pingbb-probe: stopped");
+            log!("pingbb-probe: stopped");
             return;
         }
         if started.elapsed() >= STABLE_SESSION {
@@ -269,7 +269,7 @@ pub async fn run(config: AgentConfig, mut stop: Stop) {
         // Jitter keeps a fleet of probes from reconnecting in step after an
         // API restart.
         let delay = wait.mul_f64(0.75 + fastrand::f64() / 2.0);
-        eprintln!(
+        log!(
             "pingbb-probe: {end}; reconnecting in {:.1}s",
             delay.as_secs_f64()
         );
@@ -317,7 +317,7 @@ async fn session(config: &AgentConfig, stop: &mut Stop) -> Result<Infallible, Se
         version: env!("CARGO_PKG_VERSION").to_owned(),
     };
     send(&mut sink, &hello).await?;
-    eprintln!("pingbb-probe: connected to {}", config.url);
+    log!("pingbb-probe: connected to {}", config.url);
 
     // Until this API says where its service is described, requests name
     // the probe alone. A page from an earlier session is not carried over:
@@ -358,7 +358,7 @@ async fn session(config: &AgentConfig, stop: &mut Stop) -> Result<Infallible, Se
                         Ok(ApiMessage::Blocklist { networks }) => {
                             let count = networks.len();
                             if config.admission.set_blocklist(Blocklist::from_networks(networks)) {
-                                eprintln!(
+                                log!(
                                     "pingbb-probe: addresses and networks the API says not to \
                                      measure: {count}"
                                 );
@@ -368,7 +368,7 @@ async fn session(config: &AgentConfig, stop: &mut Stop) -> Result<Infallible, Se
                         // does not know. Saying so beats letting it time out.
                         Err(error) => match unknown_measurement(text.as_str()) {
                             Some(report) => send(&mut sink, &report).await?,
-                            None => eprintln!("pingbb-probe: ignoring an API message: {error}"),
+                            None => log!("pingbb-probe: ignoring an API message: {error}"),
                         },
                     },
                     Message::Close(frame) => {
