@@ -133,10 +133,19 @@ fn is_public_v6(address: Ipv6Addr) -> bool {
         _ => {}
     }
 
-    !(address.is_multicast()
-        || segments[0] & 0xfe00 == 0xfc00 // fc00::/7, unique local
-        || segments[0] & 0xffc0 == 0xfe80 // fe80::/10, link-local
-        || (segments[0] == 0x2001 && segments[1] == 0x0db8)) // 2001:db8::/32, documentation
+    // Only 2000::/3 is handed out for use on the internet. What is left out
+    // with the rest: unique local (fc00::/7), link-local (fe80::/10) and
+    // the old site-local addresses (fec0::/10), multicast (ff00::/8), the
+    // discard prefix (100::/64), the NAT64 prefix for local use
+    // (64:ff9b:1::/48), which leads to wherever the network of the probe
+    // says, and whatever has no meaning yet.
+    if segments[0] & 0xe000 != 0x2000 {
+        return false;
+    }
+    !((segments[0] == 0x2001 && segments[1] & 0xfe00 == 0) // 2001::/23, protocol assignments
+        || (segments[0] == 0x2001 && segments[1] == 0x0db8) // 2001:db8::/32, documentation
+        || segments[0] == 0x2002 // 2002::/16, 6to4
+        || (segments[0] == 0x3fff && segments[1] & 0xf000 == 0)) // 3fff::/20, documentation
 }
 
 #[cfg(test)]
@@ -161,6 +170,14 @@ mod tests {
             "2001:4860:4860::8888",
             "::ffff:8.8.8.8",
             "64:ff9b::808:808",
+            // The neighbours of the ranges that are refused.
+            "2001:200::1",
+            "2001:db7:ffff::1",
+            "2001:db9::1",
+            "2003::1",
+            "2a00:1450:4001::64",
+            "3ffe::1",
+            "3fff:1000::1",
         ] {
             assert!(public(address), "{address} should be public");
         }
@@ -199,6 +216,26 @@ mod tests {
             "fe80::1",
             "ff02::1",
             "2001:db8::1",
+            // IPv4 addresses in other clothes than the two that are looked
+            // into: the packets end up wherever a tunnel or a translator of
+            // the probe's network sends them, a private address included.
+            "2002:a00:1::1",
+            "2002:808:808::1",
+            "2001:0:4136:e378:8000:63bf:3fff:fdd2",
+            "64:ff9b:1::a00:1",
+            "::ffff:0:10.0.0.1",
+            // Benchmarking, ORCHID and the rest of the protocol assignments.
+            "2001:2::1",
+            "2001:10::1",
+            "2001:1ff:ffff::1",
+            "3fff::1",
+            "3fff:fff:ffff::1",
+            "100::1",
+            "fec0::1",
+            "5f00::1",
+            // Not handed out to anyone.
+            "4000::1",
+            "e000::1",
         ] {
             assert!(!public(address), "{address} should be refused");
         }
